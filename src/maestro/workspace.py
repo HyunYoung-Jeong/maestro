@@ -1,0 +1,176 @@
+"""Per-task git worktrees, write-scope checks from actual Git changes, and candidate freezing.
+
+Every path list comes from Git itself (`-z` output, `--` before pathspecs), never from a worker's
+claim. File names are data: spaces, unicode and leading dashes pass through untouched.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from . import MaestroError
+from .artifacts import canonical_json, pretty_json, sha256, write_once
+from .context import git
+
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _check_id(kind: str, value: str) -> str:
+    if not _ID.fullmatch(value) or value.endswith((".", ".lock")) or ".." in value:
+        raise MaestroError(f"invalid {kind} {value!r}", code="invalid_id", kind=kind)
+    return value
+
+
+def in_scope(path: str, owned_paths) -> bool:
+    """`path` is a changed file. Owned entries are files or directories ending in '/'.
+    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`."""
+    return any(path == o or (o.endswith("/") and path.startswith(o)) for o in owned_paths)
+
+
+# --- worktrees ---------------------------------------------------------------------------------
+
+def worktrees(repo: Path) -> list[dict]:
+    """`git worktree list --porcelain -z` as dicts: {worktree, HEAD, branch?, detached?, ...}."""
+    out, items, cur = git(repo, "worktree", "list", "--porcelain", "-z"), [], {}
+    for field in out.split("\0"):
+        if not field:
+            if cur:
+                items.append(cur)
+            cur = {}
+            continue
+        key, _, value = field.partition(" ")
+        cur[key] = value if value else True
+    return items
+
+
+def create_worktree(repo: Path, run_id: str, task_id: str, base_sha: str) -> dict:
+    """Create (or return the matching existing) worktree `.maestro/worktrees/<run>/<task>` on
+    branch `maestro/<run>/<task>` starting at base_sha. A different base or branch is an error."""
+    _check_id("run id", run_id), _check_id("task id", task_id)
+    base_sha = git(repo, "rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}").strip()
+    branch = f"maestro/{run_id}/{task_id}"
+    path = repo / ".maestro" / "worktrees" / run_id / task_id
+    info = {"run_id": run_id, "task_id": task_id, "base_sha": base_sha, "branch": branch}
+    # The sidecar pins the base: a branch that already advanced can't tell us its start point.
+    sidecar = path.parent / f"{task_id}.json"
+    try:
+        write_once(sidecar, pretty_json(info))
+    except MaestroError:
+        raise MaestroError(f"worktree for {run_id}/{task_id} exists with a different base or branch",
+                           code="worktree_mismatch", path=str(path)) from None
+    for wt in worktrees(repo):
+        if Path(wt["worktree"]).resolve() == path.resolve():
+            if wt.get("branch") != f"refs/heads/{branch}":
+                raise MaestroError(f"{path} is checked out on {wt.get('branch') or 'a detached HEAD'}",
+                                   code="worktree_mismatch", path=str(path))
+            return {**info, "path": str(path)}
+    git(repo, "worktree", "add", "-q", "-b", branch, "--", str(path), base_sha)
+    return {**info, "path": str(path)}
+
+
+def remove_worktree(repo: Path, run_id: str, task_id: str, delete_branch: bool = False) -> None:
+    """Remove the task worktree (refuses if it has uncommitted changes) and its sidecar."""
+    path = repo / ".maestro" / "worktrees" / run_id / task_id
+    if path.exists():
+        git(repo, "worktree", "remove", "--", str(path))
+    (path.parent / f"{task_id}.json").unlink(missing_ok=True)
+    if delete_branch:
+        git(repo, "branch", "-D", "--", f"maestro/{run_id}/{task_id}")
+
+
+# --- changes and scope -------------------------------------------------------------------------
+
+def _diff_changes(repo: Path, base: str, cand: str) -> list[dict]:
+    fields = git(repo, "diff", "--name-status", "-z", "-M", "--no-ext-diff", base, cand, "--").split("\0")
+    changes, i = [], 0
+    while i < len(fields) and fields[i]:
+        status = fields[i]
+        if status[0] in "RC":  # rename/copy: both sides are checked
+            changes += [{"path": fields[i + 1], "kind": f"{status[0]}-from", "source": "committed"},
+                        {"path": fields[i + 2], "kind": f"{status[0]}-to", "source": "committed"}]
+            i += 3
+        else:
+            changes.append({"path": fields[i + 1], "kind": status[0], "source": "committed"})
+            i += 2
+    return changes
+
+
+def uncommitted(worktree: Path) -> list[dict]:
+    """Staged, unstaged and untracked (not ignored) changes, from `git status -z`."""
+    fields = git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                 "--ignore-submodules=none").split("\0")
+    changes, i = [], 0
+    while i < len(fields) and fields[i]:
+        xy, path = fields[i][:2], fields[i][3:]
+        i += 1
+        if xy == "??":
+            changes.append({"path": path, "kind": "A", "source": "untracked"})
+            continue
+        if "R" in xy or "C" in xy:  # `XY new\0old\0`
+            changes.append({"path": fields[i], "kind": "R-from", "source": "staged"})
+            i += 1
+        if xy[0] not in " ?":
+            changes.append({"path": path, "kind": xy[0], "source": "staged"})
+        if xy[1] not in " ?":
+            changes.append({"path": path, "kind": xy[1], "source": "unstaged"})
+    return changes
+
+
+def scope_check(repo: Path, task_id: str, base_sha: str, owned_paths, *,
+                worktree: Path | None = None, candidate_ref: str | None = None) -> dict:
+    """Actual Git changes from base_sha to the candidate (a ref, or a worktree's HEAD plus its
+    uncommitted/untracked files), checked against owned_paths. Only this task's changes count."""
+    if (worktree is None) == (candidate_ref is None):
+        raise MaestroError("give exactly one of worktree or candidate_ref", code="invalid_input")
+    where = worktree if worktree is not None else repo
+    cand = git(where, "rev-parse", "--verify", "--end-of-options",
+               f"{candidate_ref or 'HEAD'}^{{commit}}").strip()
+    changes = _diff_changes(where, base_sha, cand)
+    pending = uncommitted(worktree) if worktree is not None else []
+    owned = sorted(owned_paths)
+    violations = [{"task_id": task_id, "owned_paths": owned, **c}
+                  for c in changes + pending if not in_scope(c["path"], owned)]
+    return {"task_id": task_id, "base_sha": base_sha, "candidate_sha": cand, "owned_paths": owned,
+            "changes": changes, "uncommitted": pending, "violations": violations,
+            "ok": not violations and not pending}
+
+
+# --- candidate freeze --------------------------------------------------------------------------
+
+def candidate_id(candidate_sha: str, artifact_list: list[dict]) -> str:
+    """sha256 over the final SHA and the canonical frozen artifact list (id, location, hash)."""
+    items = sorted(({k: a[k] for k in ("id", "path", "sha256")} for a in artifact_list),
+                   key=lambda a: a["id"])
+    return sha256(canonical_json({"candidate_sha": candidate_sha, "artifacts": items}))
+
+
+def freeze_candidate(repo: Path, run_dir: Path, run_id: str, task_id: str, base_sha: str,
+                     worktree: Path, owned_paths, artifacts: dict[str, Path] | None = None) -> dict:
+    """`flow ready` core. Requires a clean, in-scope worktree. Writes (write-once)
+    `tasks/<task>/candidates/<candidate_id>/{candidate.json,change.diff}` under run_dir and
+    returns {"candidate": doc, "files": {run-relative path: sha256}}. Same inputs -> same files."""
+    _check_id("task id", task_id)
+    check = scope_check(repo, task_id, base_sha, owned_paths, worktree=worktree)
+    if not check["ok"]:
+        raise MaestroError(f"task {task_id} is not ready: out-of-scope or uncommitted changes",
+                           code="candidate_not_ready", violations=check["violations"],
+                           uncommitted=check["uncommitted"])
+    arts = []
+    for art_id, p in sorted((artifacts or {}).items()):
+        p = Path(p)
+        if not p.is_file():
+            raise MaestroError(f"artifact {art_id!r} not found at {p}", code="missing_artifact")
+        arts.append({"id": art_id, "path": str(p), "sha256": sha256(p.read_bytes())})
+    cand = check["candidate_sha"]
+    diff = git(worktree, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+               "-M", base_sha, cand, "--", text=False)
+    cid = candidate_id(cand, arts)
+    doc = {"schema_version": 1, "run_id": run_id, "task_id": task_id, "base_sha": base_sha,
+           "candidate_sha": cand, "candidate_id": cid, "owned_paths": check["owned_paths"],
+           "changes": check["changes"], "artifacts": arts, "diff_sha256": sha256(diff)}
+    rel = f"tasks/{task_id}/candidates/{cid}"
+    files = {}
+    for name, data in (("change.diff", diff), ("candidate.json", pretty_json(doc))):
+        files[f"{rel}/{name}"], _ = write_once(run_dir / rel / name, data)
+    return {"candidate": doc, "files": files}

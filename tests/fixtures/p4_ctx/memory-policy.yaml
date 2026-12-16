@@ -1,0 +1,12 @@
+schema_version: 1
+provider: file
+grant_ttl_seconds: 120
+scopes:
+  default: [project]
+  claude_lead: [project, research]
+destinations:
+  file: [claude, codex]
+  fake: [claude, codex]
+seed:
+  scope: [project]
+  scope_by_kind: {knowledge: [research]}

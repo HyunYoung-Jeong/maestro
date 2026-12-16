@@ -1,0 +1,58 @@
+"""Antigravity (`agy`) adapter: structured, read-only calls only (ADR-0002 rule 6).
+
+Effort is encoded in the model ID (effort_map[effort].model_id); `--effort` is never passed.
+No `implement`: leads are Claude/Codex, and agy write mode is unverified.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+from .base import Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
+
+NAME = "agy"
+ADAPTER = "antigravity"
+KILL_GRACE_S = 5  # agy gets --print-timeout first; we kill the group only if it overruns
+READ_ONLY = ["--mode", "plan", "--sandbox", "--settings", json.dumps(
+    {"permissions": {"deny": ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)",
+                              "execute_url(*)", "download_url(*)"]}})]
+
+
+def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
+           out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
+    res = new_result(ADAPTER, role_cfg, job_id, attempt_id, packet_dir)
+    try:
+        model, _ = resolve_model(role_cfg, ADAPTER, {})  # {}: no flags allowed, so no --effort
+        if not role_cfg["effort_map"][role_cfg["effort"]].get("model_id"):
+            raise Refusal("unconfigured", "agy effort must map to a model ID suffix (effort_map.model_id)")
+    except Refusal as r:
+        return res.fail(r.kind, r.detail)
+    res.requested_model = model
+    args = ["--output-format", "json", "--print-timeout", f"{math.ceil(budget.timeout_s)}s",
+            "--model", model, *READ_ONLY, "--json-schema", Path(schema).read_text("utf-8"),
+            "-p=" + prompt]
+    stdout = run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), {},
+                     budget.timeout_s + KILL_GRACE_S, out_dir)
+    if stdout is None:
+        return res
+    try:
+        doc = json.loads(stdout) if stdout.strip() else None
+    except json.JSONDecodeError as e:
+        doc = e
+    if not isinstance(doc, dict):
+        if not res.failure:
+            res.fail(*(("missing_result", "empty stdout") if doc is None
+                       else ("malformed_json", f"stdout is not a JSON object: {doc}")))
+        return res
+    res.session_id = doc.get("conversation_id") or None
+    if isinstance(doc.get("usage"), dict):
+        res.usage, res.usage_reason = {"tokens": doc["usage"]}, None
+    if res.failure:
+        return res
+    if doc.get("status") != "SUCCESS":
+        return res.fail("aborted", f"status {doc.get('status')!r}: {doc.get('error')}")
+    if "structured_output" not in doc:
+        return res.fail("missing_result", "no structured_output in result")
+    return check_payload(res, doc["structured_output"], schema)
