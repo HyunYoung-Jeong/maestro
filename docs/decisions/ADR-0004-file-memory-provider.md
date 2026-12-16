@@ -24,3 +24,6 @@
 | F14 | A snapshot is tied to its `index_version`: a query from another tokenizer config returns `unavailable` (refusal chosen over re-pinning, for simplicity). Required-only lookups still work |
 | F15 | Git runs with no inherited `GIT_*` variables, `GIT_NO_REPLACE_OBJECTS=1`, and no system or global config |
 | F16 | Required refs are checked (presence, budget) before the index is touched, so BLOCKED wins over `unavailable`. FTS errors become `unavailable`, never an empty success. `rebuild()` reports write failures |
+
+## Decision on F6 (2026-12-16, confirmed by the human)
+Ingest always requires `source_commit`; `approved_local_revision` alone is rejected with `source_commit_required`. This is now a **contract rule** (`check_ingest_requires_source_commit`) that every provider must pass, and the fake was changed to match, so F6 is no longer a divergence. Reason: spec §4.9 has the runtime confirm the source commit and hash before ingest, and the memory bridge's outbox only ingests after that check, so no runtime path loses anything.
