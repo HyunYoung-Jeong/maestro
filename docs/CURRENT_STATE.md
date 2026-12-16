@@ -1,16 +1,15 @@
 # Current State
 
-_Derived summary. Last updated 2026-12-16, base: P0 commit._
+_Derived summary. Last updated 2026-12-16._
 
 | Phase | Status |
 |---|---|
-| P0 repo init + docs | **done**: git repo, `.gitignore` (specs excluded), dev docs, ADR-0001 |
-| P1 CLI capability probes + manual baseline | next |
-| P2–P4 | not started |
-| P5–P9 | to be re-planned after P1 |
+| P0 repo init + docs | **done** (ADR-0001) |
+| P1 CLI probes + Step 1 manual baseline | **done**: support matrix and adapter rules in ADR-0002 (real) |
+| P2 core runtime + memory-interface | **next** |
+| P3–P4 | not started |
+| P5–P9 | to be re-planned using ADR-0002 (re-approval required) |
 
-**Code:** none yet. **Remote:** none (GitHub repo not created; needs approval).
+**Code:** only `scripts/step0/` probes. **Remote:** none (needs approval).
 
-**Known unverified items** (from docs research, see the implementation plan §1): reviewer isolation from global user instructions (all three CLIs), whether actual model/effort is reported (Codex, agy), Codex subagent events in `--json`, how agy resolves a conflict between `--effort` and a model ID's effort suffix, and real Slack round-trip.
-
-Next action: see `docs/handoffs/` (newest).
+**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon at high effort, network denial as a sandbox property, Slack.

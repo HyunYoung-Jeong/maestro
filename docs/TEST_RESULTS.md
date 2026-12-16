@@ -7,3 +7,9 @@ Each entry lists date, commit, command, and the result labelled **real** (instal
 | 2026-12-16 | P0 | `git check-ignore -v` on both private spec paths | real | pass: both ignored by `.gitignore` lines 2–3 |
 | 2026-12-16 | P0 | `git ls-files` contains no private spec | real | pass |
 | 2026-12-16 | pre-P1 | SQLite 3.53.4 FTS5 + `trigram` tokenizer (`python3`) | real | pass |
+| 2026-12-16 | P1 | Headless structured output + session id + resume (claude, codex, agy) | real | pass ×3 |
+| 2026-12-16 | P1 | Reviewer isolation: global and project instruction canaries | real | claude pass (`--safe-mode` combo); codex pass only with temp `CODEX_HOME` (`--ignore-user-config` alone fails); agy: no global files, project files always load → packet dir required |
+| 2026-12-16 | P1 | Read-only reviewer write/curl attempt (claude, codex, agy) | real | pass ×3 (no file written, curl not run) |
+| 2026-12-16 | P1 | agy `--model *-low --effort high` | real | hard error rc=1 → effort via model-ID suffix |
+| 2026-12-16 | P1 | Step 1 manual baseline: Claude→Codex review, Codex→Claude review | real | both diffs pass their tests; both reviews `findings: []`; an empty-diff author run was flagged with 2 blocking findings |
+| 2026-12-16 | P1 | Claude `--max-budget-usd 0.50` | real | overshoot to $1.26, `error_max_budget_usd`, valid diff still produced |
