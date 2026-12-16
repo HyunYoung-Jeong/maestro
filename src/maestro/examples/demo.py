@@ -1,8 +1,12 @@
-"""`flow demo --fake`: the whole A (claude_lead) or B (codex_lead) loop on a generated example repo,
-with fake adapters only (no auth, no tmux, no network, no model calls).
+"""`flow demo --fake|--real`: the whole A (claude_lead) or B (codex_lead) loop on a generated example
+repo with a known regression (mean([]) must return 0.0).
 
-new -> attach-request -> submit -> lead implements (fake, commits) -> review round 1 returns F-01
-(blocking) -> respond fixed -> lead fixes -> review round 2 returns [] -> respond [] -> done.
+--fake: fake adapters only (no auth, no tmux, no network, no model calls). Round 1 returns F-01
+(blocking), the lead fixes it, round 2 returns [] -> done.
+--real: the real CLIs with the demo's low-effort models config (ADR-0006), a per-run real-call cap and
+a per-call Claude budget. A real reviewer may find nothing in round 1 ("done after round 1"). Every
+finding is answered "fixed" and the lead gets it in its next prompt. When the cap or the review
+rounds run out the run is left in needs_decision and the summary says so.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ def _git(root: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
 
 
-def _wait_done(p, run_id: str, job_id: str, timeout_s: float = 120) -> dict:
+def _wait_done(p, run_id: str, job_id: str, timeout_s: float) -> dict:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         out = reviews.wait(p.root, p.conn, run_id, job_id)
@@ -33,7 +37,16 @@ def _wait_done(p, run_id: str, job_id: str, timeout_s: float = 120) -> dict:
     raise MaestroError(f"demo review job {job_id} did not finish", code="demo_timeout")
 
 
-def demo(execution: str = "claude_lead", directory: str | None = None) -> dict:
+def _config(unit: list[str], real: dict | None) -> str:
+    out = f'[checks.unit]\ncommand = {json.dumps(unit)}\n\n'
+    if real is None:
+        return out + ('[adapters]\nmode = "fake"\nscenario = "orchestration/fake-scenario.json"\n\n'
+                      '[review]\nwait_seconds = 5\n')
+    return out + ('[adapters]\nmode = "real"\n\n[review]\n'
+                  + "".join(f"{k} = {json.dumps(v)}\n" for k, v in real.items()))
+
+
+def demo(execution: str = "claude_lead", directory: str | None = None, real: bool = False) -> dict:
     from ..cli import Project, new, submit  # late: cli imports this module lazily
 
     data = json.loads(files("maestro.examples").joinpath("demo.json").read_text("utf-8"))
@@ -49,12 +62,11 @@ def demo(execution: str = "claude_lead", directory: str | None = None) -> dict:
     scenario = {f"{lead}_lead#{i + 1}": {"write": w} for i, w in enumerate(data["lead_writes"])}
     scenario |= {f"{reviewer}_reviewer#{i + 1}": {"findings": f} for i, f in enumerate(data["review_findings"])}
     unit = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."]
-    project = {**data["files"],
-               "orchestration/fake-scenario.json": json.dumps(scenario, indent=2) + "\n",
-               "orchestration/config.toml":
-                   f'[checks.unit]\ncommand = {json.dumps(unit)}\n\n'
-                   '[adapters]\nmode = "fake"\nscenario = "orchestration/fake-scenario.json"\n\n'
-                   '[review]\nwait_seconds = 5\n'}
+    project = {**data["files"], "orchestration/config.toml": _config(unit, data["config_real"] if real else None)}
+    if real:
+        project["orchestration/models.yaml"] = data["models_real"]
+    else:
+        project["orchestration/fake-scenario.json"] = json.dumps(scenario, indent=2) + "\n"
     for rel, text in project.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text, "utf-8")
@@ -73,14 +85,20 @@ def demo(execution: str = "claude_lead", directory: str | None = None) -> dict:
     (inputs / "plan.json").write_text(json.dumps(sub(data["plan"])), "utf-8")
     submit(p, run_id, str(inputs / "brief.json"), str(inputs / "plan.json"))
 
-    rounds = []
-    for i, _ in enumerate(data["review_findings"]):
-        reviews.lead_implement(root, p.conn, run_id, "T-1")
-        req = reviews.request_review(root, p.conn, run_id)
-        if req["state"] != "reviewing":
-            raise MaestroError(f"demo round {i + 1}: review not started ({req['state']})", code="demo_failed",
-                               detail=req)
-        _wait_done(p, run_id, req["job_id"])
+    rounds, outcome = [], None
+    wait_s = 2 * (data["config_real"]["timeout_seconds"] if real else 60) + 60
+    while outcome is None:
+        try:
+            reviews.lead_implement(root, p.conn, run_id, "T-1")
+            req = reviews.request_review(root, p.conn, run_id)
+            if req["state"] != "reviewing":
+                outcome = {"stopped": "review_not_started", "state": req["state"], "reason": req.get("reason")}
+                break
+            _wait_done(p, run_id, req["job_id"], wait_s)
+        except MaestroError as e:
+            outcome = {"stopped": e.code, "message": str(e), **{k: v for k, v in e.details.items()
+                                                               if k in ("failure", "next_command", "used", "cap")}}
+            break
         j = reviews.job(p.conn, run_id, req["job_id"])
         findings = reviews._findings(p.conn, root, j)
         responses = [{"finding_id": f["id"], "status": "fixed", "note": "fixed in the next candidate"}
@@ -88,20 +106,34 @@ def demo(execution: str = "claude_lead", directory: str | None = None) -> dict:
         resp = reviews.respond(root, p.conn, run_id, {"job_id": j["job_id"], "scope_id": j["scope_id"],
                                                       "candidate_id": j["candidate_id"], "responses": responses})
         rounds.append({"round": j["round"], "job_id": j["job_id"], "candidate_sha": req["candidate_sha"],
-                       "findings": [f["id"] for f in findings], "after_respond": resp["state"]})
+                       "findings": [{k: f[k] for k in ("id", "severity", "location")} for f in findings],
+                       "after_respond": resp["state"]})
+        if resp["state"] != "implementing":
+            outcome = {"stopped": resp["state"]}
 
     run = store.get_run(p.conn, run_id)
     states = [r[0] for r in p.conn.execute(
         "SELECT to_state FROM events WHERE run_id=? AND to_state IS NOT NULL ORDER BY seq", (run_id,))]
     cands = [r["candidate_sha"] for r in p.conn.execute(
-        "SELECT candidate_sha FROM candidates WHERE run_id=? ORDER BY rowid", (run_id,))]
+        "SELECT candidate_sha FROM candidates WHERE run_id=? ORDER BY seq", (run_id,))]
     final = reviews.latest_candidate(p.conn, run_id, run["plan_version"], "T-1")
-    calls = {f"{r['role']}.{r['method']}": r["n"] for r in p.conn.execute(
-        "SELECT role, method, COUNT(*) AS n FROM invocations WHERE run_id=? GROUP BY role, method ORDER BY role",
-        (run_id,))}
-    return {"demo_dir": str(root), "run_id": run_id, "execution": execution, "lead": f"{lead}_lead",
-            "reviewer": f"{reviewer}_reviewer", "final_state": run["state"], "states_visited": states,
-            "rounds": rounds, "candidate_shas": cands, "reviewed_sha": rounds[-1]["candidate_sha"],
-            "final_sha": final["candidate_sha"],
-            "reviewed_sha_equals_final": rounds[-1]["candidate_sha"] == final["candidate_sha"],
-            "invocations": calls}
+    calls, per_call = {}, []
+    for r in p.conn.execute("SELECT * FROM invocations WHERE run_id=? ORDER BY id", (run_id,)):
+        key = f"{r['role']}.{r['method']}"
+        calls[key] = calls.get(key, 0) + 1
+        res = json.loads(r["result"]) if r["result"] else {}
+        usage = res.get("usage") or {}
+        per_call.append({"role": r["role"], "method": r["method"], "adapter": r["adapter"],
+                         "ok": None if r["ok"] is None else bool(r["ok"]), "failure": res.get("failure"),
+                         "requested_model": res.get("requested_model"), "observed_model": res.get("observed_model"),
+                         "duration_s": res.get("duration_s"), "tokens": usage.get("tokens"),
+                         "cost_usd": usage.get("cost_usd"), "usage_reason": res.get("usage_reason")})
+    reviewed = rounds[-1]["candidate_sha"] if rounds else None
+    final_sha = final["candidate_sha"] if final else None
+    return {"demo_dir": str(root), "run_id": run_id, "mode": "real" if real else "fake", "execution": execution,
+            "lead": f"{lead}_lead", "reviewer": f"{reviewer}_reviewer", "final_state": run["state"],
+            "outcome": outcome, "next_command": reviews.next_command(p.conn, run_id),
+            "states_visited": states, "rounds": rounds, "candidate_shas": cands, "reviewed_sha": reviewed,
+            "final_sha": final_sha, "reviewed_sha_equals_final": reviewed is not None and reviewed == final_sha,
+            "invocations": calls, "invocation_details": per_call,
+            "total_cost_usd": round(sum(c["cost_usd"] or 0 for c in per_call), 4)}

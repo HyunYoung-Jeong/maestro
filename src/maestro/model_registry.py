@@ -37,6 +37,7 @@ def load_models(root: Path) -> dict:
             _bad(f"registry.{key} needs a string 'adapter'")
         if "model_id" not in entry or not (entry["model_id"] is None or isinstance(entry["model_id"], str)):
             _bad(f"registry.{key}.model_id must be a string or null")
+        _check_effort_map(key, entry.get("effort_map"))
     for role, spec in roles.items():
         if not isinstance(spec, dict):
             _bad(f"roles.{role} must be a mapping")
@@ -48,6 +49,38 @@ def load_models(root: Path) -> dict:
             if item.get("effort") not in EFFORTS:
                 _bad(f"{where}.effort must be one of {sorted(EFFORTS)}")
     return doc
+
+
+def _check_effort_map(key: str, emap) -> None:
+    """ADR-0001 C8: effort_map {<effort>: {flags: [name, value, ...]} | {model_id: str} | "unsupported"}.
+    Values come only from config; which flags an adapter accepts is checked again at call time."""
+    if emap is None:
+        return
+    if not isinstance(emap, dict):
+        _bad(f"registry.{key}.effort_map must be a mapping")
+    for effort, v in emap.items():
+        where = f"registry.{key}.effort_map.{effort}"
+        if effort not in EFFORTS:
+            _bad(f"{where}: effort must be one of {sorted(EFFORTS)}")
+        if v == "unsupported":
+            continue
+        if not isinstance(v, dict) or not v or set(v) - {"flags", "model_id"}:
+            _bad(f"{where} must be 'unsupported' or a mapping with flags and/or model_id")
+        flags = v.get("flags", [])
+        if not isinstance(flags, list) or len(flags) % 2 or not all(isinstance(f, str) and f for f in flags):
+            _bad(f"{where}.flags must be a list of [flag, value] string pairs")
+        if "model_id" in v and not (isinstance(v["model_id"], str) and v["model_id"]):
+            _bad(f"{where}.model_id must be a non-empty string")
+
+
+def real_status(model_id, effort: str, emap) -> str:
+    """Whether a role may make a real call: configured | unconfigured: <why> | unsupported."""
+    if not model_id:
+        return "unconfigured: model_id is null"
+    entry = (emap or {}).get(effort)
+    if entry is None:
+        return f"unconfigured: no effort_map entry for effort {effort!r}"
+    return "unsupported" if entry == "unsupported" else "configured"
 
 
 def policy_hash(doc: dict) -> str:
@@ -67,6 +100,8 @@ def resolve_roles(doc: dict) -> dict:
             "effort_map": entry.get("effort_map"),
             # null model_id = configuration incomplete: real calls for this role are blocked.
             "status": "configured" if entry["model_id"] else "unconfigured",
+            # a real call also needs an effort_map entry for this effort (ADR-0001 C8, ADR-0006)
+            "real_status": real_status(entry["model_id"], spec["effort"], entry.get("effort_map")),
         }
     return out
 

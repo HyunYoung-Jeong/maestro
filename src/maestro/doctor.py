@@ -1,0 +1,103 @@
+"""`flow doctor`: an offline environment report. It never calls a model: the only processes it
+starts are `git --version` and `<cli> --version` for CLIs found on PATH."""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from . import MaestroError
+from . import context as ctx
+from . import memory_bridge, reviews, spec, store
+from . import model_registry as mr
+from .adapters import FINDINGS_SCHEMA
+from .adapters.base import _validator
+
+CLIS = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
+# (capability, enforced | unavailable | unverified, evidence). Static: changes only with a new probe/ADR.
+CAPABILITIES = (
+    ("claude reviewer: read-only (Read,Grep,Glob, dontAsk)", "enforced", "ADR-0002"),
+    ("claude: global/project instructions blocked (--safe-mode, auto-memory off)", "enforced", "ADR-0002"),
+    ("claude lead: edits under --safe-mode + acceptEdits", "enforced", "ADR-0006"),
+    ("claude lead: run tests with Bash", "unavailable", "ADR-0006: denied in -p mode; runtime runs checks"),
+    ("claude: --max-budget-usd as a hard cap", "unavailable", "ADR-0002 rule 2: soft; runtime caps real calls"),
+    ("codex reviewer: read-only sandbox (-s read-only)", "enforced", "ADR-0002"),
+    ("codex: ~/.codex/AGENTS.md blocked by a temp CODEX_HOME", "enforced", "ADR-0002 rule 4"),
+    ("codex: project AGENTS.md blocked", "unavailable", "ADR-0002/0006: always loaded; reviewers run in packet dirs"),
+    ("codex lead resume (exec resume) for writing", "unavailable", "ADR-0006: resumed threads run read-only"),
+    ("codex lead: fresh exec -s workspace-write per round", "enforced", "ADR-0006"),
+    ("agy read-only structured output (plan mode, sandbox, deny settings)", "enforced", "ADR-0006"),
+    ("observed model reported", "unverified", "ADR-0002: claude only; codex/agy unreported"),
+    ("network denied as a sandbox property", "unverified", "ADR-0002"),
+    ("subagent/worker event observation", "unverified", "ADR-0002"),
+    ("interactive controllers", "unverified", "ADR-0002"),
+    ("background completion notification", "unverified", "ADR-0002"),
+    ("Agent Teams panes", "unverified", "ADR-0002"),
+    ("Slack", "unverified", "ADR-0002"),
+    ("`<cli> --version` (used by this report)", "unverified", "not measured in ADR-0002"),
+)
+
+
+def _run(argv) -> dict:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    out = (p.stdout or p.stderr).strip().splitlines()
+    return {"ok": p.returncode == 0, "output": out[0] if out else "", "exit_code": p.returncode}
+
+
+def _check(fn) -> dict:
+    try:
+        return {"status": "ok", **(fn() or {})}
+    except (MaestroError, OSError, ValueError) as e:
+        return {"status": "error", "error": str(e)}
+
+
+def _fts5_trigram() -> bool:
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')")
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        db.close()
+
+
+def _schemas() -> dict:
+    _validator(str(FINDINGS_SCHEMA))
+    names = ["brief-v2.schema.json", "plan-v3.schema.json"]
+    for n in names:
+        spec._validator(n)
+    return {"compiled": [*names, FINDINGS_SCHEMA.name]}
+
+
+def report(cwd: Path) -> dict:
+    out = {"runtime": store.runtime_origin(), "python": {"version": sys.version.split()[0],
+                                                          "executable": sys.executable},
+           "git": _run(["git", "--version"]),
+           "sqlite": {"version": sqlite3.sqlite_version, "fts5_trigram": _fts5_trigram()},
+           "clis": {}, "capabilities": [{"capability": c, "status": s, "evidence": e} for c, s, e in CAPABILITIES]}
+    for adapter, name in CLIS.items():
+        path = shutil.which(name)
+        out["clis"][adapter] = {"path": path, **(_run([path, "--version"]) if path else {"ok": False})}
+    out["schemas"] = _check(_schemas)
+    try:
+        root = ctx.project_root(cwd)
+    except MaestroError as e:
+        out["project"] = {"status": "error", "error": str(e)}
+        return out
+    out["project"] = {"root": str(root), "status": "ok"}
+    out["config"] = _check(lambda: {"adapters_mode": reviews.adapter_mode(root),
+                                    "max_real_calls": reviews.config(root).get("review", {}).get(
+                                        "max_real_calls", reviews.DEFAULT_MAX_REAL_CALLS),
+                                    "checks": sorted(mr.registered_checks(root))})
+    out["memory_policy"] = _check(lambda: {"provider": memory_bridge.load_policy(root)["provider"]})
+    out["models"] = _check(lambda: {"roles": {
+        role: {k: r[k] for k in ("adapter", "model_ref", "model_id", "effort", "real_status")}
+        for role, r in mr.resolve_roles(mr.load_models(root)).items()}})
+    return out

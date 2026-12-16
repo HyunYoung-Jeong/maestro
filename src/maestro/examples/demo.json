@@ -124,5 +124,12 @@
       }
     ],
     []
-  ]
+  ],
+  "models_real": "# Demo registry for `flow demo --real`: only the low-effort values measured in ADR-0006.\nschema_version: 1\nregistry:\n  sonnet:\n    adapter: claude\n    model_id: sonnet\n    effort_map: {low: {flags: [\"--effort\", \"low\"]}}\n  astra:\n    adapter: codex\n    model_id: gpt-6.3-astra\n    effort_map: {low: {flags: [\"-c\", \"model_reasoning_effort=low\"]}}\nroles:\n  claude_lead: {model_ref: sonnet, effort: low, fallback: []}\n  claude_reviewer: {model_ref: sonnet, effort: low, fallback: []}\n  codex_lead: {model_ref: astra, effort: low, fallback: []}\n  codex_reviewer: {model_ref: astra, effort: low, fallback: []}\npolicy:\n  max_attempts_per_job: 1\n  allow_unverified_effort: false\n",
+  "config_real": {
+    "max_real_calls": 6,
+    "max_usd": 0.5,
+    "timeout_seconds": 300,
+    "wait_seconds": 30
+  }
 }

@@ -263,6 +263,9 @@ def test_claude_implement_start_resume_and_budget_overrun(stub, tmp_path):
     assert uuid.UUID(argv[argv.index("--session-id") + 1]) and argv[-2:] == ["--", PROMPT]
     assert res.session_id == "sess-1"  # the id the CLI reports wins over the pre-assigned one
     assert argv[argv.index("--permission-mode") + 1] == "acceptEdits" and "--safe-mode" in argv
+    assert "--strict-mcp-config" in argv and argv[argv.index("--tools") + 1] == "Read,Edit,Write,Glob,Grep"
+    assert "Bash" not in " ".join(argv)                           # ADR-0006: no Bash for the lead
+    assert stub.record["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert Path(stub.record["cwd"]).resolve() == wt.resolve()
     stub.play(claude_out(is_error=True, subtype="error_max_budget_usd"), rc=1)
     res = claude.implement(wt, stub.packet, cfg, session="sess-1", **kw)
@@ -272,7 +275,7 @@ def test_claude_implement_start_resume_and_budget_overrun(stub, tmp_path):
     assert res.extra["subtype"] == "error_max_budget_usd" and res.usage is not None
 
 
-def test_codex_implement_start_and_resume(stub, tmp_path):
+def test_codex_implement_is_always_a_fresh_isolated_exec(stub, tmp_path):
     wt = tmp_path / "wt"
     wt.mkdir()
     cfg = {**CFG["codex"], "role": "codex_lead"}
@@ -282,9 +285,13 @@ def test_codex_implement_start_and_resume(stub, tmp_path):
     argv = stub.record["argv"]
     assert res.ok and res.session_id == "thr-1" and res.payload == {"result": "changed calc.py"}
     assert argv[argv.index("-s") + 1] == "workspace-write" and "--ephemeral" not in argv
-    assert stub.record["env"]["CODEX_HOME"] is None
-    res = codex.implement(wt, stub.packet, cfg, session="thr-1", **kw)
-    assert stub.record["argv"] == ["exec", "resume", "--json", "thr-1", "do it"]
+    assert "--ignore-user-config" in argv and "--ignore-rules" in argv and argv[-1] == "do it"
+    assert Path(stub.record["cwd"]).resolve() == wt.resolve()
+    home = stub.record["codex_home"]
+    assert list(home) == ["auth.json"] and home["auth.json"]["link"]  # only the auth symlink
+    res = codex.implement(wt, stub.packet, cfg, session="thr-1", **kw)  # never `exec resume`
+    assert "resume" not in stub.record["argv"] and stub.record["argv"][:2] == ["exec", "--json"]
+    assert res.extra["resume"].startswith("not used")
 
 
 def test_fake_adapter_scenario_and_counting(tmp_path):

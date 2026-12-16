@@ -16,9 +16,10 @@ REVIEW_ISO = ["--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
               "--disallowedTools", "Edit,Write,Bash,WebFetch,WebSearch", "--permission-mode", "dontAsk",
               "--no-session-persistence"]
 REVIEW_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
-# Lead: rule 3 lean context + the author tool set used in baseline.py.
+# Lead (ADR-0006): lean context, acceptEdits, no Bash (denied in -p mode; the runtime runs checks).
 LEAD = ["--safe-mode", "--strict-mcp-config", "--permission-mode", "acceptEdits",
         "--tools", "Read,Edit,Write,Glob,Grep"]
+LEAD_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 def _prepare(role_cfg, budget: Budget, res: InvocationResult) -> list[str] | None:
@@ -93,7 +94,7 @@ def implement(worktree: Path, packet_dir: Path, role_cfg: dict, session: str | N
     res.extra["packet_dir"] = str(packet_dir)
     args = [*head, *LEAD, *(["--resume", session] if session else ["--session-id", res.session_id]),
             "--", prompt]
-    doc = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(worktree), {},
+    doc = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(worktree), LEAD_ENV,
                               budget.timeout_s, out_dir))
     if doc is None:
         return res

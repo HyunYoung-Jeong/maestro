@@ -464,8 +464,11 @@ def _parser() -> argparse.ArgumentParser:
     g = s.add_mutually_exclusive_group()
     g.add_argument("--restart", action="store_true")
     g.add_argument("--check", action="store_true")
+    sub.add_parser("doctor")
     s = sub.add_parser("demo")
-    s.add_argument("--fake", action="store_true")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--fake", action="store_true")
+    g.add_argument("--real", action="store_true")
     s.add_argument("--execution", choices=("claude_lead", "codex_lead"), default="claude_lead")
     s.add_argument("--dir")
     s = sub.add_parser("_run-job")
@@ -479,9 +482,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "demo":
             from .examples.demo import demo
-            if not args.fake:
-                raise MaestroError("only `demo --fake` is available", code="fake_required")
-            out = demo(args.execution, args.dir)
+            if not (args.fake or args.real):
+                raise MaestroError("choose `demo --fake` or `demo --real`", code="fake_required")
+            out = demo(args.execution, args.dir, real=args.real)
+        elif args.cmd == "doctor":
+            from .doctor import report
+            out = report(Path.cwd())
         else:
             out = _dispatch(Project(Path.cwd()), args)
     except MaestroError as e:

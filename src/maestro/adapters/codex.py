@@ -1,13 +1,16 @@
 """Codex adapter (`codex exec --json`), options as verified in ADR-0002 / scripts/step0.
 
-Not used (unverified on codex-cli 0.177.4): `-o/--output-last-message`, `--` before the prompt,
-`-s` on `exec resume`. The final answer is read from the `--json` event stream instead.
+Not used: `--` before the prompt and `-s` on `exec resume` (unverified); `-o` (verified in
+ADR-0006, but not needed: the final answer is read from the `--json` event stream).
+Leads never `exec resume` (ADR-0006: a resumed thread runs read-only); every lead round is a
+fresh `exec -s workspace-write` whose prompt carries the packet and the previous findings.
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from .base import (Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model,
@@ -20,8 +23,19 @@ REVIEW_ISO = ["-s", "read-only", "--ephemeral", "--ignore-user-config", "--ignor
               "--skip-git-repo-check"]
 
 
+LEAD_ISO = ["-s", "workspace-write", "--ignore-user-config", "--ignore-rules"]
+
+
 def _auth_json() -> Path:
     return Path.home() / ".codex" / "auth.json"
+
+
+@contextmanager
+def _isolated_home():
+    """Fresh CODEX_HOME holding only a symlink to auth.json: ~/.codex/AGENTS.md is not loaded."""
+    with tempfile.TemporaryDirectory(prefix="maestro-codexhome-") as home:
+        (Path(home) / "auth.json").symlink_to(_auth_json())
+        yield {"CODEX_HOME": home}
 
 
 def _parse(res: InvocationResult, stdout: str | None) -> str | None:
@@ -82,16 +96,13 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
     model = _model(role_cfg, res)
     if model is None:
         return res
-    auth = _auth_json()
-    if not auth.is_file():
+    if not _auth_json().is_file():
         return res.fail("unconfigured", "codex auth.json not found")
     args = ["exec", "--json", *model, *REVIEW_ISO, "--output-schema", str(Path(schema).resolve()),
             safe_positional(prompt)]
-    # Fresh CODEX_HOME holding only a symlink to auth.json: the global ~/.codex/AGENTS.md is not loaded.
-    with tempfile.TemporaryDirectory(prefix="maestro-codexhome-") as home:
-        (Path(home) / "auth.json").symlink_to(auth)
-        text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir),
-                                   {"CODEX_HOME": home}, budget.timeout_s, out_dir))
+    with _isolated_home() as env:
+        text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), env,
+                                   budget.timeout_s, out_dir))
     if text is None:
         return res
     try:
@@ -104,19 +115,19 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
 def implement(worktree: Path, packet_dir: Path, role_cfg: dict, session: str | None = None, *,
               prompt: str, out_dir: Path, job_id: str, budget: Budget,
               attempt_id: str | None = None) -> InvocationResult:
-    """Start (`exec`, workspace-write) or resume (`exec resume <thread_id>`) a lead session."""
+    """A fresh `exec -s workspace-write` in `worktree`. `session` is ignored on purpose: resuming
+    would run read-only (ADR-0006), so the prompt must carry the previous round's findings."""
     res = new_result(NAME, role_cfg, job_id, attempt_id, worktree)
     model = _model(role_cfg, res)
     if model is None:
         return res
-    res.extra["packet_dir"] = str(packet_dir)
-    if session:  # verified form: codex exec resume --json <id> <prompt> (model/sandbox from the thread)
-        res.session_id = session
-        args = ["exec", "resume", "--json", session, safe_positional(prompt)]
-    else:
-        args = ["exec", "--json", *model, "-s", "workspace-write", safe_positional(prompt)]
-    text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(worktree), {},
-                               budget.timeout_s, out_dir))
+    if not _auth_json().is_file():
+        return res.fail("unconfigured", "codex auth.json not found")
+    res.extra.update(packet_dir=str(packet_dir), resume="not used (ADR-0006)", previous_session=session)
+    args = ["exec", "--json", *model, *LEAD_ISO, safe_positional(prompt)]
+    with _isolated_home() as env:
+        text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(worktree), env,
+                                   budget.timeout_s, out_dir))
     if text is not None:
         res.payload = {"result": text}
     return res

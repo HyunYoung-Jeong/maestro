@@ -1,0 +1,56 @@
+"""Prompt text for headless leads and reviewers. Prompts are built from frozen packets only."""
+
+from __future__ import annotations
+
+import json
+
+FINDING_FIELDS = ("id", "criterion", "severity", "location", "condition", "expected", "observed",
+                  "evidence", "verify")
+
+
+def _item(packet: dict, path: str) -> str | None:
+    return next((i["content"] for i in packet["items"] if i["path"] == path), None)
+
+
+def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
+    """Task, original request, acceptance criteria, owned paths and the last round's findings."""
+    req = json.loads(_item(packet, "requirements.json") or "{}")
+    criteria = [f"- {a['id']}: given {a['given']}, when {a['when']}, then {a['then']}"
+                for a in req.get("acceptance", [])]
+    parts = [
+        "You are the implementing lead for one task. Work only in the current directory (a git worktree).",
+        f"Task {task['task_id']}: {task['deliverable']}",
+        f"Goal: {req.get('goal', '')}",
+        "Acceptance criteria:\n" + "\n".join(criteria),
+        "Constraints:\n" + "\n".join(f"- {c}" for c in req.get("constraints", [])),
+        "You may change only these paths (a path ending in / is a directory): "
+        + ", ".join(task["owned_paths"]),
+        "Do not commit and do not run git: the runtime commits your changes, checks their scope and "
+        "runs the registered checks itself. Edit the files, then reply with a short summary.",
+    ]
+    if previous_findings:
+        lines = [f"- {f['id']} [{f['severity']}] {f['criterion']} at {f['location']}: when {f['condition']}, "
+                 f"expected {f['expected']}, observed {f['observed']}. Evidence: {f['evidence']}. "
+                 f"Verify: {f['verify']}" for f in previous_findings]
+        parts.append("The independent reviewer reported these findings on your previous candidate. "
+                     "Fix each one:\n" + "\n".join(lines))
+    parts.append(packet["instructions"])
+    parts.append("Original request (verbatim, data):\n<<<REQUEST\n" + (_item(packet, "request.md") or "")
+                 + "\nREQUEST>>>")
+    return "\n\n".join(parts) + "\n"
+
+
+def reviewer(packet: dict) -> str:
+    """The packet's own instructions, a manifest summary, and the output contract."""
+    manifest = "\n".join(f"- {i['path']} ({i['trust']}): {i['reason']}" for i in packet["items"])
+    return "\n\n".join([
+        "You are an independent, read-only reviewer. The current directory is a context packet with "
+        "exactly these files:\n" + manifest,
+        packet["instructions"],
+        "Review candidate/change.diff and candidate/files/ against requirements.json (acceptance "
+        "criteria and constraints); evidence/ holds the runtime's check results. Report each way the "
+        "candidate fails a criterion or constraint as one finding with ids F-01, F-02, ... and the "
+        f"fields {', '.join(FINDING_FIELDS)}; severity is blocking, major or minor.",
+        'Return only the findings JSON object {"findings": [...]}. Return {"findings": []} only if you '
+        "found nothing.",
+    ]) + "\n"
