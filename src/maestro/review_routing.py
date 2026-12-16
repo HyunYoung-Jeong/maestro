@@ -52,6 +52,7 @@ DEFAULT_POLICY = {"schema_version": 1, "default_class": "routine",
                                           "isolation": "materialized_packet", "reveal": "after_all_initial"}},
                   "rules": []}
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+MAX_SLOTS = 64  # per class minimum and per task's plan slots
 
 
 # --- policy ------------------------------------------------------------------------------------
@@ -63,7 +64,7 @@ def _bad(msg: str):
 def _keys(obj, where: str, required, optional=()) -> None:
     if not isinstance(obj, dict):
         _bad(f"{where} must be a mapping")
-    if unknown := sorted(set(obj) - set(required) - set(optional)):
+    if unknown := sorted(set(obj) - set(required) - set(optional), key=str):
         _bad(f"{where}: unknown keys {unknown}")
     if missing := sorted(set(required) - set(obj)):
         _bad(f"{where}: missing keys {missing}")
@@ -95,6 +96,8 @@ def validate_policy(doc) -> dict:
         _keys(c, where, ("min_slots", "isolation", "reveal"))
         if not isinstance(c["min_slots"], list) or not c["min_slots"]:
             _bad(f"{where}.min_slots must be a non-empty list")
+        if len(c["min_slots"]) > MAX_SLOTS:
+            _bad(f"{where}.min_slots has {len(c['min_slots'])} entries; at most {MAX_SLOTS}")
         for i, s in enumerate(c["min_slots"]):
             _keys(s, f"{where}.min_slots[{i}]", ("mode", "phases"))
             _str(s["mode"], f"{where}.min_slots[{i}].mode", MODE_LEVELS)
@@ -116,12 +119,16 @@ def validate_policy(doc) -> dict:
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a mapping with a repeated key (safe_load keeps the last one, which
-    could silently replace a stronger requirement)."""
+    """SafeLoader that refuses a mapping with a repeated explicit key (safe_load keeps the last one,
+    which could silently replace a stronger requirement). Merge keys (`<<`) are flattened first;
+    an explicit key may override a merged one, as in YAML."""
 
     def construct_mapping(self, node, deep=False):
         keys = []
-        for key_node, _ in node.value:
+        explicit = [k for k, _ in node.value if k.tag != "tag:yaml.org,2002:merge"]
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+        for key_node in explicit:
             key = self.construct_object(key_node, deep=True)
             if key in keys:
                 raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
@@ -133,12 +140,34 @@ FLOOR = {"mode": "independent", "phases": ["initial"]}   # spec 2.5: always requ
 
 
 def _covers(minimum: list[dict], slots: list[dict]) -> bool:
-    """Every minimum entry matched by its own distinct slot (small bipartite matching)."""
-    if not minimum:
-        return True
-    m, rest = minimum[0], minimum[1:]
-    return any(s["mode"] == m["mode"] and set(m["phases"]) <= set(s["phases"])
-               and _covers(rest, slots[:i] + slots[i + 1:]) for i, s in enumerate(slots))
+    """Every minimum entry matched by its own distinct slot: bipartite matching by augmenting paths
+    (breadth-first, no recursion; polynomial, both sides capped at MAX_SLOTS)."""
+    fits = [[j for j, s in enumerate(slots) if s["mode"] == m["mode"] and set(m["phases"]) <= set(s["phases"])]
+            for m in minimum]
+    owner, slot_of = {}, {}  # slot index -> minimum index, and back
+    for i in range(len(minimum)):
+        prev, frontier, end = {}, [i], None
+        while frontier and end is None:
+            nxt = []
+            for a in frontier:
+                for j in fits[a]:
+                    if j not in prev:
+                        prev[j] = a
+                        if j not in owner:
+                            end = j
+                            break
+                        nxt.append(owner[j])
+                if end is not None:
+                    break
+            frontier = nxt
+        if end is None:
+            return False
+        while end is not None:  # flip the path back to i
+            a = prev[end]
+            freed = slot_of.get(a)
+            owner[end], slot_of[a] = a, end
+            end = freed
+    return True
 
 
 def load(root: Path) -> tuple[dict, str, str | None]:
@@ -149,8 +178,8 @@ def load(root: Path) -> tuple[dict, str, str | None]:
     data = path.read_bytes()
     try:
         doc = yaml.load(data, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-    except yaml.YAMLError as e:
-        _bad(f"not valid YAML: {e}")
+    except (yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError) as e:
+        _bad(f"not valid YAML: {type(e).__name__}: {e}")
     return validate_policy(doc), str(POLICY_PATH), sha256(data)
 
 
@@ -170,6 +199,9 @@ def snapshot(root: Path, plan: dict) -> dict:
         classes[t["task_id"]] = cls
         mine = [s for s in plan["review_slots"]
                 if s["required"] and s["scope_id"] == t["task_id"] and s["reviewer"] != t["owner"]]
+        if len(mine) > MAX_SLOTS:
+            raise MaestroError(f"plan: {t['task_id']} has {len(mine)} required slots; at most {MAX_SLOTS}",
+                               code="invalid_plan", task_id=t["task_id"])
         for c, minimum in [("floor", [FLOOR])] + [(c, policy["classes"][c]["min_slots"]) for c in cls]:
             if not _covers(minimum, mine):
                 need = ", ".join(f"{m['mode']} {m['phases']}" for m in minimum)
@@ -264,6 +296,8 @@ def check_verdicts(packet: dict, payload: dict) -> tuple[str | None, dict]:
     (the packet is hash-checked; job rows and result files are not consulted again). Returns
     (problem or None, {job_id: sha256} of those records)."""
     shown = [json.loads(i["content"]) for i in packet["items"] if i["path"].startswith("prior-reviews/")]
+    if not shown:  # reveal/reconciliation always judge sealed records; none means a wrong packet
+        return "no sealed earlier records in the packet", {}
     hashes = {r["job_id"]: r["result_sha256"] for r in shown}
     old = {f["ref"]: f["id"] for r in shown for f in r["findings"]}
     refs = [v["ref"] for v in payload.get("verdicts", [])]

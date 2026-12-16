@@ -7,6 +7,7 @@ claim. File names are data: spaces, unicode and leading dashes pass through unto
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
 
 from . import MaestroError
@@ -15,7 +16,7 @@ from .context import git
 from .spec import norm_path
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_SHA = re.compile(r"[0-9a-f]{40}")
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # SHA-1 and SHA-256 repositories
 GITLINK = "160000"
 
 
@@ -25,12 +26,26 @@ def _check_id(kind: str, value: str) -> str:
     return value
 
 
+def _covers(path: str, owned_paths, form) -> bool:
+    path = form(path)
+    return any(path == o or (o.endswith("/") and path.startswith(o)) for o in map(form, owned_paths))
+
+
+def _nfc(p: str) -> str:
+    return unicodedata.normalize("NFC", p)
+
+
 def in_scope(path: str, owned_paths) -> bool:
     """`path` is a changed file. Owned entries are files or directories ending in '/'.
-    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`. Compared in
-    spec.norm_path form (case and Unicode normalisation aliases count as the same path)."""
-    path = norm_path(path)
-    return any(path == o or (o.endswith("/") and path.startswith(o)) for o in map(norm_path, owned_paths))
+    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`. Exact match
+    after Unicode NFC only: case folding never widens what a task may write."""
+    return _covers(path, owned_paths, _nfc)
+
+
+def case_collision(path: str, owned_paths) -> bool:
+    """`path` is not in scope but matches an owned entry once case is folded (on a case-insensitive
+    filesystem it would overwrite the owned file): reported on the violation, never allowed."""
+    return not in_scope(path, owned_paths) and _covers(path, owned_paths, norm_path)
 
 
 # --- worktrees ---------------------------------------------------------------------------------
@@ -143,7 +158,8 @@ def scope_check(repo: Path, task_id: str, base_sha: str, owned_paths, *,
     pending = uncommitted(worktree) if worktree is not None else []
     owned = sorted(owned_paths)
     # a gitlink (submodule) change is never in scope until an ADR allows submodules
-    violations = [{"task_id": task_id, "owned_paths": owned, **c}
+    violations = [{"task_id": task_id, "owned_paths": owned, **c,
+                   **({"case_collision": True} if case_collision(c["path"], owned) else {})}
                   for c in changes + pending if c.get("gitlink") or not in_scope(c["path"], owned)]
     return {"task_id": task_id, "base_sha": base_sha, "candidate_sha": cand, "owned_paths": owned,
             "changes": changes, "uncommitted": pending, "violations": violations,
@@ -160,10 +176,12 @@ def candidate_id(candidate_sha: str, artifact_list: list[dict]) -> str:
 
 
 def freeze_candidate(repo: Path, run_dir: Path, run_id: str, task_id: str, base_sha: str,
-                     worktree: Path, owned_paths, artifacts: dict[str, Path] | None = None) -> dict:
+                     worktree: Path, owned_paths, artifacts: dict[str, Path] | None = None, *,
+                     plan_version: int | None = None) -> dict:
     """`flow ready` core. Requires a clean, in-scope worktree. Writes (write-once)
-    `tasks/<task>/candidates/<candidate_id>/{candidate.json,change.diff}` under run_dir and
-    returns {"candidate": doc, "files": {run-relative path: sha256}}. Same inputs -> same files."""
+    `tasks/<task>/candidates/[v<plan_version>/]<candidate_id>/{candidate.json,change.diff}` under
+    run_dir (keyed by plan version: the same commit under a later plan may own other paths) and
+    returns {"candidate": doc, "files": {run-relative path: sha256}, "path": run-relative dir}. Same inputs -> same files."""
     _check_id("task id", task_id)
     check = scope_check(repo, task_id, base_sha, owned_paths, worktree=worktree)
     if not check["ok"]:
@@ -183,8 +201,8 @@ def freeze_candidate(repo: Path, run_dir: Path, run_id: str, task_id: str, base_
     doc = {"schema_version": 1, "run_id": run_id, "task_id": task_id, "base_sha": check["base_sha"],
            "candidate_sha": cand, "candidate_id": cid, "owned_paths": check["owned_paths"],
            "changes": check["changes"], "artifacts": arts, "diff_sha256": sha256(diff)}
-    rel = f"tasks/{task_id}/candidates/{cid}"
+    rel = f"tasks/{task_id}/candidates/" + (f"v{plan_version}/" if plan_version is not None else "") + cid
     files = {}
     for name, data in (("change.diff", diff), ("candidate.json", pretty_json(doc))):
         files[f"{rel}/{name}"], _ = write_once(run_dir / rel / name, data)
-    return {"candidate": doc, "files": files}
+    return {"candidate": doc, "files": files, "path": rel}

@@ -343,7 +343,7 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
         raise MaestroError("the task has no worktree yet", code="no_worktree",
                            next_command=f"{FLOW} context {run_id} --task {task_id}")
     frozen = workspace.freeze_candidate(p.root, p.run_dir(run_id), run_id, task_id, run["base_sha"], wt,
-                                        task["owned_paths"])
+                                        task["owned_paths"], plan_version=run["plan_version"])
     cand = frozen["candidate"]
     with store.tx(p.conn):
         cur = p.run(run_id)

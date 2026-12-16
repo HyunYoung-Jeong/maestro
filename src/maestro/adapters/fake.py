@@ -33,6 +33,32 @@ def _inside(worktree: Path, rel: str) -> Path | None:
     return path
 
 
+def _write_beneath(worktree: Path, rel: str, text: str) -> None:
+    """Write worktree/rel walking one component at a time from a directory fd, each opened with
+    O_NOFOLLOW (a component swapped for a symlink after _inside() fails instead of escaping), and
+    never through a hard link (an existing file with more than one link is refused)."""
+    *dirs, name = Path(rel).parts
+    worktree.mkdir(parents=True, exist_ok=True)  # the root itself is the caller's
+    fd = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for d in dirs:
+            try:
+                os.mkdir(d, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nxt = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+        with os.fdopen(out, "w", encoding="utf-8") as f:
+            if (links := os.fstat(out).st_nlink) > 1:
+                raise OSError(f"{rel} has {links} hard links")
+            f.truncate(0)
+            f.write(text)
+    finally:
+        os.close(fd)
+
+
 class FakeAdapter:
     name = "fake"
 
@@ -85,10 +111,10 @@ class FakeAdapter:
             path = _inside(Path(worktree), rel)
             if path is None:  # nothing outside the worktree is ever touched
                 return res.fail("adapter_error", f"fake write {rel!r} leaves the worktree")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
+            try:
+                _write_beneath(Path(worktree), rel, text)
+            except OSError as e:
+                return res.fail("adapter_error", f"fake write {rel!r} refused: {e}")
         res.payload = {"result": step.get("result", "fake implementation done")}
         return res
 

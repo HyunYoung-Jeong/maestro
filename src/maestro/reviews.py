@@ -275,7 +275,7 @@ def record_candidate(conn, run_id: str, plan_version: int, task_id: str, base_sh
         conn.execute("INSERT INTO candidates (run_id, plan_version, task_id, candidate_id, candidate_sha, base_sha,"
                      " path, seq, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                      (run_id, plan_version, task_id, cand["candidate_id"], cand["candidate_sha"], base_sha,
-                      f"tasks/{task_id}/candidates/{cand['candidate_id']}", seq, store.now()))
+                      frozen["path"], seq, store.now()))
     return True
 
 
@@ -375,12 +375,28 @@ def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
     return proc.pid
 
 
-def _materialized(pk: dict) -> Path:
+PACKET_PREFIX = "maestro-packet-"
+
+
+def _materialized(pk: dict, j) -> Path:
     """A fresh packet dir outside the repository (the reviewer's cwd): nothing above it leads to
-    the run dir, the state DB or other reviewers' results. The caller removes it."""
-    dest = Path(tempfile.mkdtemp(prefix="maestro-packet-"))
-    packets.materialize(pk, dest)
+    the run dir, the state DB or other reviewers' results. Removed here if materializing fails,
+    else by the caller; `resume --restart` sweeps what a killed worker left."""
+    dest = Path(tempfile.mkdtemp(prefix=f"{PACKET_PREFIX}{j['run_id']}-{j['job_id']}-"))
+    try:
+        packets.materialize(pk, dest)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     return dest
+
+
+def _sweep_packets(conn, run_id: str) -> None:
+    """Remove packet dirs left by killed workers of this run's jobs that are not live now."""
+    for (job_id,) in conn.execute("SELECT job_id FROM review_jobs WHERE run_id=? AND state NOT IN ('queued','running')",
+                                  (run_id,)):
+        for d in Path(tempfile.gettempdir()).glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
@@ -405,12 +421,29 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
 
 
 def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
+    # a queued job may start long after scheduling: its plan's frozen policy must still be intact
+    plan = _frozen_json(conn, root, run_id, f"plan-v{j['plan_version']}.json")
+    _frozen_json(conn, root, run_id, plan["review_policy_ref"])
+    if (bound := _created_packet(conn, run_id, j["job_id"])) != j["packet_id"]:
+        raise MaestroError(f"job {j['job_id']} points at packet {j['packet_id']}, not the packet {bound} it was "
+                           "created with", code="artifact_mismatch", job_id=j["job_id"])
     pk = packets.load_packet(conn, root, run_id, j["packet_id"])
-    packet_dir = _materialized(pk)
+    packet_dir = _materialized(pk, j)
     try:
         return _run_in_packet(root, conn, run_id, j, pk, packet_dir)
     finally:
         shutil.rmtree(packet_dir, ignore_errors=True)
+
+
+def _created_packet(conn, run_id: str, job_id: str) -> str | None:
+    """The packet a job was created with, from the append-only event that inserted it."""
+    for (payload,) in conn.execute("SELECT payload FROM events WHERE run_id=? AND type IN"
+                                   " ('validation_passed','review_phase_started')", (run_id,)):
+        doc = json.loads(payload)
+        for rec in doc.get("isolation") or doc.get("jobs") or []:
+            if isinstance(rec, dict) and rec.get("job_id") == job_id:
+                return rec.get("packet_id")
+    return None
 
 
 def _run_in_packet(root: Path, conn, run_id: str, j, pk: dict, packet_dir: Path) -> dict:
@@ -555,7 +588,7 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
             pk, level, role, seen = _slot_packet(conn, root, run, plan, s, phase, cand, tree, evidence, prior)
             if pk["status"] != "ready":
                 with store.tx(conn):
-                    if store.get_run(conn, run_id)["state"] == "reviewing":
+                    if _phase_current(conn, root, run_id, versions, round_, plan, phase, cand, sealed):
                         store.apply_transition(conn, run_id, "decision_required",
                                                {"reason": "packet_blocked", "phase": phase, "slot_id": s["slot_id"],
                                                 "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
@@ -564,14 +597,8 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     finally:
         _discard(root, tree)
     with store.tx(conn):
-        cur = store.get_run(conn, run_id)
-        now = round_jobs(conn, run_id, versions[0], round_)
-        if cur["state"] != "reviewing" or (cur["plan_version"], cur["brief_version"]) != versions \
-                or round_jobs(conn, run_id, versions[0])[0]["round"] != round_ or any(j["state"] != "done" for j in now):
+        if not _phase_current(conn, root, run_id, versions, round_, plan, phase, cand, sealed):
             return []  # changed meanwhile, or another worker already started this phase
-        if {jid: store.artifact_sha(conn, run_id, ref) for jid, ref in
-                review_routing.gate(plan, now, phase).items()} != sealed:
-            return []  # the sealed set changed meanwhile
         inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], round_, specs)
         if inserted:
             store.append_event(conn, run_id, "review_phase_started",
@@ -580,6 +607,25 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     for jid in [x["job_id"] for x in inserted]:
         spawn(root, conn, run_id, jid)
     return [x["job_id"] for x in inserted]
+
+
+def _phase_current(conn, root: Path, run_id: str, versions: tuple, round_: int, plan, phase: str, cand,
+                   sealed: dict) -> bool:
+    """Inside tx: the run is still reviewing `versions`' round `round_` of `cand`, every job of it
+    done, and the sealed earlier results are the same bytes (re-read and hash-checked now, not
+    just their recorded hashes; a changed file raises artifact_missing)."""
+    cur = store.get_run(conn, run_id)
+    now = round_jobs(conn, run_id, versions[0], round_)
+    if cur["state"] != "reviewing" or (cur["plan_version"], cur["brief_version"]) != versions or not now \
+            or round_jobs(conn, run_id, versions[0])[0]["round"] != round_ or any(j["state"] != "done" for j in now) \
+            or any(j["candidate_id"] != cand["candidate_id"] for j in now):
+        return False
+    earlier, seen = review_routing.gate(plan, now, phase), {}
+    for j in now:
+        if j["job_id"] in earlier:
+            _result(conn, root, j)  # the bytes again, against the recorded hash
+            seen[j["job_id"]] = store.artifact_sha(conn, run_id, j["result_ref"])
+    return seen == sealed
 
 
 def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence, prior):
@@ -592,8 +638,9 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
     changes = [c for c in cand["changes"] if paths is None or workspace.in_scope(c["path"], paths)]
     files = sorted({c["path"] for c in changes if c["kind"] not in ("D", "R-from", "C-from")})
     if paths is None:
-        diff = (_run_dir(root, run["run_id"]) / "tasks" / cand["task_id"] / "candidates" / cand["candidate_id"]
-                / "change.diff").read_bytes().decode("utf-8", "replace")
+        row = conn.execute("SELECT path FROM candidates WHERE run_id=? AND plan_version=? AND candidate_id=?",
+                           (run["run_id"], plan["plan_version"], cand["candidate_id"])).fetchone()
+        diff = (_run_dir(root, run["run_id"]) / row["path"] / "change.diff").read_bytes().decode("utf-8", "replace")
     else:
         diff = git(tree, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", cand["base_sha"],
                    cand["candidate_sha"], "--", *sorted({f":(literal){c['path']}" for c in changes})) if changes else ""
@@ -713,9 +760,9 @@ def _pinned(conn, run_id: str, versions: tuple, states=("validating",), cand: di
     return run
 
 
-def _validation_failed(conn, run_id: str, versions: tuple, payload: dict) -> dict:
+def _validation_failed(conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None) -> dict:
     with store.tx(conn):
-        _pinned(conn, run_id, versions)
+        _pinned(conn, run_id, versions, cand=cand, guard=guard)
         store.apply_transition(conn, run_id, "validation_failed", payload)
     return {"run_id": run_id, "state": "implementing", "job_id": None, **payload,
             "next_command": f"{FLOW} review {run_id}"}
@@ -748,7 +795,7 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     integration.check_delegations(root, conn, run_id, task["task_id"], wt)
     rd = _run_dir(root, run_id)
     frozen = workspace.freeze_candidate(root, rd, run_id, task["task_id"], run["base_sha"], wt,
-                                        task["owned_paths"])  # leftover/out-of-scope -> paths, no job
+                                        task["owned_paths"], plan_version=versions[0])  # out-of-scope -> paths, no job
     cand = frozen["candidate"]
     with store.tx(conn):
         cur = _pinned(conn, run_id, versions, ("implementing", "validating"))
@@ -765,11 +812,17 @@ def request_review(root: Path, conn, run_id: str) -> dict:
         _discard(root, tree)
 
 
-def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, guard=None) -> dict:
+def _used(conn, run_id: str, plan_version: int) -> tuple[int, int]:
+    """(rounds, review calls) used so far under this plan version."""
+    return tuple(conn.execute("SELECT COALESCE(MAX(round), 0), COUNT(*) FROM review_jobs WHERE run_id=? AND plan_version=?",
+                        (run_id, plan_version)).fetchone())
+
+
+def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, guard=None, checks_cfg=None) -> dict:
     """Checks, budget and the initial jobs. Every transaction that schedules or parks the run
     re-checks that `cand` is still current (`_pinned` with cand and guard)."""
     run_id = run["run_id"]
-    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree)
+    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
     passed = all(c["status"] == "passed" for c in checks)
     with store.tx(conn):
         _pinned(conn, run_id, versions)
@@ -781,13 +834,10 @@ def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, g
                                        for c in checks]})
     base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
     if not passed:
-        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"})
+        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard)
 
     max_rounds, max_calls = _limits(conn, run_id, plan)
-    rounds_used = conn.execute("SELECT COALESCE(MAX(round), 0) FROM review_jobs WHERE run_id=? AND plan_version=?",
-                               (run_id, versions[0])).fetchone()[0]
-    calls_used = conn.execute("SELECT COUNT(*) FROM review_jobs WHERE run_id=? AND plan_version=?",
-                              (run_id, versions[0])).fetchone()[0]
+    rounds_used, calls_used = _used(conn, run_id, versions[0])
     if rounds_used + 1 > max_rounds or calls_used + calls_per_round(plan) > max_calls:
         info = {**base, "reason": "review_budget_exhausted", "rounds_used": rounds_used,
                 "max_review_rounds": max_rounds, "calls_used": calls_used, "max_review_calls": max_calls}
@@ -804,11 +854,14 @@ def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, g
         if pk["status"] != "ready":
             return _validation_failed(conn, run_id, versions,
                                       {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
-                                       "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
+                                       "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}}, cand, guard)
         specs.append((s, "initial", level, role, pk["packet_id"], seen))
 
     with store.tx(conn):
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
+        if _used(conn, run_id, versions[0]) != (rounds_used, calls_used):  # the round and budget, now
+            raise MaestroError("another review round ran meanwhile; this request is superseded, retry",
+                               code="version_conflict", round=rounds_used + 1)
         inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], rounds_used + 1, specs)
         jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
@@ -1039,6 +1092,7 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
             _check_roles(conn, root, run, sorted({j["role"] for j in stuck}))  # under the pinned mode
             for j in stuck:  # a CLI left running by a killed worker never overlaps the rerun
                 kill_attempt_groups(_job_dir(root, j) / "attempts")
+            _sweep_packets(conn, run_id)
             for j in stuck:
                 cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
                                    " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
@@ -1120,14 +1174,18 @@ def _previous_findings(conn, root: Path, run, task_id: str) -> list[dict]:
     return [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _findings(conn, root, j)]
 
 
-def _stage(wt: Path, paths: list[str]) -> None:
-    git(wt, "add", "-A", "--", *(f":(literal){p}" for p in paths))
+def _git_env(wt: Path, *args: str, env: dict, input: bytes | None = None) -> str:
+    proc = subprocess.run(["git", "-C", str(wt), "--literal-pathspecs", *args], capture_output=True, input=input,
+                          env={**os.environ, **env})
+    if proc.returncode != 0:
+        raise MaestroError(f"git {args[0]} failed: {proc.stderr.decode(errors='replace').strip()}", code="git_error")
+    return proc.stdout.decode("utf-8", "surrogateescape")
 
 
-def _staged_paths(wt: Path) -> set[str]:
-    """Both sides of every staged change (renames included), from `git diff --cached -z -M`."""
-    fields = git(wt, "diff", "--cached", "--name-status", "-z", "-M", "--no-ext-diff",
-                 "--ignore-submodules=none").split("\0")
+def _staged_paths(wt: Path, env: dict, head: str) -> set[str]:
+    """Both sides of every change between `head` and the index named in `env` (renames included)."""
+    fields = _git_env(wt, "diff-index", "--cached", "--name-status", "-z", "-M", "--no-ext-diff",
+                      "--ignore-submodules=none", head, "--", env=env).split("\0")
     out, i = set(), 0
     while i < len(fields) and fields[i]:
         n = 2 if fields[i][0] in "RC" else 1
@@ -1136,20 +1194,35 @@ def _staged_paths(wt: Path) -> set[str]:
     return out
 
 
-def commit_exact(wt: Path, approved: list[str], owned, message: str) -> None:
-    """Stage exactly `approved` (literal pathspecs), verify the index holds only those paths inside
-    `owned`, then commit under the runtime identity. A mismatch unstages and commits nothing."""
-    _stage(wt, approved)  # never `add -A .`
-    staged = _staged_paths(wt)
-    stray = sorted(p for p in staged if p not in approved or not workspace.in_scope(p, owned))
-    if stray or not staged:
-        git(wt, "reset", "-q")  # unstage; the worktree files are left as they are
-        raise MaestroError("staged changes differ from the scope-checked changes; nothing committed",
-                           code="scope_violation", staged=sorted(staged), approved=approved, stray=stray)
-    proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", message],
-                          capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
-    if proc.returncode != 0:
-        raise MaestroError(f"runtime commit failed: {proc.stderr.strip()}", code="git_error")
+def commit_exact(wt: Path, approved: list[str], owned, message: str) -> str:
+    """Commit exactly `approved` (literal paths, as they are in the worktree now) on the worktree's
+    branch, the way decisions.py commits (spec 3.1): a temporary index seeded from HEAD, only those
+    paths added, the tree checked (only approved paths, all inside `owned`), then commit-tree and
+    update-ref with the expected old tip. The shared index is never reset or used: afterwards only
+    the committed paths' entries are set to the committed entries. Returns the new commit."""
+    ref = git(wt, "symbolic-ref", "-q", "HEAD").strip()
+    head = git(wt, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    with tempfile.TemporaryDirectory(prefix="maestro-index-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        _git_env(wt, "read-tree", head, env=env)
+        _git_env(wt, "add", "-A", "--", *approved, env=env)  # never `add -A .`
+        staged = _staged_paths(wt, env, head)
+        stray = sorted(p for p in staged if p not in approved or not workspace.in_scope(p, owned))
+        if stray or not staged:
+            raise MaestroError("staged changes differ from the scope-checked changes; nothing committed",
+                               code="scope_violation", staged=sorted(staged), approved=approved, stray=stray)
+        tree = _git_env(wt, "write-tree", env=env).strip()
+    new = _git_env(wt, "commit-tree", tree, "-p", head, "-m", message, env=RUNTIME_AUTHOR).strip()
+    _git_env(wt, "update-ref", "-m", message, ref, new, head, env={})  # fails if the branch moved meanwhile
+    # the live index: exactly the committed paths now match the commit (nothing else is touched)
+    entries = _git_env(wt, "ls-tree", "-z", "--full-tree", new, "--", *staged, env={}).split("\0")
+    present = {e.split("\t", 1)[1]: e for e in entries if e}
+    info = b"".join(f"{present[p]}\0".encode("utf-8", "surrogateescape") for p in sorted(present))
+    if info:
+        _git_env(wt, "update-index", "-z", "--index-info", env={}, input=info)
+    if gone := sorted(staged - set(present)):
+        _git_env(wt, "update-index", "--force-remove", "--", *gone, env={})
+    return new
 
 
 def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:

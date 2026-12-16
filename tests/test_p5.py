@@ -197,23 +197,21 @@ def test_runtime_commits_only_the_scope_checked_paths(repo, monkeypatch):
     assert _committed_files(wt) == {"src/resume.py"}
 
 
-def test_runtime_aborts_and_unstages_when_the_index_differs(repo, monkeypatch):
-    """Item 5: the staged index is verified against the approved paths before committing."""
+def test_runtime_aborts_when_the_index_differs(repo, monkeypatch):
+    """Item 5: the commit's index is verified against the approved paths before committing. The
+    commit is built in a temporary index (P7 verify, item 25), so the shared index is never reset."""
     run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
     wt = repo.root / ".maestro" / "worktrees" / run_id / "T-1"
-    real_stage = reviews._stage
+    real_staged = reviews._staged_paths
 
-    def stage_extra(w, paths):
-        real_stage(w, paths)
-        (w / "docs").mkdir(exist_ok=True)
-        (w / "docs" / "x.md").write_text("x\n")
-        git(w, "add", "--", "docs/x.md")
-    monkeypatch.setattr(reviews, "_stage", stage_extra)
+    def staged_extra(w, *a, **kw):
+        return real_staged(w, *a, **kw) | {"docs/x.md"}
+    monkeypatch.setattr(reviews, "_staged_paths", staged_extra)
     with pytest.raises(MaestroError) as e:
         implement(repo, conn, run_id)
     assert e.value.code == "scope_violation" and e.value.details["stray"] == ["docs/x.md"]
     assert git(wt, "rev-list", "--count", "main..HEAD").strip() == "0"
-    assert git(wt, "diff", "--cached", "--name-only").strip() == ""      # unstaged again
+    assert git(wt, "diff", "--cached", "--name-only").strip() == ""      # the shared index was never used
 
 
 def test_adapter_exception_still_finishes_the_invocation_row(repo, monkeypatch):

@@ -14,6 +14,7 @@ import pytest
 
 from maestro import MaestroError, integration, review_routing, reviews, store, workspace
 from maestro.adapters import FakeAdapter
+from maestro.adapters import base as adapter_base
 from maestro.adapters.base import FINDINGS_SCHEMA, PGID_FILE, check_payload, new_result, run_cli
 
 from conftest import git
@@ -96,7 +97,9 @@ def test_01_reviewer_cli_env_has_no_runtime_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PWD", "/secret/project")
     monkeypatch.setenv("MAESTRO_FAKE_SCENARIO", "/secret/scenario.json")
     res = new_result("x", {"role": "r"}, "j", "A-1", tmp_path)
-    script = ("import os, sys, pathlib; print(pathlib.Path(sys.argv[1]).read_text() == str(os.getpgid(0)), "
+    script = ("import os, sys, json, time, pathlib; p = pathlib.Path(sys.argv[1])\n"
+              "for _ in range(200):\n    if p.exists(): break\n    time.sleep(0.02)\n"   # written right after start
+              "print(json.loads(p.read_text())['pgid'] == os.getpgid(0), "
               "'PWD' in os.environ, any(k.startswith('MAESTRO_') for k in os.environ))")
     out = run_cli(res, sys.executable, ["-c", script, str(tmp_path / "out" / "A-1" / PGID_FILE), "PROMPT"], "PROMPT",
                   3, tmp_path, {}, 30, tmp_path / "out")
@@ -332,25 +335,8 @@ def test_23_a_new_plan_version_reuses_the_same_integrated_commit(repo, spawned):
     assert (run_dir(repo, run_id) / f"integration/v2/{out['candidate_id']}.json").is_file()
 
 
-def test_25_integrator_commits_hold_only_the_checked_paths(repo, spawned, monkeypatch):
-    run_id, conn = c_ready(repo, glue=["tests/integration/"])
-    reviews.request_review(repo.root, conn, run_id)
-    iwt = wt(repo, run_id, "integration")
-    head = git(iwt, "rev-parse", "HEAD").strip()
-    (iwt / "tests" / "integration").mkdir(parents=True)
-    (iwt / "tests" / "integration" / "test_glue.py").write_text("x = 1\n")
-    real = reviews._stage
-
-    def stage(w, paths):  # someone stages another team's file between the check and the commit
-        real(w, paths)
-        (iwt / "src" / "b" / "y.py").write_text("sneaked\n")
-        git(iwt, "add", "src/b/y.py")
-
-    monkeypatch.setattr(reviews, "_stage", stage)
-    with pytest.raises(MaestroError) as e:
-        reviews.request_review(repo.root, conn, run_id)
-    assert e.value.code == "scope_violation" and e.value.details["stray"] == ["src/b/y.py"]
-    assert git(iwt, "rev-parse", "HEAD").strip() == head
+# test_25 (staging after the index check) moved to test_p7_verify_fixes.test_v25_*: commits now use a
+# temporary index, so the old `_stage` hook no longer exists.
 
 
 # --- 12, 13, 26: workers ------------------------------------------------------------------------
@@ -414,7 +400,11 @@ def test_14_case_and_unicode_aliases_overlap(repo, a, b):
     out = repo.flow("submit", run_id, "--brief", repo.save("b.json", repo.json_file("brief-v2.json", run_id=run_id)),
                     "--plan", repo.save("p.json", plan))["error"]
     assert out["code"] == "invalid_plan" and "overlap" in out["message"]
-    assert workspace.in_scope(b + "x.py", [a])
+    # write scope: an NFC alias is the same path; a case variant is a refused collision (P7 verify)
+    if a.casefold() == a:
+        assert workspace.in_scope(b + "x.py", [a])
+    else:
+        assert not workspace.in_scope(b + "x.py", [a]) and workspace.case_collision(b + "x.py", [a])
 
 
 def test_14_policy_rules_match_case_aliases(repo):
@@ -584,7 +574,7 @@ def test_22_restart_kills_the_cli_group_a_killed_worker_left(repo, spawned):
     orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     attempt = reviews._job_dir(repo.root, reviews.job(conn, run_id, job_id)) / "attempts" / "A-dead"
     attempt.mkdir(parents=True)
-    (attempt / PGID_FILE).write_text(str(orphan.pid))
+    adapter_base._write_group_record(attempt / PGID_FILE, orphan.pid, "A-dead")  # pgid + leader start time
     conn.execute("UPDATE review_jobs SET state='interrupted' WHERE job_id=?", (job_id,))
     out = reviews.resume(repo.root, conn, run_id, restart=True)
     assert out["resumed"] == [job_id]

@@ -186,16 +186,21 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
             res.duration_s = round(time.monotonic() - t0, 3)
             res.fail("launch_failed", f"{type(e).__name__}: {e}")
             return None
-        # the CLI's own process group (new session: pgid == pid); kept while it may still run, so a
-        # restart can kill a group left behind by a killed worker (kill_attempt_groups)
-        pgid_file.write_text(str(proc.pid))
+        # the CLI's own process group (new session: pgid == pid), recorded right after the start and
+        # kept while it may still run, so a restart can kill a group left behind by a killed worker
+        # (kill_attempt_groups). Worker death alone does not kill the CLI; `resume --restart` does.
+        try:
+            _write_group_record(pgid_file, proc.pid, res.attempt_id)
+        except OSError as e:  # no record = no way to clean up later: never let it run unrecorded
+            _kill_group(proc.pid)
+            proc.wait()
+            res.duration_s = round(time.monotonic() - t0, 3)
+            res.fail("launch_failed", f"could not record the process group: {type(e).__name__}: {e}")
+            return None
         try:
             res.exit_code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_group(proc.pid)
             proc.wait()
         pgid_file.unlink(missing_ok=True)
     res.duration_s = round(time.monotonic() - t0, 3)
@@ -210,17 +215,44 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
     return stdout
 
 
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _start_time(pid: int) -> str | None:
+    """The process's start time as `ps -o lstart=` prints it (None if it is gone)."""
+    ps = shutil.which("ps", path=os.defpath) or "ps"  # the system ps, whatever PATH the CLI gets
+    try:
+        proc = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    except OSError:
+        return None
+    return (proc.stdout.strip() or None) if proc.returncode == 0 else None
+
+
+def _write_group_record(path: Path, pgid: int, attempt_id: str | None) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"pgid": pgid, "leader_start": _start_time(pgid), "attempt_id": attempt_id}))
+    tmp.replace(path)
+
+
 def kill_attempt_groups(attempts_dir: Path) -> list[int]:
     """Kill the CLI process group of every attempt under `attempts_dir` whose worker died while
-    the CLI ran (its pgid file is still there). Returns the groups signalled."""
+    the CLI ran (its record is still there), only if the group leader is the same process (same
+    start time as recorded); a stale record (reused pid, old format, unreadable) is just removed.
+    Returns the groups signalled."""
     killed = []
     for f in sorted(Path(attempts_dir).glob(f"*/{PGID_FILE}")):
         try:
-            pgid = int(f.read_text())
-            os.killpg(pgid, signal.SIGKILL)  # ponytail: pgid reuse after a reboot could hit another group
+            rec = json.loads(f.read_text())
+            pgid, start = int(rec["pgid"]), rec["leader_start"]
+        except (OSError, ValueError, TypeError, KeyError):
+            pgid, start = None, None
+        if pgid and start and _start_time(pgid) == start:
+            _kill_group(pgid)
             killed.append(pgid)
-        except (ValueError, ProcessLookupError, PermissionError):
-            pass
         f.unlink(missing_ok=True)
     return killed
 
