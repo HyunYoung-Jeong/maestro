@@ -30,7 +30,7 @@ def msg(eid, text, thread_ts=None, user="U0", channel="D0", team="T0", **extra):
                       "thread_ts": thread_ts, **extra}}
 
 
-def button(run_id, qid, choice, message_ts, action_ts="9.9", ov=1, user="U0"):
+def button(run_id, qid, choice, message_ts, action_ts="9.9", ov=2, user="U0"):  # v2: the classifier's options
     return {"type": "block_actions", "team": {"id": "T0"}, "user": {"id": user}, "channel": {"id": "D0"},
             "message": {"ts": message_ts},
             "actions": [{"action_id": "choose", "value": f"{run_id}|{qid}|{ov}|{choice}", "action_ts": action_ts}]}
@@ -40,7 +40,7 @@ def asked(repo, b):
     """A budget question posted to Slack; returns (run_id, conn, qid, parent ts)."""
     run_id, conn = budget_exhausted_run(repo)
     classify_as(repo, HUMAN)
-    qid = ask(repo, run_id, issue="one more review round", text=f"lead log: {TOKEN}")["question_id"]
+    qid = ask(repo, run_id, issue="one more review round", text=f"lead log: {TOKEN}", checkpoint=True)["question_id"]
     b.sync()
     b.flush()
     ts = questions._q(conn, run_id, qid)["slack_ts"]
@@ -157,7 +157,9 @@ def test_status_query_is_read_only(repo):
 def test_stale_slack_answer_is_reported_back(repo):
     b = bridge(repo, store.connect(repo.root / ".maestro"))
     run_id, conn, qid, ts = asked(repo, b)
-    b.receive(button(run_id, qid, "A", ts, ov=0))                      # an older option version
+    with store.tx(conn):  # the options change after posting: a new option version
+        conn.execute("UPDATE questions SET option_version=option_version+1 WHERE question_id=?", (qid,))
+    b.receive(msg("E1", "이번 run만 한 번 더", ts))                     # a reply under the old message
     assert b.process()[0]["outcome"] == "stale"
     b.flush()
     assert "적용하지 않았습니다" in b.t.messages[-1]["text"]

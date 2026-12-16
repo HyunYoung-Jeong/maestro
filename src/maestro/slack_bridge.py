@@ -13,6 +13,7 @@ interface only and is unverified. Tests use `FakeTransport`.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import MaestroError
@@ -34,7 +35,8 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
   question_id TEXT,
   kind TEXT NOT NULL,                  -- question | reask | ack | resumed | stale | confirm | clarify | status | list | report
   text TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('pending','unknown','sent','cancelled')),
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','unknown','sent','cancelled')),
+  option_version INTEGER,              -- question posts: the option set this message shows
   slack_ts TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 """
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
+SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
 
 
 class Disconnected(Exception):
@@ -105,11 +108,13 @@ def load_identity(root: Path) -> dict:
     return {k: doc[k] for k in ("workspace_id", "dm_channel", "approver_id")}
 
 
-def enqueue(conn, item_key: str, run_id: str | None, question_id: str | None, kind: str, text: str) -> bool:
+def enqueue(conn, item_key: str, run_id: str | None, question_id: str | None, kind: str, text: str,
+            option_version: int | None = None) -> bool:
     """Inside tx. One outbox item per key: re-enqueueing is a no-op."""
     return bool(conn.execute("INSERT OR IGNORE INTO slack_outbox (item_key, run_id, question_id, kind, text, state,"
-                             " created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?, ?)",
-                             (item_key, run_id, question_id, kind, redact(text), store.now(), store.now())).rowcount)
+                             " option_version, created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?, ?, ?)",
+                             (item_key, run_id, question_id, kind, redact(text), option_version, store.now(),
+                              store.now())).rowcount)
 
 
 def question_key(conn, run_id: str, qid: str) -> str:
@@ -145,17 +150,30 @@ class Bridge:
     def process(self) -> list[dict]:
         out = []
         for row in self.conn.execute("SELECT * FROM slack_inbox WHERE state='received' ORDER BY id").fetchall():
-            result = self._handle(json.loads(row["payload"]), row["dedup_key"])
+            try:
+                result = self._handle(json.loads(row["payload"]), row["dedup_key"])
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+                result = {"outcome": "invalid", "reason": f"malformed event: {type(e).__name__}: {e}"}
             with store.tx(self.conn):
                 self.conn.execute("UPDATE slack_inbox SET state='done', result=? WHERE id=?",
                                   (json.dumps(result, ensure_ascii=False), row["id"]))
             out.append(result)
         return out
 
+    def _posted(self, ts) -> dict | None:
+        """The question message posted at `ts` (and the option version it shows), if any."""
+        if not isinstance(ts, str) or not ts:
+            return None
+        row = self.conn.execute("SELECT run_id, question_id, option_version FROM slack_outbox WHERE kind='question'"
+                                " AND state='sent' AND slack_ts=?", (ts,)).fetchone()
+        return dict(row) if row else None
+
     def _handle(self, ev: dict, key: str) -> dict:
         who = _sender(ev)
-        if who["bot"] or who["subtype"] in ("message_changed", "message_deleted"):
-            return {"outcome": "ignored", "reason": "bot message or edit/delete"}
+        if who["bot"]:
+            return {"outcome": "ignored", "reason": "bot"}
+        if ev.get("type") != "block_actions" and not who["plain_message"]:
+            return {"outcome": "ignored", "reason": "not a plain message (edit, delete or other event)"}
         if (who["team"], who["channel"], who["user"]) != (self.id["workspace_id"], self.id["dm_channel"],
                                                           self.id["approver_id"]):
             return {"outcome": "ignored", "reason": "not the registered workspace/DM/approver"}
@@ -164,26 +182,32 @@ class Bridge:
             act = ev["actions"][0]
             try:
                 run_id, qid, ov, choice = act["value"].split("|")
-                q = questions._q(self.conn, run_id, qid)
-            except (ValueError, KeyError, MaestroError):
-                return {"outcome": "ignored", "reason": "unknown action value"}
-            if q["slack_ts"] != (ev.get("message") or {}).get("ts"):
-                return {"outcome": "ignored", "reason": "button is not on this question's message"}
-            evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=int(ov),
+                ov = int(ov)
+            except (ValueError, KeyError, AttributeError):
+                return {"outcome": "invalid", "reason": "malformed action value"}
+            posted = self._posted((ev.get("message") or {}).get("ts"))
+            if posted is None or (posted["run_id"], posted["question_id"]) != (run_id, qid):
+                return {"outcome": "ignored", "reason": "button is not on a posted message of this question"}
+            if posted["option_version"] != ov:
+                return {"outcome": "invalid", "reason": "button option version differs from its message"}
+            q = questions._q(self.conn, run_id, qid)
+            evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=ov,
                             label=next((o["label"] for o in json.loads(q["options"]) if o["id"] == choice), None))
-            return self._apply(q, {"choice": choice, "option_version": int(ov)}, key, evidence)
+            return self._apply(q, {"choice": choice, "option_version": ov}, key, evidence)
         msg = ev["event"]
         text = msg.get("text") or ""
+        if not isinstance(text, str):
+            raise TypeError("text is not a string")
         if any(s in text.lower() for s in STATUS_QUERIES):
             return self._status(key)
-        q = self.conn.execute("SELECT * FROM questions WHERE slack_ts=? AND slack_ts IS NOT NULL",
-                              (msg.get("thread_ts"),)).fetchone() if msg.get("thread_ts") else None
-        if q is None:
+        posted = self._posted(msg.get("thread_ts"))
+        if posted is None:
             return self._list(key)
+        q = questions._q(self.conn, posted["run_id"], posted["question_id"])
         evidence.update(ts=msg.get("ts"), verbatim=text)
-        option = questions.match_option(q, text)
-        if option is not None:
-            return self._apply(q, {"choice": option["id"], "option_version": q["option_version"]}, key, evidence)
+        option = questions.match_option(json.loads(q["options"]), text)
+        if option is not None:  # judged against the option set of the message it replies to
+            return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -248,7 +272,7 @@ class Bridge:
                                        ).fetchall():
                 qk = question_key(self.conn, q["run_id"], q["question_id"])
                 n += enqueue(self.conn, f"{qk}:ask:v{q['option_version']}", q["run_id"], q["question_id"],
-                             "question", render_question(q))
+                             "question", render_question(q), q["option_version"])
         return n
 
     def recover(self, reconnect_id: str) -> int:
@@ -263,22 +287,30 @@ class Bridge:
 
     def flush(self) -> dict:
         sent = cancelled = 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=SENDING_LEASE_S)).isoformat(timespec="seconds")
+        with store.tx(self.conn):  # a claim older than the lease: its flusher died mid-post -> reconcile by key
+            self.conn.execute("UPDATE slack_outbox SET state='unknown', updated_at=? WHERE state='sending' AND"
+                              " updated_at<?", (store.now(), cutoff))
         for item in self.conn.execute("SELECT * FROM slack_outbox WHERE state IN ('pending','unknown')"
                                       " ORDER BY created_at, rowid").fetchall():
-            q = (self.conn.execute("SELECT * FROM questions WHERE run_id=? AND question_id=?",
-                                   (item["run_id"], item["question_id"])).fetchone() if item["question_id"] else None)
-            run = store.get_run(self.conn, item["run_id"]) if item["run_id"] else None
-            if (item["kind"] in ("question", "reask") and (q is None or q["state"] != "open")) or \
-                    (run is not None and run["state"] == "cancelled"):
-                # answered in the terminal (or cancelled) meanwhile: never ask again
-                self._set(item, "cancelled")
-                cancelled += 1
-                continue
+            with store.tx(self.conn):  # claim first: a concurrent flusher can never post the same item
+                if not self.conn.execute("UPDATE slack_outbox SET state='sending', updated_at=? WHERE item_key=? AND"
+                                         " state=?", (store.now(), item["item_key"], item["state"])).rowcount:
+                    continue
+                q = (self.conn.execute("SELECT * FROM questions WHERE run_id=? AND question_id=?",
+                                       (item["run_id"], item["question_id"])).fetchone() if item["question_id"] else None)
+                if item["kind"] in ("question", "reask") and (q is None or q["state"] != "open"):
+                    # answered in the terminal, cancelled or superseded meanwhile: never ask again
+                    self.conn.execute("UPDATE slack_outbox SET state='cancelled', updated_at=? WHERE item_key=?",
+                                      (store.now(), item["item_key"]))
+                    cancelled += 1
+                    continue
             thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
             try:
                 ts = self.t.find(self.id["dm_channel"], item["item_key"]) if item["state"] == "unknown" else None
                 ts = ts or self.t.post(self.id["dm_channel"], item["text"], thread, item["item_key"])
             except Disconnected:
+                self._set(item, item["state"])  # back to where it was; nothing was sent
                 break
             except Unknown:
                 self._set(item, "unknown")
@@ -286,8 +318,8 @@ class Bridge:
             self._set(item, "sent", ts)
             sent += 1
         return {"sent": sent, "cancelled": cancelled,
-                "pending": self.conn.execute("SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown')"
-                                             ).fetchone()[0]}
+                "pending": self.conn.execute("SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown',"
+                                             "'sending')").fetchone()[0]}
 
     def _set(self, item, state: str, ts: str | None = None) -> None:
         with store.tx(self.conn):
@@ -311,15 +343,26 @@ def _dedup_key(ev: dict) -> str:
 
 def _sender(ev: dict) -> dict:
     if ev.get("type") == "block_actions":
+        user = ev.get("user") or {}
         return {"team": (ev.get("team") or {}).get("id"), "channel": (ev.get("channel") or {}).get("id"),
-                "user": (ev.get("user") or {}).get("id"), "bot": False, "subtype": None}
+                "user": user.get("id"), "bot": user.get("is_bot") is True or _has_bot_id(ev), "plain_message": False}
     m = ev.get("event") or {}
+    plain = m.get("type") == "message" and "subtype" not in m and "edited" not in m
     return {"team": ev.get("team_id"), "channel": m.get("channel"), "user": m.get("user"),
-            "bot": bool(m.get("bot_id")) or m.get("subtype") == "bot_message", "subtype": m.get("subtype")}
+            "bot": _has_bot_id(ev), "plain_message": plain}
+
+
+def _has_bot_id(obj) -> bool:
+    if isinstance(obj, dict):
+        return "bot_id" in obj or any(_has_bot_id(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_bot_id(v) for v in obj)
+    return False
 
 
 def cancel_run(conn, run_id: str) -> int:
-    """Inside tx (run cancel): unsent items of the run never go out."""
+    """Inside tx (run cancel): unsent questions/re-asks of the run never go out; replies to the
+    approver (stale/ack/...) still do."""
     return conn.execute("UPDATE slack_outbox SET state='cancelled', updated_at=? WHERE run_id=? AND state IN"
-                        " ('pending','unknown')", (store.now(), run_id)).rowcount
+                        " ('pending','unknown') AND kind IN ('question','reask')", (store.now(), run_id)).rowcount
 

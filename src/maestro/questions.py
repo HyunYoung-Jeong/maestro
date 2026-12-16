@@ -1,17 +1,17 @@
 """Question box (spec 4.7, 4.4): `flow ask`, `flow questions`, `flow decide --question`.
 
-Question state is tracked apart from run state. A question blocks only the tasks it names;
-the run parks in `needs_decision` only when every plan task is blocked, a person must answer,
-and no review job is still running. Terminal and Slack answers share ONE apply path
-(`apply_answer`): validity checks, then one transaction recording the decision, the question
-state and a unique resume row per (decision, task). `consume_resumes` turns resume rows into
-`task_resumed` events exactly once per key, across restarts.
+Question state is tracked apart from run state. A question blocks only the tasks it names, but
+any open question (worker ids included) keeps the run from `done`. The run parks in
+`needs_decision` only when every plan task is blocked, a person must answer, and nothing else can
+run (no live review job, no pending required response). Terminal and Slack answers share ONE
+apply path (`apply_answer`). Every check that decides whether something is written (run state,
+versions, candidate, lead, options, citations) runs inside the BEGIN IMMEDIATE transaction that
+writes it. `consume_resumes` turns resume rows into `task_resumed` events exactly once per key.
 
 Routing (`route`): document | delegate | human | unclassified. The classifier is Neon through the
 adapter layer: fake scenario only; a real-mode run records `unclassified` (real Neon is P8).
-`resolution_source` (document | delegate | human) is set when a question is actually resolved.
-A document answer is accepted only when every cited ref exists in the run's frozen brief or in a
-committed, unsuperseded project decision; otherwise the question goes to a person.
+The runtime verifies citations itself (content hashes, supersession, conflicts, delegation index)
+and never trusts the classifier's own judgement of them.
 """
 
 from __future__ import annotations
@@ -32,24 +32,25 @@ CREATE TABLE IF NOT EXISTS questions (
   run_id TEXT NOT NULL,
   question_id TEXT NOT NULL,
   n INTEGER NOT NULL,
-  thread_key TEXT NOT NULL,           -- brief/plan version + scope + issue: one thread per key
-  state TEXT NOT NULL CHECK (state IN ('open','held','answered','cancelled')),
+  thread_key TEXT NOT NULL,           -- versions + scope + issue + candidate + lead + options
+  state TEXT NOT NULL CHECK (state IN ('open','held','answered','cancelled','superseded')),
   route TEXT NOT NULL,                -- document | delegate | human | unclassified
   route_detail TEXT,
   resolution_source TEXT,             -- document | delegate | human, once resolved
   askers TEXT NOT NULL,               -- json list
   owner_lead TEXT NOT NULL,
-  task_id TEXT, finding_id TEXT, criterion TEXT,
+  task_id TEXT NOT NULL, finding_id TEXT, criterion TEXT,
   brief_version INTEGER NOT NULL,
   plan_version INTEGER NOT NULL,
-  candidate_id TEXT,
+  candidate_id TEXT,                  -- latest candidate of task_id when asked (NULL: none yet)
+  park_seq INTEGER,                   -- the decision_required event this question answers, if any
   issue TEXT NOT NULL,
   text TEXT NOT NULL,
   blocks TEXT NOT NULL,               -- json [{task_id, resume_point}]
   classification TEXT,                -- json, as returned by the classifier
   options TEXT NOT NULL,              -- json [{id, label, aliases?, effect?, hold?}]
   option_version INTEGER NOT NULL DEFAULT 1,
-  slack_ts TEXT,                      -- parent DM message, once posted
+  slack_ts TEXT,                      -- latest posted parent DM message
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (run_id, question_id),
@@ -78,7 +79,7 @@ CREATE TABLE IF NOT EXISTS question_decisions (  -- at most one per question
   PRIMARY KEY (run_id, question_id)
 );
 CREATE TABLE IF NOT EXISTS resumes (
-  resume_key TEXT PRIMARY KEY,        -- <decision_id>:<task_id>
+  resume_key TEXT PRIMARY KEY,        -- <run_id>:<decision_id>:<task_id>
   run_id TEXT NOT NULL,
   question_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS resumes (
 """
 
 Q_RE = re.compile(r"^Q-([1-9][0-9]*)$")
+DELEGATION = re.compile(r"^delegated_decisions\.([0-9]+)$")
 OPEN = ("open", "held")
 PERSON = ("human", "unclassified")       # routes only a person can answer
 CLASSIFIER_ROLE = "chief_orchestrator"   # Neon
@@ -113,14 +115,14 @@ def _q(conn, run_id: str, question_id: str):
 def view(q) -> dict:
     out = {k: q[k] for k in ("question_id", "state", "route", "route_detail", "resolution_source", "owner_lead",
                              "task_id", "finding_id", "criterion", "brief_version", "plan_version",
-                             "candidate_id", "issue", "text", "option_version", "slack_ts")}
+                             "candidate_id", "park_seq", "issue", "text", "option_version", "slack_ts")}
     for k in ("askers", "blocks", "options", "classification"):
         out[k] = json.loads(q[k]) if q[k] else None
     return out
 
 
 def blocked_tasks(conn, run_id: str) -> dict[str, list[str]]:
-    """task_id -> open/held question ids that block it."""
+    """task_id -> open/held question ids that block it (superseded questions block nothing)."""
     out: dict[str, list[str]] = {}
     for q in conn.execute("SELECT question_id, blocks FROM questions WHERE run_id=? AND state IN ('open','held')"
                           " ORDER BY n", (run_id,)):
@@ -129,14 +131,167 @@ def blocked_tasks(conn, run_id: str) -> dict[str, list[str]]:
     return out
 
 
-def plan_tasks_blocked(conn, root: Path, run) -> list[str]:
-    if run["plan_version"] is None:
-        return []
-    blocked = blocked_tasks(conn, run["run_id"])
-    return [t["task_id"] for t in reviews.plan_of(conn, root, run)["tasks"] if t["task_id"] in blocked]
+def open_blockers(conn, run_id: str) -> list[str]:
+    """Open/held questions blocking any task, worker ids included: the run cannot be `done`."""
+    return sorted({q for qs in blocked_tasks(conn, run_id).values() for q in qs})
 
 
-# --- ask ------------------------------------------------------------------------------------------
+def supersede_old(conn, run_id: str, brief_version: int, plan_version: int) -> int:
+    """Inside the submit tx: questions of older spec/plan versions stop blocking; late answers are stale."""
+    return conn.execute("UPDATE questions SET state='superseded', updated_at=? WHERE run_id=? AND state IN"
+                        " ('open','held') AND (brief_version!=? OR plan_version!=?)",
+                        (store.now(), run_id, brief_version, plan_version)).rowcount
+
+
+# --- options ----------------------------------------------------------------------------------------
+
+def _norm(s: str) -> str:
+    return re.sub(r"[\s.!~,。]+", " ", s.strip().lower()).strip()
+
+
+def _check_options(options) -> None:
+    bad = lambda msg: MaestroError(f"options: {msg}", code="invalid_question")
+    if not isinstance(options, list):
+        raise bad("must be a list")
+    ids = []
+    for o in options:
+        if not isinstance(o, dict) or not all(isinstance(o.get(k), str) and o[k].strip() for k in ("id", "label")):
+            raise bad("each option needs non-empty id and label strings")
+        ids.append(o["id"])
+        aliases = o.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(a, str) and len(_norm(a)) >= 2 for a in aliases):
+            raise bad(f"option {o['id']}: aliases must be a list of strings of 2+ characters")
+        if not isinstance(o.get("hold", False), bool):
+            raise bad(f"option {o['id']}: hold must be true or false")
+        effect = o.get("effect") or {}
+        if not isinstance(effect, dict):
+            raise bad(f"option {o['id']}: effect must be a mapping")
+        for k, v in effect.items():
+            if k not in ("extra_review_rounds", "extra_real_calls") or isinstance(v, bool) or not isinstance(v, int) \
+                    or v < 0:
+                raise bad(f"option {o['id']}: effect {k!r} is not allowed")
+    if len(ids) != len(set(ids)):
+        raise bad(f"option ids must be unique: {ids}")
+
+
+def match_option(options: list[dict], text: str) -> dict | None:
+    """An answer that maps exactly onto one option (its id, label or an alias)."""
+    t = _norm(text)
+    hits = [o for o in options if t in {_norm(x) for x in [o["id"], o["label"], *(o.get("aliases") or [])]}]
+    return hits[0] if len(hits) == 1 else None
+
+
+# --- freshness and citations (call inside the writing tx) -------------------------------------------
+
+def _plan_task(conn, root, run, task_id):
+    return next((t for t in reviews.plan_of(conn, root, run)["tasks"] if t["task_id"] == task_id), None)
+
+
+def _candidate(conn, run, task_id):
+    c = reviews.latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    return c["candidate_id"] if c else None
+
+
+def _stale_reason(conn, root: Path, run, q, option_version=None) -> str | None:
+    if run["state"] in TERMINAL:
+        return f"run is {run['state']}"
+    if q["state"] in ("cancelled", "superseded"):
+        return f"question was {q['state']}"
+    if (run["brief_version"], run["plan_version"]) != (q["brief_version"], q["plan_version"]):
+        return "the spec or plan changed since the question was asked"
+    task = _plan_task(conn, root, run, q["task_id"])
+    if task is not None and f"{task['owner']}_lead" != q["owner_lead"]:
+        return "the owning lead changed"
+    if _candidate(conn, run, q["task_id"]) != q["candidate_id"]:  # also: none then, one now
+        return "the candidate changed since the question was asked"
+    if option_version is not None and option_version != q["option_version"]:
+        return f"options v{option_version} are outdated (current v{q['option_version']})"
+    return None
+
+
+def _decision_section(content: str, section: str) -> str | None:
+    m = re.search(rf"^## {re.escape(section)}\n(.*?)(?=^## |\Z)", content, re.M | re.S)
+    return m.group(1).strip() if m else None
+
+
+def _ref_problem(conn, root: Path, run, ref, delegate: bool = False) -> str | None:
+    if not isinstance(ref, dict):
+        return "malformed ref"
+    if ref.get("kind") == "brief":
+        if ref.get("version") != run["brief_version"]:
+            return f"brief v{ref.get('version')} is superseded (current v{run['brief_version']})"
+        brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
+        section = str(ref.get("section", ""))
+        if delegate:  # a specific, existing delegated decision, never the container
+            m = DELEGATION.match(section)
+            if not m or int(m.group(1)) >= len(brief.get("delegated_decisions") or []):
+                return f"no delegated decision at {section!r}"
+            return None
+        node = brief
+        for part in section.split("."):
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            elif isinstance(node, list) and any(isinstance(x, dict) and x.get("id") == part for x in node):
+                node = next(x for x in node if isinstance(x, dict) and x.get("id") == part)
+            else:
+                return f"brief section {section!r} not found"
+        return None
+    if ref.get("kind") == "decision":
+        row = conn.execute("SELECT * FROM decisions WHERE decision_id=?", (ref.get("id"),)).fetchone()
+        if row is None or row["status"] != "committed":
+            return f"decision {ref.get('id')!r} is not a committed decision"
+        actual = sha256(row["content"].encode("utf-8"))  # the content itself, not stored metadata
+        if not ref.get("sha256") or actual != row["content_sha256"] or actual != ref["sha256"]:
+            return f"decision {row['decision_id']} content does not match its recorded/cited sha256"
+        if conn.execute("SELECT 1 FROM decisions WHERE supersedes=?", (row["decision_id"],)).fetchone() \
+                or "- status: active" not in row["content"]:
+            return f"decision {row['decision_id']} is superseded"
+        if _decision_section(row["content"], str(ref.get("section"))) is None:
+            return f"decision section {ref.get('section')!r} not found"
+        return None
+    return f"unknown ref kind {ref.get('kind')!r}"
+
+
+def _conflict(conn, refs) -> str | None:
+    """Two cited active decisions on the same scope that decide differently -> a person decides."""
+    by_scope: dict[str, set[str]] = {}
+    for r in refs:
+        if r.get("kind") != "decision":
+            continue
+        row = conn.execute("SELECT content FROM decisions WHERE decision_id=?", (r.get("id"),)).fetchone()
+        scope = re.search(r"^- scope: (.*)$", row["content"], re.M)
+        by_scope.setdefault(scope.group(1) if scope else "", set()).add(
+            _norm(_decision_section(row["content"], "Decision") or ""))
+    clash = sorted(s for s, choices in by_scope.items() if len(choices) > 1)
+    return f"cited decisions conflict on scope {clash}" if clash else None
+
+
+def _verify(conn, root: Path, run, cls: dict | None) -> tuple[str, str | None]:
+    """Inside tx. The runtime, not the classifier, decides whether a document/delegate route stands."""
+    if cls is None:
+        return "unclassified", "classifier failed"
+    route = cls.get("route")
+    if route not in ("document", "delegate"):
+        return "human", cls.get("reason")
+    refs = cls.get("refs") or []
+    if not isinstance(refs, list) or not refs:
+        return "human", f"{route} route rejected: uncited"
+    for ref in refs:
+        if problem := _ref_problem(conn, root, run, ref):
+            return "human", f"{route} route rejected: {problem}"
+    if problem := _conflict(conn, refs):
+        return "human", f"{route} route rejected: {problem}"
+    if cls.get("conflict"):  # the classifier may add caution, never remove it
+        return "human", f"{route} route rejected: conflicting documents"
+    if route == "delegate" and not any(r.get("kind") == "brief" and not _ref_problem(conn, root, run, r, True)
+                                       for r in refs):
+        return "human", "delegate route rejected: no delegated_decisions.N basis"
+    return route, None
+
+
+# --- ask --------------------------------------------------------------------------------------------
 
 def _validate_ask(doc) -> dict:
     if not isinstance(doc, dict):
@@ -152,17 +307,6 @@ def _validate_ask(doc) -> dict:
     return doc
 
 
-def _check_options(options) -> None:
-    if not isinstance(options, list) or not all(isinstance(o, dict) and isinstance(o.get("id"), str)
-                                                and isinstance(o.get("label"), str) for o in options):
-        raise MaestroError("options must be [{id, label, aliases?, effect?, hold?}]", code="invalid_question")
-    for o in options:
-        for k, v in (o.get("effect") or {}).items():
-            if k not in ("extra_review_rounds", "extra_real_calls") or isinstance(v, bool) or not isinstance(v, int) \
-                    or v < 0:
-                raise MaestroError(f"option {o['id']}: effect {k!r} is not allowed", code="invalid_question")
-
-
 def _next_n(conn, root: Path, run) -> int:
     """Q numbers never collide with the brief's clarification ids or attached answers (spec 4.1)."""
     used = [r[0] for r in conn.execute("SELECT n FROM questions WHERE run_id=?", (run["run_id"],))]
@@ -176,51 +320,50 @@ def _next_n(conn, root: Path, run) -> int:
 
 def ask(root: Path, conn, run_id: str, doc) -> dict:
     doc = _validate_ask(doc)
-    run = store.get_run(conn, run_id)
-    if run["state"] in TERMINAL or run["plan_version"] is None:
-        raise MaestroError(f"questions need an active, submitted run (state {run['state']})", code="invalid_state")
-    plan = reviews.plan_of(conn, root, run)
     task_id = doc.get("task_id") or doc["blocked_tasks"][0]["task_id"]
-    task = next((t for t in plan["tasks"] if t["task_id"] == task_id), plan["tasks"][0])
-    owner = doc.get("owner_lead") or f"{task['owner']}_lead"
-    cand = reviews.latest_candidate(conn, run_id, run["plan_version"], task["task_id"])
-    scope = doc.get("scope") or task_id
-    thread_key = sha256(canonical_json([run["brief_version"], run["plan_version"], scope, doc["issue"].strip()]))
     blocks = [{"task_id": b["task_id"], "resume_point": b.get("resume_point")} for b in doc["blocked_tasks"]]
-    with store.tx(conn):
-        same = conn.execute("SELECT * FROM questions WHERE run_id=? AND thread_key=? ORDER BY n DESC LIMIT 1",
-                            (run_id, thread_key)).fetchone()
-        if same is not None and same["state"] in OPEN + ("answered",):
-            # one thread: keep every asker and every affected task
-            askers = json.loads(same["askers"])
-            old = json.loads(same["blocks"])
-            new_blocks = [b for b in blocks if b["task_id"] not in {o["task_id"] for o in old}]
+    with store.tx(conn):  # every check sees the state this write commits against
+        run = store.get_run(conn, run_id)
+        if run["state"] in TERMINAL or run["plan_version"] is None:
+            raise MaestroError(f"questions need an active, submitted run (state {run['state']})",
+                               code="invalid_state")
+        plan = reviews.plan_of(conn, root, run)
+        task = _plan_task(conn, root, run, task_id) or plan["tasks"][0]
+        owner = doc.get("owner_lead") or f"{task['owner']}_lead"
+        cand = _candidate(conn, run, task_id)  # the same task id the answer is checked against
+        options = doc.get("options") or []
+        thread_key = sha256(canonical_json([run["brief_version"], run["plan_version"], doc.get("scope") or task_id,
+                                            doc["issue"].strip(), cand, owner, options]))
+        park_seq = None
+        if doc.get("checkpoint"):  # this question asks for the decision the run is parked on
+            if run["state"] != "needs_decision":
+                raise MaestroError("checkpoint questions need a needs_decision run", code="invalid_state")
+            park_seq = conn.execute("SELECT MAX(seq) FROM events WHERE run_id=? AND type='decision_required'",
+                                    (run_id,)).fetchone()[0]
+        same = conn.execute("SELECT * FROM questions WHERE run_id=? AND thread_key=? AND state IN ('open','held')"
+                            " ORDER BY n DESC LIMIT 1", (run_id, thread_key)).fetchone()
+        if same is not None:  # one thread: keep every asker and every affected task (never a closed one)
+            askers, old = json.loads(same["askers"]), json.loads(same["blocks"])
             if doc["asker"] not in askers:
                 askers.append(doc["asker"])
-            if same["state"] in OPEN:
-                old += new_blocks
+            old += [b for b in blocks if b["task_id"] not in {o["task_id"] for o in old}]
             conn.execute("UPDATE questions SET askers=?, blocks=?, updated_at=? WHERE run_id=? AND question_id=?",
                          (json.dumps(askers), json.dumps(old), store.now(), run_id, same["question_id"]))
             store.append_event(conn, run_id, "question_merged",
                                {"question_id": same["question_id"], "asker": doc["asker"],
                                 "tasks": [b["task_id"] for b in blocks]})
-            if same["state"] == "answered":  # already decided: the new asker's tasks just get the answer
-                did = conn.execute("SELECT decision_id FROM question_decisions WHERE run_id=? AND question_id=?",
-                                   (run_id, same["question_id"])).fetchone()[0]
-                _add_resumes(conn, run_id, same["question_id"], did, new_blocks)
             qid, merged = same["question_id"], True
         else:
             n = _next_n(conn, root, run)
-            qid, merged = f"Q-{n}", False
-            ts = store.now()
+            qid, merged, ts = f"Q-{n}", False, store.now()
             conn.execute("INSERT INTO questions (run_id, question_id, n, thread_key, state, route, askers, owner_lead,"
-                         " task_id, finding_id, criterion, brief_version, plan_version, candidate_id, issue, text,"
-                         " blocks, options, created_at, updated_at) VALUES (?,?,?,?, 'open','unclassified',"
-                         " ?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         " task_id, finding_id, criterion, brief_version, plan_version, candidate_id, park_seq, issue,"
+                         " text, blocks, options, created_at, updated_at) VALUES (?,?,?,?, 'open','unclassified',"
+                         " ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, qid, n, thread_key, json.dumps([doc["asker"]]), owner, task_id,
                           doc.get("finding_id"), doc.get("criterion"), run["brief_version"], run["plan_version"],
-                          cand["candidate_id"] if cand else None, doc["issue"].strip(), doc["text"], json.dumps(blocks),
-                          json.dumps(doc.get("options") or []), ts, ts))
+                          cand, park_seq, doc["issue"].strip(), doc["text"], json.dumps(blocks), json.dumps(options),
+                          ts, ts))
             store.append_event(conn, run_id, "question_registered",
                                {"question_id": qid, "asker": doc["asker"], "owner_lead": owner,
                                 "tasks": [b["task_id"] for b in blocks]})
@@ -238,22 +381,31 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
 def _classify(root: Path, conn, run_id: str, qid: str) -> None:
     run = store.get_run(conn, run_id)
     q = _q(conn, run_id, qid)
-    if reviews.run_mode(conn, root, run) == "real":
-        cls, route, detail = None, "unclassified", "unconfigured: real Neon classification is not implemented (P8)"
-    else:
-        cls = _call_classifier(root, conn, run, q)
-        route, detail = _verify(conn, root, run, cls) if cls is not None else ("unclassified", "classifier failed")
-    with store.tx(conn):
-        q = _q(conn, run_id, qid)
+    real = reviews.run_mode(conn, root, run) == "real"
+    cls = None if real else _call_classifier(root, conn, run, q)  # the model call holds no lock
+    with store.tx(conn):  # re-read and re-check everything against what this tx commits
+        run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
         if q["state"] != "open":
             return
-        options = (cls or {}).get("options")
-        if options is not None:
-            _check_options(options)
-        conn.execute("UPDATE questions SET route=?, route_detail=?, classification=?, options=COALESCE(?, options),"
+        if real:
+            route, detail = "unclassified", "unconfigured: real Neon classification is not implemented (P8)"
+        elif stale := _stale_reason(conn, root, run, q):
+            route, detail = "unclassified", f"changed during classification: {stale}"
+        else:
+            route, detail = _verify(conn, root, run, cls)
+        options, version = json.loads(q["options"]), q["option_version"]
+        new = (cls or {}).get("options")
+        if new is not None:
+            try:
+                _check_options(new)
+            except MaestroError as e:
+                route, detail, new = "unclassified", f"classifier options rejected: {e}", None
+        if new is not None and canonical_json(new) != canonical_json(options):
+            options, version = new, version + 1  # any change to the options is a new version
+        conn.execute("UPDATE questions SET route=?, route_detail=?, classification=?, options=?, option_version=?,"
                      " updated_at=? WHERE run_id=? AND question_id=?",
-                     (route, detail, json.dumps(cls) if cls is not None else None,
-                      json.dumps(options) if options is not None else None, store.now(), run_id, qid))
+                     (route, detail, json.dumps(cls) if cls is not None else None, json.dumps(options), version,
+                      store.now(), run_id, qid))
         store.append_event(conn, run_id, "question_classified", {"question_id": qid, "route": route, "detail": detail})
         if route == "document":
             _record_decision(root, conn, run_id, _q(conn, run_id, qid), "document", None,
@@ -280,64 +432,12 @@ def _call_classifier(root: Path, conn, run, q) -> dict | None:
     return res.payload if res.ok and isinstance(res.payload, dict) else None
 
 
-def _verify(conn, root: Path, run, cls: dict) -> tuple[str, str | None]:
-    """The runtime, not the classifier, decides whether a document/delegate route stands."""
-    route = cls.get("route")
-    if route not in ("document", "delegate"):
-        return "human", cls.get("reason")
-    refs = cls.get("refs") or []
-    if not refs:
-        return "human", f"{route} route rejected: uncited"
-    if cls.get("conflict"):
-        return "human", f"{route} route rejected: conflicting documents"
-    for ref in refs:
-        problem = _ref_problem(conn, root, run, ref)
-        if problem:
-            return "human", f"{route} route rejected: {problem}"
-    if route == "delegate" and not any(r.get("kind") == "brief" and str(r.get("section", "")).startswith(
-            "delegated_decisions") for r in refs):
-        return "human", "delegate route rejected: no delegated_decisions basis"
-    return route, None
-
-
-def _ref_problem(conn, root: Path, run, ref) -> str | None:
-    if not isinstance(ref, dict):
-        return "malformed ref"
-    if ref.get("kind") == "brief":
-        if ref.get("version") != run["brief_version"]:
-            return f"brief v{ref.get('version')} is superseded (current v{run['brief_version']})"
-        node = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
-        for part in str(ref.get("section", "")).split("."):
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-                node = node[int(part)]
-            elif isinstance(node, list) and any(isinstance(x, dict) and x.get("id") == part for x in node):
-                node = next(x for x in node if isinstance(x, dict) and x.get("id") == part)
-            else:
-                return f"brief section {ref.get('section')!r} not found"
-        return None
-    if ref.get("kind") == "decision":
-        row = conn.execute("SELECT * FROM decisions WHERE decision_id=?", (ref.get("id"),)).fetchone()
-        if row is None or row["status"] != "committed":
-            return f"decision {ref.get('id')!r} is not a committed decision"
-        if conn.execute("SELECT 1 FROM decisions WHERE supersedes=?", (row["decision_id"],)).fetchone() \
-                or "- status: active" not in row["content"]:
-            return f"decision {row['decision_id']} is superseded"
-        if ref.get("sha256") and ref["sha256"] != row["content_sha256"]:
-            return f"decision {row['decision_id']} version does not match"
-        if f"## {ref.get('section')}\n" not in row["content"]:
-            return f"decision section {ref.get('section')!r} not found"
-        return None
-    return f"unknown ref kind {ref.get('kind')!r}"
-
-
 # --- the shared apply path --------------------------------------------------------------------------
 
 def _add_resumes(conn, run_id, qid, decision_id, blocks) -> None:
     for b in blocks:
         conn.execute("INSERT OR IGNORE INTO resumes VALUES (?,?,?,?,?, 'pending', ?, ?)",
-                     (f"{decision_id}:{b['task_id']}", run_id, qid, b["task_id"], b.get("resume_point"),
+                     (f"{run_id}:{decision_id}:{b['task_id']}", run_id, qid, b["task_id"], b.get("resume_point"),
                       store.now(), store.now()))
 
 
@@ -360,42 +460,10 @@ def _record_decision(root, conn, run_id, q, source: str, option: dict | None, an
                             "extra_real_calls": effect.get("extra_real_calls", 0)})
     store.append_event(conn, run_id, "question_answered",
                        {"question_id": q["question_id"], "decision_id": decision_id, "source": source,
-                        "choice": option and option["id"], "path": rel})
+                        "choice": option and option["id"], "path": rel, "park_seq": q["park_seq"]})
     _add_resumes(conn, run_id, q["question_id"], decision_id, json.loads(q["blocks"]))
     return {"decision_id": decision_id, "path": rel, "resolution_source": source,
             "choice": option and option["id"]}
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"[\s.!~,。]+", " ", s.strip().lower()).strip()
-
-
-def match_option(q, text: str) -> dict | None:
-    """An answer that maps exactly onto one option (its id, label or an alias)."""
-    t = _norm(text)
-    hits = [o for o in json.loads(q["options"])
-            if t in {_norm(x) for x in [o["id"], o["label"], *(o.get("aliases") or [])]}]
-    return hits[0] if len(hits) == 1 else None
-
-
-def _stale_reason(conn, root: Path, run, q, option_version) -> str | None:
-    if run["state"] in TERMINAL:
-        return f"run is {run['state']}"
-    if q["state"] == "cancelled":
-        return "question was cancelled"
-    if (run["brief_version"], run["plan_version"]) != (q["brief_version"], q["plan_version"]):
-        return "the spec or plan changed since the question was asked"
-    plan = reviews.plan_of(conn, root, run)
-    task = next((t for t in plan["tasks"] if t["task_id"] == q["task_id"]), None)
-    if task is not None and f"{task['owner']}_lead" != q["owner_lead"]:
-        return "the owning lead changed"
-    if q["candidate_id"]:
-        latest = reviews.latest_candidate(conn, run["run_id"], run["plan_version"], q["task_id"])
-        if latest is None or latest["candidate_id"] != q["candidate_id"]:
-            return "the candidate changed since the question was asked"
-    if option_version is not None and option_version != q["option_version"]:
-        return f"options v{option_version} are outdated (current v{q['option_version']})"
-    return None
 
 
 def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, source: str, answer_key: str,
@@ -408,31 +476,36 @@ def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, sourc
         prior = conn.execute("SELECT result FROM question_answers WHERE run_id=? AND answer_key=?",
                              (run_id, answer_key)).fetchone()
         if prior is not None:  # redelivery / double click: the first committed result
-            return {**json.loads(prior[0]), "duplicate": True}
-        run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
-        result = _apply(root, conn, run, q, answer, source)
-        conn.execute("INSERT INTO question_answers (run_id, question_id, answer_key, source, outcome, result, evidence,"
-                     " created_at) VALUES (?,?,?,?,?,?,?,?)",
-                     (run_id, qid, answer_key, source, result["outcome"], json.dumps(result),
-                      json.dumps(evidence, ensure_ascii=False), store.now()))
-        if result["outcome"] in ("stale", "invalid"):
-            store.append_event(conn, run_id, "question_answer_rejected",
-                               {"question_id": qid, "source": source, "reason": result["reason"]})
-    if result["outcome"] == "applied":
+            result = {**json.loads(prior[0]), "duplicate": True}
+        else:
+            run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
+            result = _apply(root, conn, run, q, answer, source)
+            conn.execute("INSERT INTO question_answers (run_id, question_id, answer_key, source, outcome, result,"
+                         " evidence, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                         (run_id, qid, answer_key, source, result["outcome"], json.dumps(result),
+                          json.dumps(evidence, ensure_ascii=False), store.now()))
+            if result["outcome"] in ("stale", "invalid"):
+                store.append_event(conn, run_id, "question_answer_rejected",
+                                   {"question_id": qid, "source": source, "reason": result["reason"]})
+    if result["outcome"] in ("applied", "duplicate"):  # a replay still finishes an interrupted resume
         result["resumed"] = consume_resumes(root, conn, run_id)
     return {**result, "run_state": store.get_run(conn, run_id)["state"]}
 
 
 def _apply(root, conn, run, q, answer: dict, source: str) -> dict:
+    """Inside tx: every validity check against the state this transaction commits."""
     base = {"run_id": run["run_id"], "question_id": q["question_id"]}
     if q["state"] == "answered":
         first = conn.execute("SELECT * FROM question_decisions WHERE run_id=? AND question_id=?",
                              (run["run_id"], q["question_id"])).fetchone()
         return {**base, "outcome": "duplicate", "decision_id": first["decision_id"], "choice": first["choice"],
                 "resolution_source": first["resolution_source"]}
-    reason = _stale_reason(conn, root, run, q, answer.get("option_version"))
-    if reason:
+    if reason := _stale_reason(conn, root, run, q, answer.get("option_version")):
         return {**base, "outcome": "stale", "reason": reason}
+    if q["route"] == "delegate":  # the delegation basis must still hold when the lead answers
+        route, detail = _verify(conn, root, run, json.loads(q["classification"] or "null"))
+        if route != "delegate":
+            return {**base, "outcome": "stale", "reason": f"delegation no longer valid: {detail}"}
     options = json.loads(q["options"])
     option = None
     if "choice" in answer:
@@ -455,7 +528,8 @@ def _apply(root, conn, run, q, answer: dict, source: str) -> dict:
 # --- resume and parking -----------------------------------------------------------------------------
 
 def consume_resumes(root: Path, conn, run_id: str) -> list[dict]:
-    """Resume ready tasks once per resume key; a task still blocked by another question waits."""
+    """Resume ready tasks once per resume key; a task still blocked by another question waits.
+    Then re-evaluate the run: unpark when allowed, and let a waiting `responding` run complete."""
     out = []
     with store.tx(conn):
         run = store.get_run(conn, run_id)
@@ -478,11 +552,13 @@ def consume_resumes(root: Path, conn, run_id: str) -> list[dict]:
         if run["state"] == "needs_decision" and _resolvable(conn, root, run):
             store.apply_transition(conn, run_id, "decision_resolved", {"reason": "question_answered"})
             reviews._evaluate(conn, root, run_id, decided=True)
+        elif run["state"] == "responding":  # a completion held back only by a question can go now
+            reviews._evaluate(conn, root, run_id)
     return out
 
 
 def _resolvable(conn, root, run) -> bool:
-    """needs_decision ends when a plan task can run again and the reason for parking is answered."""
+    """needs_decision ends when a plan task can run again and the park's own question is answered."""
     if run["plan_version"] is None:
         return False
     tasks = [t["task_id"] for t in reviews.plan_of(conn, root, run)["tasks"]]
@@ -494,18 +570,20 @@ def _resolvable(conn, root, run) -> bool:
         return False
     if json.loads(parked["payload"]).get("reason") == "open_questions":
         return True
-    # parked for another reason (e.g. review budget): only a person's answer after that resolves it
-    return any(json.loads(p[0]).get("source") == "human" for p in conn.execute(
-        "SELECT payload FROM events WHERE run_id=? AND type='question_answered' AND seq>?",
-        (run["run_id"], parked["seq"])))
+    # parked for another reason (review budget, needs_user, ...): only a person's answer to a
+    # question linked to THIS park (asked with "checkpoint": true) resolves it
+    return any(p.get("source") == "human" and p.get("park_seq") == parked["seq"]
+               for p in (json.loads(r[0]) for r in conn.execute(
+                   "SELECT payload FROM events WHERE run_id=? AND type='question_answered' AND seq>?",
+                   (run["run_id"], parked["seq"]))))
 
 
 def park_if_idle(root: Path, conn, run_id: str) -> bool:
     """Inside tx: needs_decision only when every plan task waits on a question, at least one of
-    them needs a person, and no review job is still running (independent work)."""
+    them needs a person, and nothing else can run: no live review job, no pending response."""
     run = store.get_run(conn, run_id)
-    if run["state"] not in ACTIVE or run["plan_version"] is None:
-        return False
+    if run["state"] not in ACTIVE or run["state"] == "responding" or run["plan_version"] is None:
+        return False  # responding: a required response is runnable work
     tasks = [t["task_id"] for t in reviews.plan_of(conn, root, run)["tasks"]]
     blocked = blocked_tasks(conn, run_id)
     if not set(tasks) <= set(blocked):

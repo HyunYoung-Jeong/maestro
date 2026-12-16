@@ -780,7 +780,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
         from . import questions  # late: questions imports this module
         if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
-                and not questions.plan_tasks_blocked(conn, root, run):  # required questions answered first
+                and not questions.open_blockers(conn, run_id):  # every open question (workers too) first
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})

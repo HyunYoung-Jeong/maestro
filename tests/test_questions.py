@@ -75,7 +75,7 @@ def test_three_questions_only_the_budget_one_needs_a_person(repo):
     assert (q2["state"], q2["route"]) == ("open", "delegate")
     assert (q3["state"], q3["route"]) == ("open", "human")
     assert q3["run_state"] == "needs_decision"                     # the only plan task waits on a person
-    assert resumed_events(conn, run_id) == [{"task_id": "W-1", "resume_keys": ["Q-2-document:W-1"],
+    assert resumed_events(conn, run_id) == [{"task_id": "W-1", "resume_keys": [f"{run_id}:Q-2-document:W-1"],
                                              "resume_point": "implementing"}]
     lead = answer(repo, run_id, "Q-3", {"answer": "JSON lines; one file per run"})
     assert (lead["outcome"], lead["resolution_source"]) == ("applied", "delegate")
@@ -153,7 +153,7 @@ def test_budget_extension_resumes_exactly_once_from_the_checkpoint(repo):
     """§7 '되묻기·사람의 결정·재개' (terminal side): one more round, recorded, resumed once."""
     run_id, conn = budget_exhausted_run(repo)
     classify_as(repo, HUMAN)
-    q = ask(repo, run_id, issue="one more review round")
+    q = ask(repo, run_id, issue="one more review round", checkpoint=True)
     plan = reviews.plan_of(conn, repo.root, store.get_run(conn, run_id))
     assert reviews._limits(conn, run_id, plan)[0] == 1
     out = answer(repo, run_id, q["question_id"], {"choice": "A"})
@@ -165,7 +165,7 @@ def test_budget_extension_resumes_exactly_once_from_the_checkpoint(repo):
     assert dup["outcome"] == "duplicate" and dup["decision_id"] == out["decision_id"] and dup["choice"] == "A"
     assert len(resumed_events(conn, run_id)) == 1 and reviews._limits(conn, run_id, plan)[0] == 2
     decision = json.loads((repo.root / ".maestro" / "runs" / run_id / out["path"]).read_text())
-    assert decision["option"]["id"] == "A" and decision["option_version"] == 1
+    assert decision["option"]["id"] == "A" and decision["option_version"] == 2   # v1: no options; v2: classifier
     implement(repo, conn, run_id)                                                # the run really continues
     assert review(repo, run_id)["round"] == 2
 
@@ -173,7 +173,7 @@ def test_budget_extension_resumes_exactly_once_from_the_checkpoint(repo):
 def test_restart_right_after_the_commit_resumes_once(repo, monkeypatch):
     run_id, conn = budget_exhausted_run(repo)
     classify_as(repo, HUMAN)
-    q = ask(repo, run_id, issue="one more review round")
+    q = ask(repo, run_id, issue="one more review round", checkpoint=True)
     real = questions.consume_resumes
     monkeypatch.setattr(questions, "consume_resumes", lambda *a: (_ for _ in ()).throw(SystemExit("killed")))
     with pytest.raises(SystemExit):
@@ -198,11 +198,11 @@ def test_answers_after_spec_change_candidate_change_or_cancel_apply_zero_times(r
     repo.flow("submit", run_id, "--brief", repo.save("brief.json", repo.json_file("brief-v2.json", run_id=run_id)),
               "--plan", repo.save("plan2.json", plan))
     out = answer(repo, run_id, q["question_id"], {"choice": "A"})
-    assert out["outcome"] == "stale" and "spec or plan" in out["reason"]
+    assert out["outcome"] == "stale" and "superseded" in out["reason"]
     # cancel
     classify_as(repo, HUMAN)
     q2 = ask(repo, run_id, issue="y", tasks=("W-1",))
-    assert repo.flow("cancel", run_id)["questions_cancelled"] == 2   # the stale one and q2
+    assert repo.flow("cancel", run_id)["questions_cancelled"] == 1   # q2; the old one was superseded
     out = answer(repo, run_id, q2["question_id"], {"choice": "A"})
     assert out["outcome"] == "stale" and "cancelled" in out["reason"]
     assert count(conn, "SELECT COUNT(*) FROM question_decisions") == 0

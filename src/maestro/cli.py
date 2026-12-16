@@ -176,6 +176,7 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
             raise MaestroError("run changed concurrently; retry", code="version_conflict")
         hashes = {name: _freeze(p, run_id, name, data)[0] for name, data in
                   ((brief_name, brief_bytes), (plan_name, plan_bytes), (routing_name, routing_bytes))}
+        questions.supersede_old(p.conn, run_id, bv, pv)  # old-version questions stop blocking
         p.conn.execute(
             "INSERT INTO submissions VALUES (?,?,?,?,?,?,?,?,?)",
             (run_id, pv, bv, hashes[brief_name], hashes[plan_name], hashes[routing_name],
@@ -383,11 +384,14 @@ def decide(p: Project, args) -> dict:
         return _commit(p, run_id, row["decision_id"], row["branch"], row["content"], args.question)
     if not args.file:
         raise MaestroError("decide needs --file (or --retry-commit)", code="invalid_input")
-    doc = _json_input(args.file, "decision")
+    raw = _read_input(args.file)  # read once: stdin cannot be read twice
+    try:
+        doc = json.loads(raw)
+    except ValueError as e:
+        raise MaestroError(f"decision is not valid JSON: {e}", code="invalid_input") from None
     if args.question and args.scope == "run":  # the question box: same apply path as Slack answers
         if not Q_ID_RE.match(args.question):
             raise MaestroError(f"invalid question id {args.question!r}", code="invalid_question")
-        raw = _read_input(args.file)
         return questions.apply_answer(p.root, p.conn, run_id, args.question, doc, source="terminal",
                                       answer_key=f"terminal:{args.question}:{sha256(raw)}",
                                       evidence={"source": "terminal", "verbatim": raw.decode("utf-8", "replace"),
@@ -447,13 +451,15 @@ def watch(p: Project, run_id: str, once: bool, after: int, poll_s: float = 1.0) 
     import time
     p.run(run_id)
     while True:
+        # state first, then events: anything committed before a terminal state is still printed
+        terminal = p.run(run_id)["state"] in TERMINAL
         for e in p.conn.execute("SELECT * FROM events WHERE run_id=? AND seq>? ORDER BY seq", (run_id, after)):
             after = e["seq"]
             move = f" {e['from_state']}->{e['to_state']}" if e["to_state"] else ""
             payload = {k: v for k, v in json.loads(e["payload"]).items() if k != "runtime"}
             print(f"{e['seq']} {e['ts']} {e['type']}{move} {questions.redact(json.dumps(payload, ensure_ascii=False))}",
                   flush=True)
-        if once or p.run(run_id)["state"] in TERMINAL:
+        if once or terminal:
             return 0
         time.sleep(poll_s)
 

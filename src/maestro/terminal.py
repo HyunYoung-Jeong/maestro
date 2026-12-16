@@ -10,6 +10,7 @@ attach -t. Every command is an argument array.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,16 +32,23 @@ def session_name(root: Path) -> str:
     return f"maestro-{base}-{sha256(str(common).encode())[:10]}"
 
 
+RUN_ID_RE = re.compile(r"^r-[0-9a-f]{12}$")  # same pattern as cli.RUN_ID_RE
+
+
 def _panes(run_id: str | None) -> list[str]:
-    watch = f"{FLOW} watch {run_id}" if run_id else f"echo 'watch: {FLOW} watch RUN_ID'"
-    status = f"{FLOW} status {run_id} && {FLOW} questions {run_id}" if run_id else \
-        f"echo 'status: {FLOW} status RUN_ID; {FLOW} questions RUN_ID'"
+    """Text typed into interactive shells: run ids are validated AND every value is shell-quoted."""
+    r, f = shlex.quote(run_id or ""), shlex.quote(FLOW)
+    watch = f"{f} watch {r}" if run_id else "echo " + shlex.quote(f"watch: {FLOW} watch RUN_ID")
+    status = f"{f} status {r} && {f} questions {r}" if run_id else \
+        "echo " + shlex.quote(f"status: {FLOW} status RUN_ID; {FLOW} questions RUN_ID")
     return ["echo 'lead A: start the lead session here'", "echo 'lead B: start the lead session here'",
             watch, status]
 
 
 def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_run: bool = False,
           attach: bool | None = None) -> dict:
+    if run_id is not None and not RUN_ID_RE.match(run_id):
+        raise MaestroError(f"invalid run id {run_id!r}", code="unknown_run")
     tm = ["tmux", *(["-L", socket] if socket else [])]
     name = session_name(root)
     target = f"={name}"
