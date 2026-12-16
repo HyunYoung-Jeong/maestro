@@ -17,7 +17,9 @@ Factory contract: ``make(fixture)`` gets a fresh ``fixture()`` dict and returns
 ``(provider, stage)``. After loading, every fixture project is at
 ``local_revision == 1``; each applied ingest/commit adds 1. ``stage(record)``
 makes the bytes of a new source revision readable to the provider (e.g. writes
-the file at ``locator`` and commits it) WITHOUT ingesting it.
+the file at ``locator`` and commits it) WITHOUT ingesting it. It may return a
+commit token (e.g. a Git SHA) that the checks pass as ``source_commit``;
+``None`` means the placeholder ``"commit-1"``.
 
 Fixture format: ``{"sources": [record, ...], "links": [link, ...]}``.
 A record has: source_id, project_id, revision (int), kind, title, locator,
@@ -126,7 +128,7 @@ def fixture() -> dict:
 
 # -- helpers ------------------------------------------------------------------
 
-Factory = Callable[[dict], "tuple[Any, Callable[[dict], None]]"]
+Factory = Callable[[dict], "tuple[Any, Callable[[dict], str | None]]"]
 
 
 def _expect(cond: bool, msg: str) -> None:
@@ -188,11 +190,12 @@ def _src_ref(rec: dict) -> Ref:
                locator=rec["locator"], trust=Trust(rec["trust"]))
 
 
-def _ingest(rec_or_refs, key, expected_revision, *, scope=("research", "solver"), approval_ref=None):
+def _ingest(rec_or_refs, key, expected_revision, *, scope=("research", "solver"), approval_ref=None,
+            source_commit=None):
     refs = rec_or_refs if isinstance(rec_or_refs, list) else [_src_ref(rec_or_refs)]
     return IngestRequest(project_id=ALPHA, source_refs=tuple(refs), scope=tuple(scope),
                          expected_revision=expected_revision, idempotency_key=key,
-                         source_commit="commit-1", approval_ref=approval_ref)
+                         source_commit=source_commit or "commit-1", approval_ref=approval_ref)
 
 
 # -- checks -------------------------------------------------------------------
@@ -234,8 +237,8 @@ def check_snapshot_immutable(make: Factory) -> None:  # MEM-02
     before = p.retrieve(_ask(s1.snapshot_id, required=["K-001"]), g)
     new = record("K-001", "Convergence criteria changed: residual below 1e-10. 잔차 1e-10.",
                  revision=2, scope=("research", "solver"))
-    stage(new)
-    rc = p.ingest(_ingest(new, "ing-k1", 1), g)
+    c = stage(new)
+    rc = p.ingest(_ingest(new, "ing-k1", 1, source_commit=c), g)
     _expect(rc.status == WriteStatus.APPLIED and rc.source_revision == 2, f"ingest: {rc}")
     after = p.retrieve(_ask(s1.snapshot_id, required=["K-001"]), g)
     _expect(after.refs == before.refs, "old snapshot changed after a later ingest")
@@ -278,8 +281,8 @@ def check_expired_grant_rejected(make: Factory) -> None:  # MEM-03 stale grant
     _raises(AccessDenied, lambda: p.get_related(_related(s.snapshot_id, ["K-001"], 1), old),
             "expired grant get_related")
     new = record("K-009", "new note", scope=("solver",))
-    stage(new)
-    _raises(AccessDenied, lambda: p.ingest(_ingest(new, "ing-x", 1), old), "expired grant ingest")
+    c = stage(new)
+    _raises(AccessDenied, lambda: p.ingest(_ingest(new, "ing-x", 1, source_commit=c), old), "expired grant ingest")
     no_retrieve = grant(actions=("get_snapshot",))
     _raises(AccessDenied, lambda: p.retrieve(_ask(s.snapshot_id, "x"), no_retrieve), "action not granted")
 
@@ -302,7 +305,7 @@ def check_forged_and_foreign_refs_rejected(make: Factory) -> None:  # MEM-05
     p, stage = make(src)
     g = grant()
     new = record("K-001", "Updated convergence note 2.", revision=2, scope=("research", "solver"))
-    stage(new)
+    c = stage(new)
     good = _src_ref(new)
     forged = {
         "sha256": replace(good, sha256="0" * 64),
@@ -312,7 +315,7 @@ def check_forged_and_foreign_refs_rejected(make: Factory) -> None:  # MEM-05
         "other project": _src_ref(next(r for r in src["sources"] if r["source_id"] == "B-001")),
     }
     for i, (what, ref) in enumerate(forged.items()):
-        rc = p.ingest(_ingest([ref], f"forged-{i}", 1), g)
+        rc = p.ingest(_ingest([ref], f"forged-{i}", 1, source_commit=c), g)
         _expect(rc.status == WriteStatus.REJECTED, f"forged {what} must be rejected, got {rc.status}")
     s = _snap(p, g)
     for req in (["D-002@9"], ["B-001"]):
@@ -350,15 +353,15 @@ def check_idempotent_writes(make: Factory) -> None:  # MEM-07
     p, stage = make(fixture())
     g = grant()
     new = record("K-010", "New knowledge note. 새 지식 메모.", scope=("solver",))
-    stage(new)
-    first = p.ingest(_ingest(new, "ing-1", 1), g)
-    again = p.ingest(_ingest(new, "ing-1", 1), g)
+    c = stage(new)
+    first = p.ingest(_ingest(new, "ing-1", 1, source_commit=c), g)
+    again = p.ingest(_ingest(new, "ing-1", 1, source_commit=c), g)
     _expect(first.status == WriteStatus.APPLIED, f"first ingest: {first.status}")
     _expect(again.status == WriteStatus.ALREADY_APPLIED and again.write_id == first.write_id,
             "same key + same payload must be already_applied")
-    clash = p.ingest(_ingest(new, "ing-1", 1, scope=("solver",)), g)
+    clash = p.ingest(_ingest(new, "ing-1", 1, scope=("solver",), source_commit=c), g)
     _expect(clash.status == WriteStatus.CONFLICT, "same key + different payload must conflict")
-    stale = p.ingest(_ingest(new, "ing-2", 1), g)
+    stale = p.ingest(_ingest(new, "ing-2", 1, source_commit=c), g)
     _expect(stale.status == WriteStatus.CONFLICT, "wrong expected_revision must conflict")
     _snap(p, g, rev=2)
     _raises(InvalidRequest, lambda: _snap(p, g, rev=3), "duplicate ingest must not add a revision")
@@ -393,18 +396,18 @@ def check_no_trust_promotion(make: Factory) -> None:  # MEM-08
 
     h2 = record("H-001", "Hypothesis still unconfirmed: 비정형 격자 stall.", revision=2,
                 trust="hypothesis", scope=("research",))
-    stage(h2)
+    c = stage(h2)
     commit = CommitRequest(project_id=ALPHA, proposal_id=prop.proposal_id,
                            committed_source_refs=(_src_ref(h2),), scope=("research",),
                            expected_revision=1, idempotency_key="commit-1")
     rc = p.commit_update(commit, g)
     _expect(rc.status == WriteStatus.REJECTED, "commit without approval_ref must be rejected")
     claimed = replace(_src_ref(h2), trust=Trust.VERIFIED)
-    rc = p.ingest(_ingest([claimed], "promote-ing", 1, scope=("research",)), g)
+    rc = p.ingest(_ingest([claimed], "promote-ing", 1, scope=("research",), source_commit=c), g)
     _expect(rc.status == WriteStatus.REJECTED, "ingest claiming higher trust than the source must be rejected")
     ud = record("D-099", "Unapproved decision.", kind="decision", trust="user_decision")
-    stage(ud)
-    rc = p.ingest(_ingest(ud, "ud-1", 1), g)
+    c = stage(ud)
+    rc = p.ingest(_ingest(ud, "ud-1", 1, source_commit=c), g)
     _expect(rc.status == WriteStatus.REJECTED, "user_decision without approval_ref must be rejected")
 
     rc = p.commit_update(replace(commit, idempotency_key="commit-2", approval_ref="MP-001"), g)
@@ -420,8 +423,8 @@ def check_cannot_overwrite_forbidden_source(make: Factory) -> None:  # MEM-03/05
     p, stage = make(fixture())
     g = grant()  # research+solver: S-001 (solver+secret) is out of reach
     declassified = record("S-001", "harmless replacement text", revision=2, scope=("solver",))
-    stage(declassified)
-    rc = p.ingest(_ingest(declassified, "declassify-1", 1), g)
+    c = stage(declassified)
+    rc = p.ingest(_ingest(declassified, "declassify-1", 1, source_commit=c), g)
     _expect(rc.status == WriteStatus.REJECTED, f"overwriting a forbidden source must be rejected, got {rc.status}")
     s = _snap(p, g)
     res = p.retrieve(_ask(s.snapshot_id, required=["S-001"]), g)

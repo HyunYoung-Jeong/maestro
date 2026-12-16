@@ -1,9 +1,9 @@
-# Handoff — bootstrap (P2 → P3)
+# Handoff — bootstrap (P3 → P4)
 
 - Task: Maestro first delivery (P0–P4)
-- Done: P0, P1 (ADR-0002), P2 (runtime core + memory-interface; ADR-0003 lists provisional interpretations).
-- Verified: `docs/TEST_RESULTS.md`: 99 tests on 3.12 and 3.14 (fake), local CLI smoke (real). The Codex review was cut off by a safety filter; its reported issues were fixed, with regression tests.
-- Open: ADR-0003 items await human confirmation. A Codex review prompt must avoid security-heavy wording (or the run must go through the codex plugin) to pass the filter. No remote, by human instruction.
-- Related decisions: ADR-0001, ADR-0002, ADR-0003.
+- Done: P0, P1 (ADR-0002), P2 (ADR-0003), P3 FileMemoryProvider (ADR-0004 and its amendments).
+- Verified: see `docs/TEST_RESULTS.md`. 139 tests on 3.12 and 3.14. The P3 Codex review completed, and 11 of its 12 findings were fixed with regression tests.
+- Open: ADR-0003/0004 items await human confirmation. No remote, by human instruction. Real-call budget used so far: about 30 calls.
+- Lesson: in this shell `grep` is a wrapper function. Use `/usr/bin/grep` in wait loops, or wait on the process itself.
 
-**Next action:** P3. Create `packages/semantic-memory` with a `FileMemoryProvider` (Git-SHA source registry, SQLite FTS5 unicode61+trigram, snapshots, grant prefilter, explicit-link `get_related`, proposal/outbox), and make it pass `memory_interface.contract.CONTRACT_CHECKS` plus provider-specific tests for MEM-09 and MEM-12.
+**Next action:** P4. Build context packets (L0–L3, manifest hash), context routing, the memory bridge to FileMemoryProvider, the worktree workspace with diff-scope checks, the review job and respond, decision commits, the real adapters (ADR-0002 options only), and `flow demo --fake --execution claude_lead|codex_lead`.
