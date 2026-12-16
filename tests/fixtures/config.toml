@@ -1,0 +1,3 @@
+# Registered check IDs for plan.integration.checks (keys of [checks]).
+[checks.resume_same_job]
+[checks.no_duplicate_implementation]

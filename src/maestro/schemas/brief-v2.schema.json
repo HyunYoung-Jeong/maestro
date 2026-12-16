@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Maestro brief v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "brief_version", "source", "context_ref",
+               "decision_refs", "clarifications", "goal", "acceptance", "constraints",
+               "delegated_decisions", "open_questions"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "run_id": {"type": "string", "pattern": "^r-[0-9a-f]{12}$"},
+    "brief_version": {"type": "integer", "minimum": 1},
+    "source": {"const": "request.md"},
+    "context_ref": {"type": "string", "pattern": "^context-v[1-9][0-9]*\\.json$"},
+    "decision_refs": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^D-[0-9]{8}-[0-9a-f]{32}$"}
+    },
+    "clarifications": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "answer", "source"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^Q-[1-9][0-9]*$"},
+          "question": {"type": "string", "minLength": 1},
+          "answer": {"type": "string"},
+          "source": {"enum": ["user_verbatim", "user_relayed"]},
+          "answer_ref": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": {"type": "string"},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        }
+      }
+    },
+    "goal": {"type": "string", "minLength": 1},
+    "acceptance": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "given", "when", "then"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^AC-[1-9][0-9]*$"},
+          "basis": {"type": "array", "items": {"type": "string"}},
+          "given": {"type": "string"},
+          "when": {"type": "string"},
+          "then": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "delegated_decisions": {"type": "array", "items": {"type": "string"}},
+    "open_questions": {"type": "array"}
+  }
+}

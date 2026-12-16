@@ -1,0 +1,18 @@
+{
+  "schema_version": 2,
+  "run_id": "r-000000000000",
+  "brief_version": 1,
+  "source": "request.md",
+  "context_ref": "context-v1.json",
+  "decision_refs": [],
+  "clarifications": [
+    {"id": "Q-1", "question": "Should implementation and tests run again on resume?", "answer": "If the code is unchanged, just continue the review.", "source": "user_relayed"}
+  ],
+  "goal": "Resume an interrupted run.",
+  "acceptance": [
+    {"id": "AC-1", "basis": ["Q-1"], "given": "review interrupted after implementation", "when": "the same run is resumed", "then": "the review continues on the existing candidate and implementation calls do not increase"}
+  ],
+  "constraints": ["Preserve existing run records."],
+  "delegated_decisions": ["storage format and internal function layout"],
+  "open_questions": []
+}

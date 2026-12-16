@@ -1,0 +1,34 @@
+# Mirrors the spec's models.yaml example. null model_id = unconfigured (real calls blocked).
+# Only astra is configured (ADR-0001 D2).
+schema_version: 1
+registry:
+  neon: {adapter: antigravity, model_id: null}
+  carbon: {adapter: antigravity, model_id: null}
+  hydrogen: {adapter: antigravity, model_id: null}
+  opus: {adapter: claude, model_id: null}
+  sonnet: {adapter: claude, model_id: null}
+  haiku: {adapter: claude, model_id: null}
+  astra: {adapter: codex, model_id: gpt-6.3-astra}
+  codex_worker_model: {adapter: codex, model_id: null}
+  codex_research_model: {adapter: codex, model_id: null}
+roles:
+  chief_orchestrator: {model_ref: neon, effort: high, fallback: []}
+  human_interface: {model_ref: neon, effort: medium, fallback: []}
+  strategic_advisor: {model_ref: carbon, effort: high, fallback: []}
+  academic_writer: {model_ref: carbon, effort: high, fallback: []}
+  operations_assistant:
+    model_ref: hydrogen
+    effort: low
+    fallback:
+      - {model_ref: neon, effort: medium, approval: preapproved_low_risk}
+  claude_lead: {model_ref: opus, effort: high, fallback: []}
+  claude_reviewer: {model_ref: opus, effort: high, fallback: []}
+  codex_lead: {model_ref: astra, effort: high, fallback: []}
+  codex_reviewer: {model_ref: astra, effort: high, fallback: []}
+  claude_worker: {model_ref: sonnet, effort: medium, fallback: []}
+  claude_research: {model_ref: haiku, effort: low, fallback: []}
+  codex_worker: {model_ref: codex_worker_model, effort: medium, fallback: []}
+  codex_research: {model_ref: codex_research_model, effort: low, fallback: []}
+policy:
+  max_attempts_per_job: 2
+  allow_unverified_effort: false

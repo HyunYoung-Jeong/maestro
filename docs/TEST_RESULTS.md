@@ -13,3 +13,11 @@ Each entry lists date, commit, command, and the result labelled **real** (instal
 | 2026-12-16 | P1 | agy `--model *-low --effort high` | real | hard error rc=1 → effort via model-ID suffix |
 | 2026-12-16 | P1 | Step 1 manual baseline: Claude→Codex review, Codex→Claude review | real | both diffs pass their tests; both reviews `findings: []`; an empty-diff author run was flagged with 2 blocking findings |
 | 2026-12-16 | P1 | Claude `--max-budget-usd 0.50` | real | overshoot to $1.26, `error_max_budget_usd`, valid diff still produced |
+| 2026-12-16 | P2 | `pytest tests packages/memory-interface` on Python 3.12.13 and 3.14.8 | fake (no model calls) | 99 passed on both |
+| 2026-12-16 | P2 | CLI smoke in a temp repo: new → attach-request → submit (draft→specified) → idempotent resubmit → status | real (local CLI) | pass |
+| 2026-12-16 | P2 | Independent Codex review (gpt-6.3-astra, high, isolated `CODEX_HOME`, spec-free copy) | real | **incomplete**: the turn was stopped by OpenAI's cyber-safety filter before the final JSON. Its progress messages reported 4 issues, each re-verified and handled below |
+| 2026-12-16 | P2 | Review fix: float `brief_version`/`schema_version`/`plan_version` accepted | fake | fixed (ADR-0003 R10); regression test |
+| 2026-12-16 | P2 | Review fix: unrecorded files from a failed submit blocked a corrected retry | fake | fixed (R11, writes moved inside the DB transaction); regression test |
+| 2026-12-16 | P2 | Review fix: concurrent attach-request logged duplicate events | fake | fixed (check + write + event under `BEGIN IMMEDIATE`); 8-process regression test → 1 event |
+| 2026-12-16 | P2 | Review fix: a narrower grant could overwrite and declassify a secret-scoped source | fake | fixed (M8); new contract check `check_cannot_overwrite_forbidden_source`, which fails without the fix |
+| 2026-12-16 | P2 | Review claim: a solver-only request returned a research-only required ref | — | by design (ADR-0003 M5), not changed |

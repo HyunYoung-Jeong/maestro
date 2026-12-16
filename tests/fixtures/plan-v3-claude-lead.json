@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "run_id": "r-000000000000",
+  "brief_version": 1,
+  "plan_version": 1,
+  "mode": "claude_lead",
+  "routing_ref": "routing-v1.json",
+  "memory_ref": "memory-snapshot-v1.json",
+  "review_policy_ref": "review-policy-v1.json",
+  "context_defaults": {"lead": "L2", "worker": "L1"},
+  "review_slots": [
+    {"slot_id": "R-1", "scope_id": "T-1", "reviewer": "codex", "mode": "independent", "level": "L1", "required": true, "phases": ["initial"]}
+  ],
+  "specialist_jobs": [],
+  "reason": "Multi-module design and coordination.",
+  "contract_refs": [],
+  "tasks": [
+    {"task_id": "T-1", "owner": "claude", "reviewer": "codex", "controller": "headless", "owned_paths": ["src/", "tests/"], "deliverable": "resume support", "criteria": ["AC-1"]}
+  ],
+  "integration": {"owner": "claude", "owned_paths": [], "checks": ["resume_same_job"]},
+  "budget": {"max_review_rounds": 2, "max_review_calls": 2}
+}

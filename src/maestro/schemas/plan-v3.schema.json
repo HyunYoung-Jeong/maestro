@@ -1,0 +1,91 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Maestro plan v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "brief_version", "plan_version", "mode",
+               "routing_ref", "memory_ref", "review_policy_ref", "context_defaults",
+               "review_slots", "specialist_jobs", "reason", "contract_refs", "tasks",
+               "integration", "budget"],
+  "definitions": {
+    "lead": {"enum": ["claude", "codex"]},
+    "level": {"enum": ["L0", "L1", "L2", "L3"]},
+    "path": {"type": "string", "minLength": 1}
+  },
+  "properties": {
+    "schema_version": {"const": 3},
+    "run_id": {"type": "string", "pattern": "^r-[0-9a-f]{12}$"},
+    "brief_version": {"type": "integer", "minimum": 1},
+    "plan_version": {"type": "integer", "minimum": 1},
+    "mode": {"type": "string"},
+    "routing_ref": {"type": "string", "pattern": "^routing-v[1-9][0-9]*\\.json$"},
+    "memory_ref": {"type": "string", "minLength": 1},
+    "review_policy_ref": {"type": "string", "minLength": 1},
+    "context_defaults": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/definitions/level"}
+    },
+    "review_slots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slot_id", "scope_id", "reviewer", "mode", "level", "required", "phases"],
+        "properties": {
+          "slot_id": {"type": "string", "pattern": "^R-[1-9][0-9]*$"},
+          "scope_id": {"type": "string"},
+          "reviewer": {"$ref": "#/definitions/lead"},
+          "mode": {"enum": ["independent", "context_aware", "blind", "adversarial"]},
+          "level": {"$ref": "#/definitions/level"},
+          "required": {"type": "boolean"},
+          "phases": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {"enum": ["initial", "reveal", "reconciliation"]}
+          }
+        }
+      }
+    },
+    "specialist_jobs": {"type": "array"},
+    "reason": {"type": "string", "minLength": 1},
+    "contract_refs": {"type": "array", "items": {"type": "string"}},
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task_id", "owner", "reviewer", "controller", "owned_paths",
+                     "deliverable", "criteria"],
+        "properties": {
+          "task_id": {"type": "string", "pattern": "^T-[1-9][0-9]*$"},
+          "owner": {"$ref": "#/definitions/lead"},
+          "reviewer": {"$ref": "#/definitions/lead"},
+          "controller": {"enum": ["interactive", "headless"]},
+          "owned_paths": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/path"}},
+          "deliverable": {"type": "string", "minLength": 1},
+          "criteria": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+        }
+      }
+    },
+    "integration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "owned_paths", "checks"],
+      "properties": {
+        "owner": {"$ref": "#/definitions/lead"},
+        "owned_paths": {"type": "array", "items": {"$ref": "#/definitions/path"}},
+        "checks": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_review_rounds", "max_review_calls"],
+      "properties": {
+        "max_review_rounds": {"type": "integer", "minimum": 1},
+        "max_review_calls": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

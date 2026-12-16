@@ -1,0 +1,143 @@
+"""SQLite state store (`.maestro/state.sqlite3`): runs, artifact hashes, submissions,
+and an append-only event log with monotonically increasing `seq`."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import MaestroError, __version__
+from .runs import transition
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  resume_state TEXT,
+  topic TEXT,
+  base_sha TEXT NOT NULL,
+  context_version INTEGER NOT NULL,
+  brief_version INTEGER,
+  plan_version INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, path)
+);
+CREATE TABLE IF NOT EXISTS submissions (
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  plan_version INTEGER NOT NULL,
+  brief_version INTEGER NOT NULL,
+  brief_sha256 TEXT NOT NULL,
+  plan_sha256 TEXT NOT NULL,
+  routing_sha256 TEXT NOT NULL,
+  policy_hash TEXT NOT NULL,
+  context_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, plan_version)
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  type TEXT NOT NULL,
+  from_state TEXT,
+  to_state TEXT,
+  payload TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+"""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def runtime_origin() -> dict:
+    return {"version": __version__, "dev_override": os.environ.get("MAESTRO_RUNTIME_DEV")}
+
+
+def connect(state_dir: Path) -> sqlite3.Connection:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(state_dir / "state.sqlite3", isolation_level=None, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def tx(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def append_event(conn, run_id: str, type_: str, payload: dict,
+                 from_state: str | None = None, to_state: str | None = None) -> int:
+    payload = {**payload, "runtime": runtime_origin()}
+    cur = conn.execute(
+        "INSERT INTO events (run_id, ts, type, from_state, to_state, payload) VALUES (?,?,?,?,?,?)",
+        (run_id, now(), type_, from_state, to_state, json.dumps(payload, ensure_ascii=False)))
+    return cur.lastrowid
+
+
+def get_run(conn, run_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        raise MaestroError(f"unknown run {run_id!r}", code="unknown_run", run_id=run_id)
+    return row
+
+
+def apply_transition(conn, run_id: str, event: str, payload: dict, **updates) -> int:
+    """Move a run by `event` (validated against runs.TRANSITIONS) and log it.
+    Must be called inside tx(). Returns the event seq."""
+    run = get_run(conn, run_id)
+    old = run["state"]
+    new = transition(old, event, run["resume_state"])
+    # Remember where to come back to when parking the run; clear it on return.
+    updates["resume_state"] = old if new in ("needs_decision", "interrupted") else None
+    updates.update(state=new, updated_at=now())
+    cols = ", ".join(f"{k}=?" for k in updates)
+    conn.execute(f"UPDATE runs SET {cols} WHERE run_id=?", (*updates.values(), run_id))
+    return append_event(conn, run_id, event, payload, old, new)
+
+
+def record_artifact(conn, run_id: str, path: str, digest: str) -> None:
+    row = conn.execute("SELECT sha256 FROM artifacts WHERE run_id=? AND path=?",
+                       (run_id, path)).fetchone()
+    if row is None:
+        conn.execute("INSERT INTO artifacts (run_id, path, sha256, created_at) VALUES (?,?,?,?)",
+                     (run_id, path, digest, now()))
+    elif row["sha256"] != digest:
+        raise MaestroError(f"{path} already recorded with a different hash",
+                           code="artifact_conflict", path=path)
+
+
+def artifact_sha(conn, run_id: str, path: str) -> str | None:
+    row = conn.execute("SELECT sha256 FROM artifacts WHERE run_id=? AND path=?",
+                       (run_id, path)).fetchone()
+    return row["sha256"] if row else None
+
+
+def last_seq(conn, run_id: str) -> int | None:
+    return conn.execute("SELECT MAX(seq) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]

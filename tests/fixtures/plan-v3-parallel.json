@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "run_id": "r-000000000000",
+  "brief_version": 1,
+  "plan_version": 1,
+  "mode": "parallel",
+  "routing_ref": "routing-v1.json",
+  "memory_ref": "memory-snapshot-v1.json",
+  "review_policy_ref": "review-policy-v1.json",
+  "context_defaults": {"lead": "L2", "worker": "L1"},
+  "review_slots": [
+    {"slot_id": "R-1", "scope_id": "T-1", "reviewer": "codex", "mode": "independent", "level": "L1", "required": true, "phases": ["initial"]},
+    {"slot_id": "R-2", "scope_id": "T-2", "reviewer": "claude", "mode": "independent", "level": "L1", "required": true, "phases": ["initial"]}
+  ],
+  "specialist_jobs": [],
+  "reason": "The recovery event contract is fixed, so storage and session resume can be verified independently.",
+  "contract_refs": ["resume-v1"],
+  "tasks": [
+    {"task_id": "T-1", "owner": "claude", "reviewer": "codex", "controller": "interactive", "owned_paths": ["src/session/", "tests/session/"], "deliverable": "session resume and reattaching existing jobs", "criteria": ["AC-1"]},
+    {"task_id": "T-2", "owner": "codex", "reviewer": "claude", "controller": "headless", "owned_paths": ["src/state/", "tests/state/"], "deliverable": "checkpoint storage and duplicate-run prevention", "criteria": ["AC-1"]}
+  ],
+  "integration": {"owner": "codex", "owned_paths": ["tests/integration/"], "checks": ["resume_same_job", "no_duplicate_implementation"]},
+  "budget": {"max_review_rounds": 2, "max_review_calls": 4}
+}
