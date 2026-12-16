@@ -16,7 +16,35 @@
       "type": "array",
       "maxItems": 20,
       "items": {
-        "type": "object"
+        "type": "object",
+        "required": [
+          "kind",
+          "section"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "brief",
+              "decision"
+            ]
+          },
+          "version": {
+            "type": "integer"
+          },
+          "section": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "sha256": {
+            "type": "string",
+            "maxLength": 64
+          }
+        }
       }
     },
     "answer": {

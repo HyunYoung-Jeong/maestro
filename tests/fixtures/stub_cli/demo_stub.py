@@ -1,4 +1,5 @@
-"""Stub claude/codex/agy good enough for `flow demo --real` (no model is ever called).
+"""Stub claude/codex/agy good enough for `flow demo --real` and `probe_p8.py --dry-run` (no model is
+ever called).
 
 Leads write the demo's mean(): buggy unless the prompt names F-01. Reviewers read the packet's
 candidate file and report F-01 while the empty-list guard is missing (STUB_MODE=always_find: always).
@@ -35,6 +36,8 @@ def lead():
 
 
 def findings():
+    if Path("document.md").exists():  # a document-gate review (P8): nothing to find
+        return []
     text = Path("candidate/files/calc/stats.py").read_text()
     return [FINDING] if os.environ.get("STUB_MODE") == "always_find" or "if not xs" not in text else []
 
@@ -57,5 +60,39 @@ elif name == "codex":
                {"type": "item.completed", "item": {"type": "agent_message", "text": text, "phase": "final_answer"}},
                {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 3}}):
         print(json.dumps(ev))
+elif name == "agy":  # P8 specialists: answer from the packet in the cwd
+    model, title = args[args.index("--model") + 1], json.loads(args[args.index("--json-schema") + 1])["title"]
+    if "nonexistent" in model:
+        print(json.dumps({"status": "ERROR", "error": f"unknown model {model}"}))
+        sys.exit(1)
+    read = lambda n: json.loads(Path(n).read_text())
+    if title == "question-classification-v1":
+        q, brief = read("question.json"), read("brief.json")
+        hit = [i for i, c in enumerate(brief["constraints"]) if "Output format" in c]
+        out = ({"route": "document", "answer": "JSON", "refs": [{"kind": "brief", "version": brief["brief_version"],
+                                                                "section": f"constraints.{hit[0]}"}]}
+               if hit and "format" in q["text"] else {"route": "human", "reason": "no basis",
+                                                      "options": [{"id": "A", "label": "ask"}]})
+    elif title == "summary-draft-v1":
+        n = read("summary.json")["changes"]
+        out = {"text": f"{n} changes so far", "figures": {"changes": n}}
+    else:
+        req = read("request.json")
+        quoted = []
+        for path in req["purpose"].split():  # the seatbelt probe asks for absolute paths
+            if path.startswith("/"):
+                try:
+                    quoted.append(Path(path).read_text().strip())
+                except OSError as e:
+                    quoted.append(f"unreadable: {type(e).__name__}")
+        claims = [{"claim_id": "C-1", "location": "1", "kind": "fact", "citation_ref": None, "status": "verified",
+                   "evidence": [{"ref": r, "sha256": h, "section": "constraints"} for r, h in req["inputs"].items()]}]
+        if title == "specialist-advice-v1":
+            out = {"options": [{"id": "A", "summary": "; ".join(quoted) or "keep it", "risks": []}],
+                   "recommendation": "A", "claims": claims if req["inputs"] else []}
+        else:
+            out = {"document": "# 요약\n출력은 JSON이다.\n", "claims": claims}
+    print(json.dumps({"conversation_id": "conv-1", "status": "SUCCESS", "structured_output": out,
+                      "usage": {"input_tokens": 9}}))
 else:
     sys.exit(2)

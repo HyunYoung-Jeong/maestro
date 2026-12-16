@@ -423,3 +423,88 @@ def test_an_unconfigured_real_role_makes_no_call(repo, stub_agy):
     run_id, conn = setup_run(repo, {}, adapters="real")                          # carbon model_id is null
     out = submit(repo, run_id, job_id="S-1", kind="advice", purpose="x")
     assert out["failure"] == "unconfigured" and not invocations(conn)
+
+
+# --- P8 real-run regressions (agy 1.5.32 outputs, P8 real verification) ------------------------------
+
+REAL_SUMMARY = {"run_id": "r-a0ac1053cc1e", "state": "needs_decision", "mode": "claude_lead", "since_seq": 0,
+                "to_seq": 17, "changes": 16, "completed": {"review_jobs_done": 0, "validations": 0,
+                                                           "tasks_resumed": 1, "run_done": False},
+                "resolved_questions": [{"question_id": "Q-1", "source": "document", "choice": None}],
+                "in_progress": {"waiting_tasks": [{"task_id": "T-1", "question_id": "Q-2"}]},
+                "decisions_needed": [{"question_id": "Q-2", "state": "open", "route": "human", "slack_ts": None}],
+                "review_budget": {"max_review_rounds": 2, "review_rounds_used": 0}}
+REAL_FIGURES = {'"completed.review_jobs_done"': 0, '"completed.tasks_resumed"': 1, '"completed.validations"': 0,
+                '"review_budget.max_review_rounds"': 2, '"review_budget.review_rounds_used"': 0,
+                "changes": 16, "since_seq": 0, "to_seq": 17}
+LINK = ("([summary.json](file:///private/var/folders/_1/x/T/maestro-packet-r-a0ac1053cc1e-S-3-r1-cbk6x9e_/"
+        "summary.json))")
+
+
+def test_quoted_figure_keys_are_accepted_and_values_stay_strict():
+    text = "Run `r-a0ac1053cc1e` has `16` changes; `Q-2` is `open`, `0` of `2` review rounds used."
+    assert specialists.check_figures({"text": text, "figures": REAL_FIGURES}, REAL_SUMMARY) == []
+    wrong = {**REAL_FIGURES, '"completed.tasks_resumed"': 2}
+    assert specialists.check_figures({"text": text, "figures": wrong}, REAL_SUMMARY) == [
+        "figure completed.tasks_resumed = 2, recorded 1"]
+
+
+def test_a_file_link_in_a_draft_is_refused_without_reading_ids_from_the_path():
+    text = f"Run `r-a0ac1053cc1e` has `16` changes {LINK}."
+    problems = specialists.check_figures({"text": text, "figures": REAL_FIGURES}, REAL_SUMMARY)
+    assert len(problems) == 1 and problems[0].startswith("local path in text: file:///private/")
+    for path in ("/tmp/a/b.json", "~/notes/x.md"):
+        assert specialists.check_figures({"text": f"16 changes, see {path}", "figures": {}}, REAL_SUMMARY)[0] \
+            .startswith("local path in text")
+    assert specialists.check_figures({"text": "16 changes in calc/stats.py", "figures": {}}, REAL_SUMMARY) == []
+
+
+def test_a_report_draft_with_a_file_link_sends_the_template(repo):
+    _, _, s, rep = report_run(repo, lambda s: {"text": f"{s['changes']} changes {LINK}",
+                                               "figures": {"changes": s["changes"]}})
+    assert not rep["draft"]["used"] and "file://" not in rep["text"]
+    assert rep["draft"]["mismatches"][0].startswith("local path in text")
+
+
+def test_specialist_timeouts_per_kind(repo):
+    assert specialists.budget_for(repo.root, "advice").timeout_s == 900
+    assert specialists.budget_for(repo.root, "document").timeout_s == 900
+    assert specialists.budget_for(repo.root, "ops").timeout_s == reviews._budget(repo.root).timeout_s
+    with open(repo.root / "orchestration" / "config.toml", "a") as f:
+        f.write("\n[specialists.timeout_seconds]\nops = 120\nadvice = 5\n")
+    assert specialists.budget_for(repo.root, "ops").timeout_s == 120
+    with pytest.raises(Exception, match="10..3600"):
+        specialists.budget_for(repo.root, "advice")
+
+
+def test_a_real_carbon_advice_call_gets_the_long_print_timeout(repo, stub_agy, shim):  # noqa: F811
+    edit_models(repo, lambda d: d["registry"]["carbon"].update(model_id="gemini-4-carbon-low"))
+    run_id, conn = setup_run(repo, {}, adapters="real")
+    stub_agy(ADVICE["output"])
+    assert submit(repo, run_id, job_id="S-1", kind="advice", purpose="x")["state"] == "done"
+    argv = stub_agy.record()["argv"]
+    assert argv[argv.index("--print-timeout") + 1] == "900s"
+
+
+def test_agy_print_timeout_is_recorded_as_timeout(stub):  # noqa: F811
+    err = ('[agy] print timeout after 5m0s with turn in progress; returning partial output\n'
+           'AGY_ERROR: {"short_error":"print timeout after 5m0s with the turn still in progress; the response is '
+           'partial","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n')
+    stub.play(json.dumps({"status": "ERROR", "usage": {"output_tokens": 28747}}), rc=1, stderr=err)
+    res = antigravity.review(stub.packet, FINDINGS_SCHEMA, CFG["agy"], Budget(30), prompt="P", out_dir=stub.out,
+                             job_id="J-1")
+    assert res.failure == "timeout" and "print_timeout" in res.failure_detail
+    assert res.usage == {"tokens": {"output_tokens": 28747}}
+    stub.play(json.dumps({"status": "ERROR"}), rc=1, stderr="AGY_ERROR: {\"reason\":\"auth\"}\n")
+    res = antigravity.review(stub.packet, FINDINGS_SCHEMA, CFG["agy"], Budget(30), prompt="P", out_dir=stub.out,
+                             job_id="J-2")
+    assert res.failure == "nonzero_exit"
+
+
+def test_advice_output_size_is_capped(repo):
+    many = [{"id": f"O{i}", "summary": "x", "risks": []} for i in range(6)]
+    run_id, conn = setup_run(repo, {"strategic_advisor": {"output": {"options": many, "recommendation": "O1",
+                                                                     "claims": []}}})
+    out = submit(repo, run_id, job_id="S-1", kind="advice", purpose="x")
+    assert (out["state"], out["failure"]) == ("failed", "schema_violation")
+    assert "concise" in invocations(conn)[0]["result"]["extra"]["prompt"]

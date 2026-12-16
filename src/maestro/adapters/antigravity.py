@@ -22,6 +22,22 @@ READ_ONLY = ["--mode", "plan", "--sandbox", "--settings", json.dumps(
                               "execute_url(*)", "download_url(*)"]}})]
 
 
+def _agy_error(stderr_path) -> dict | None:
+    """The last `AGY_ERROR: {json}` line agy 1.5.32 prints on stderr, if any."""
+    try:
+        lines = Path(stderr_path).read_text("utf-8", errors="replace").splitlines()
+    except (OSError, TypeError):
+        return None
+    for line in reversed(lines):
+        if line.startswith("AGY_ERROR: "):
+            try:
+                doc = json.loads(line[len("AGY_ERROR: "):])
+            except json.JSONDecodeError:
+                return None
+            return doc if isinstance(doc, dict) else None
+    return None
+
+
 def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
            out_dir: Path, job_id: str, attempt_id: str | None = None, sandbox=None) -> InvocationResult:
     res = new_result(ADAPTER, role_cfg, job_id, attempt_id, packet_dir)
@@ -46,6 +62,9 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
                      budget.timeout_s + KILL_GRACE_S, out_dir, wrap)
     if stdout is None:
         return res
+    if res.failure == "nonzero_exit" and (err := _agy_error(res.stderr_path)) \
+            and err.get("reason") == "print_timeout":  # agy's own --print-timeout fired
+        res.fail("timeout", f"agy print_timeout: {err.get('short_error')}")
     try:
         doc = json.loads(stdout) if stdout.strip() else None
     except json.JSONDecodeError as e:
