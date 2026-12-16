@@ -2,7 +2,19 @@
 
 Maestro is a model-agnostic **multi-LLM orchestration runtime**. A chief orchestrator (Gemini via Antigravity CLI) turns a human request into a fixed brief and plan. Two equal execution leads, Claude Code and Codex, implement and review each other's work. Specialist roles help: a strategic advisor/academic writer and an operations assistant. A separate memory engine supplies project context through a common provider interface.
 
-> **Status: pre-alpha, Phase P0 (repository setup).** Nothing is runnable yet. See [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) for what exists. Every capability is labelled **real** (verified against an installed CLI), **fake** (verified with a fake adapter), or **unverified**.
+> **Status: pre-alpha (phases P0–P4 done).** The run/review loop works end to end with **fake** model adapters. Real Claude/Codex/Gemini calls are not enabled yet. See [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) and [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md). Every capability is labelled **real** (verified against an installed CLI), **fake** (verified with a fake adapter), or **unverified**.
+
+## Try it (fake adapters, no accounts needed)
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -e . -e packages/memory-interface -e packages/semantic-memory
+.venv/bin/maestro demo --fake                         # mode A: Claude leads, Codex reviews
+.venv/bin/maestro demo --fake --execution codex_lead  # mode B: Codex leads, Claude reviews
+.venv/bin/python -m pytest tests packages -q
+```
+
+The demo creates a small example repo in a temp dir, runs implement → review (finds a planted bug) → fix → re-review → done, and prints a JSON summary.
 
 ## Repositories
 

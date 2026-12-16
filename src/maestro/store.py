@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS candidates (
   candidate_sha TEXT NOT NULL,
   base_sha TEXT NOT NULL,
   path TEXT NOT NULL,                 -- run-relative dir holding candidate.json + change.diff
+  seq INTEGER NOT NULL,               -- per run, increasing; the highest is the latest submission
   created_at TEXT NOT NULL,
   PRIMARY KEY (run_id, plan_version, task_id, candidate_id)
 );
@@ -204,6 +205,22 @@ def record_artifact(conn, run_id: str, path: str, digest: str) -> None:
     elif row["sha256"] != digest:
         raise MaestroError(f"{path} already recorded with a different hash",
                            code="artifact_conflict", path=path)
+
+
+def freeze(conn, run_id: str, run_dir: Path, rel: str, data: bytes) -> tuple[str, bool]:
+    """Freeze a run artifact. Must run inside tx(): the SQLite record is authoritative, so an
+    unrecorded file left by a failed attempt is replaced, a recorded one never is."""
+    from .artifacts import replace_file, sha256  # late: artifacts is a leaf, keep store's imports small
+    digest = sha256(data)
+    recorded = artifact_sha(conn, run_id, rel)
+    if recorded is not None:
+        if recorded != digest:
+            raise MaestroError(f"{rel} is already recorded with different content; it cannot be replaced",
+                               code="artifact_conflict", path=rel, sha256=recorded)
+        return digest, False
+    replace_file(run_dir / rel, data)
+    record_artifact(conn, run_id, rel, digest)
+    return digest, True
 
 
 def artifact_sha(conn, run_id: str, path: str) -> str | None:

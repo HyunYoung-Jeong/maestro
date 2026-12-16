@@ -21,7 +21,7 @@ from . import memory_bridge
 from . import model_registry as mr
 from . import reviews, store, workspace
 from . import context_routing
-from .artifacts import pretty_json, replace_file, sha256, write_once
+from .artifacts import pretty_json, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
 from .spec import validate_brief, validate_plan
 
@@ -60,18 +60,8 @@ class Project:
 
 
 def _freeze(p: Project, run_id: str, rel: str, data: bytes) -> tuple[str, bool]:
-    """Freeze a run artifact. Must run inside store.tx(): the SQLite record is authoritative,
-    so an unrecorded file left by a failed attempt is replaced, a recorded one never is."""
-    digest = sha256(data)
-    recorded = store.artifact_sha(p.conn, run_id, rel)
-    if recorded is not None:
-        if recorded != digest:
-            raise MaestroError(f"{rel} is already recorded with different content; it cannot be replaced",
-                               code="artifact_conflict", path=rel, sha256=recorded)
-        return digest, False
-    replace_file(p.run_dir(run_id) / rel, data)
-    store.record_artifact(p.conn, run_id, rel, digest)
-    return digest, True
+    """Must run inside store.tx(); see store.freeze."""
+    return store.freeze(p.conn, run_id, p.run_dir(run_id), rel, data)
 
 
 def _attach(p: Project, run_id: str, rel: str, data: bytes, event: str, extra: dict) -> dict:
@@ -323,6 +313,9 @@ def memory_cmd(p: Project, action: str, run_id: str, file: str | None) -> dict:
 
 def ready(p: Project, run_id: str, task_id: str) -> dict:
     run = p.run(run_id)
+    if run["state"] != "implementing":
+        raise MaestroError(f"ready needs an implementing run (state {run['state']})", code="invalid_state",
+                           state=run["state"], next_command=reviews.next_command(p.conn, run_id))
     plan = reviews.plan_of(p.conn, p.root, run)
     task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
     if task is None:
@@ -335,14 +328,13 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
                                         task["owned_paths"])
     cand = frozen["candidate"]
     with store.tx(p.conn):
-        for rel, digest in frozen["files"].items():
-            store.record_artifact(p.conn, run_id, rel, digest)
-        p.conn.execute("INSERT OR REPLACE INTO candidates VALUES (?,?,?,?,?,?,?,?)",
-                       (run_id, run["plan_version"], task_id, cand["candidate_id"], cand["candidate_sha"],
-                        run["base_sha"], f"tasks/{task_id}/candidates/{cand['candidate_id']}", store.now()))
-        store.append_event(p.conn, run_id, "candidate_ready",
-                           {"task_id": task_id, "candidate_id": cand["candidate_id"],
-                            "candidate_sha": cand["candidate_sha"]})
+        cur = p.run(run_id)
+        if (cur["state"], cur["plan_version"]) != ("implementing", run["plan_version"]):
+            raise MaestroError("run changed concurrently; retry", code="version_conflict")
+        if reviews.record_candidate(p.conn, run_id, run["plan_version"], task_id, run["base_sha"], frozen):
+            store.append_event(p.conn, run_id, "candidate_ready",
+                               {"task_id": task_id, "candidate_id": cand["candidate_id"],
+                                "candidate_sha": cand["candidate_sha"]})
     return {"run_id": run_id, "state": run["state"], "task_id": task_id, "candidate_id": cand["candidate_id"],
             "candidate_sha": cand["candidate_sha"], "files": frozen["files"]}
 
@@ -379,7 +371,7 @@ def decide(p: Project, args) -> dict:
             raise MaestroError("several pending decisions; choose one with --decision ID",
                                code="ambiguous_decision", decisions=[r["decision_id"] for r in rows])
         row = rows[0]
-        return _commit(p, run_id, row["decision_id"], row["branch"], row["content"])
+        return _commit(p, run_id, row["decision_id"], row["branch"], row["content"], args.question)
     if not args.file:
         raise MaestroError("decide needs --file (or --retry-commit)", code="invalid_input")
     doc = _json_input(args.file, "decision")
@@ -400,20 +392,20 @@ def decide(p: Project, args) -> dict:
             "SELECT decision_id, content FROM decisions WHERE run_id=? AND branch=?", (run_id, args.branch))
             if r["content"] == render(r["decision_id"])), None) or decisions.new_decision_id()
         decisions.record(p.conn, args.branch, render(did), run_id=run_id, decision_id=did)
-    out = _commit(p, run_id, did, args.branch, render(did))
-    if out["status"] != "decision_pending":
-        run_effect = reviews.decide_run(p.root, p.conn, run_id, {"decision": doc["decision"], "project_decision": did},
-                                        args.question)
-        out["state"] = run_effect["state"]
-    return out
+    return _commit(p, run_id, did, args.branch, render(did), args.question)
 
 
-def _commit(p: Project, run_id: str, did: str, branch: str, content: str) -> dict:
+def _commit(p: Project, run_id: str, did: str, branch: str, content: str, question: str | None) -> dict:
+    """Commit a project decision; once it is committed (first time or on --retry-commit) it
+    resolves the run the same way as a run-scope decision."""
     result = decisions.commit_decision(p.root, branch, did, content)
     with store.tx(p.conn):
         decisions.mark(p.conn, did, result)
         store.append_event(p.conn, run_id, "project_decision_commit",
                            {"decision_id": did, "branch": branch, **{k: v for k, v in result.items()}})
+    if result["status"] != "decision_pending":
+        reviews.decide_run(p.root, p.conn, run_id, {"decision": f"project decision {did}",
+                                                    "project_decision": did}, question)
     out = {"run_id": run_id, "decision_id": did, "branch": branch, **result,
            "path": f"{decisions.DECISIONS_DIR}/{did}.md", "state": p.run(run_id)["state"]}
     if result["status"] == "decision_pending":

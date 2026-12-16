@@ -141,24 +141,31 @@ def _scenario(root: Path) -> dict:
     return out
 
 
-def _adapter(conn, root: Path, run_id: str, role: str, method: str):
+def _adapter_name(conn, root: Path, run_id: str, role: str) -> str:
+    if adapter_mode(root) == "fake":
+        return FakeAdapter.name
+    return role_cfg(conn, root, store.get_run(conn, run_id), role)["adapter"]
+
+
+def _adapter(conn, root: Path, run_id: str, role: str, method: str, call_no: int):
+    """call_no comes from _start_invocation (allocated with the invocation row)."""
     if adapter_mode(root) == "fake":
         fake = FakeAdapter(_scenario(root))
-        fake._n[(method, role)] = conn.execute(  # persisted call number
-            "SELECT COUNT(*) FROM invocations WHERE run_id=? AND role=? AND method=?",
-            (run_id, role, method)).fetchone()[0]
+        fake._n[(method, role)] = call_no - 1  # the adapter adds 1 for this call
         return fake
-    run = store.get_run(conn, run_id)
-    return ADAPTERS[role_cfg(conn, root, run, role)["adapter"]]
+    return ADAPTERS[_adapter_name(conn, root, run_id, role)]
 
 
-def _start_invocation(conn, run_id, job_id, method, role, adapter) -> tuple[int, str]:
+def _start_invocation(conn, run_id, job_id, method, role, adapter) -> tuple[int, str, int]:
+    """Insert the invocation row and allocate its per-(run, role, method) call number in one tx."""
     attempt_id = f"A-{uuid.uuid4().hex[:12]}"
     with store.tx(conn):
-        cur = conn.execute("INSERT INTO invocations (run_id, job_id, attempt_id, method, role, adapter,"
-                           " created_at) VALUES (?,?,?,?,?,?,?)",
-                           (run_id, job_id, attempt_id, method, role, adapter, store.now()))
-    return cur.lastrowid, attempt_id
+        inv_id = conn.execute("INSERT INTO invocations (run_id, job_id, attempt_id, method, role, adapter,"
+                              " created_at) VALUES (?,?,?,?,?,?,?)",
+                              (run_id, job_id, attempt_id, method, role, adapter, store.now())).lastrowid
+        n = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND role=? AND method=? AND id<=?",
+                         (run_id, role, method, inv_id)).fetchone()[0]
+    return inv_id, attempt_id, n
 
 
 def _finish_invocation(conn, inv_id: int, res) -> None:
@@ -185,7 +192,27 @@ def round_jobs(conn, run_id: str, plan_version, round_=None) -> list:
 
 def latest_candidate(conn, run_id: str, plan_version, task_id: str):
     return conn.execute("SELECT * FROM candidates WHERE run_id=? AND plan_version=? AND task_id=?"
-                        " ORDER BY rowid DESC LIMIT 1", (run_id, plan_version, task_id)).fetchone()
+                        " ORDER BY seq DESC LIMIT 1", (run_id, plan_version, task_id)).fetchone()
+
+
+def record_candidate(conn, run_id: str, plan_version: int, task_id: str, base_sha: str, frozen: dict) -> bool:
+    """Inside tx: record a frozen candidate once. Re-submitting an older candidate makes it the
+    latest again by raising its seq; the row itself is never replaced. Returns True if it changed."""
+    cand = frozen["candidate"]
+    for rel, digest in frozen["files"].items():
+        store.record_artifact(conn, run_id, rel, digest)
+    latest = latest_candidate(conn, run_id, plan_version, task_id)
+    if latest is not None and latest["candidate_id"] == cand["candidate_id"]:
+        return False
+    seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM candidates WHERE run_id=?", (run_id,)).fetchone()[0]
+    cur = conn.execute("UPDATE candidates SET seq=? WHERE run_id=? AND plan_version=? AND task_id=? AND candidate_id=?",
+                       (seq, run_id, plan_version, task_id, cand["candidate_id"]))
+    if not cur.rowcount:
+        conn.execute("INSERT INTO candidates (run_id, plan_version, task_id, candidate_id, candidate_sha, base_sha,"
+                     " path, seq, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                     (run_id, plan_version, task_id, cand["candidate_id"], cand["candidate_sha"], base_sha,
+                      f"tasks/{task_id}/candidates/{cand['candidate_id']}", seq, store.now()))
+    return True
 
 
 def _extra_rounds(conn, run_id: str) -> int:
@@ -234,23 +261,27 @@ def reconcile(conn, run_id: str) -> list[str]:
     run is reviewing and no job is still live, the run becomes `interrupted`."""
     rows = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND state IN ('queued','running')",
                         (run_id,)).fetchall()
-    dead = [r["job_id"] for r in rows
+    dead = [r for r in rows
             if (r["pid"] is None and time.time() - r["created_ts"] > SPAWN_GRACE_S)
             or (r["pid"] is not None and not _alive(r["pid"]))]
     if not dead:
         return []
+    done = []
     with store.tx(conn):
-        for job_id in dead:
-            cur = conn.execute("UPDATE review_jobs SET state='interrupted', updated_at=? WHERE job_id=?"
-                               " AND state IN ('queued','running')", (store.now(), job_id))
+        for r in dead:  # only the worker we observed: a restarted job has a new pid/attempt
+            cur = conn.execute("UPDATE review_jobs SET state='interrupted', updated_at=? WHERE job_id=? AND state=?"
+                               " AND pid IS ? AND attempts=? AND heartbeat_at IS ?",
+                               (store.now(), r["job_id"], r["state"], r["pid"], r["attempts"], r["heartbeat_at"]))
             if cur.rowcount:
+                done.append(r["job_id"])
                 store.append_event(conn, run_id, "review_job_interrupted",
-                                   {"job_id": job_id, "reason": "worker process gone"})
+                                   {"job_id": r["job_id"], "pid": r["pid"], "attempt": r["attempts"],
+                                    "reason": "worker process gone"})
         live = conn.execute("SELECT COUNT(*) FROM review_jobs WHERE run_id=? AND state IN ('queued','running')",
                             (run_id,)).fetchone()[0]
-        if not live and store.get_run(conn, run_id)["state"] == "reviewing":
-            store.apply_transition(conn, run_id, "external_result_unknown", {"jobs": dead})
-    return dead
+        if done and not live and store.get_run(conn, run_id)["state"] == "reviewing":
+            store.apply_transition(conn, run_id, "external_result_unknown", {"jobs": done})
+    return done
 
 
 # --- the worker ---------------------------------------------------------------------------------
@@ -293,26 +324,31 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
                      " updated_at=? WHERE job_id=?", (os.getpid(), store.now(), store.now(), job_id))
         store.append_event(conn, run_id, "review_job_started", {"job_id": job_id, "pid": os.getpid(),
                                                                  "attempt": j["attempts"] + 1})
-    inv_id = None
     try:
-        run = store.get_run(conn, run_id)
-        cfg = role_cfg(conn, root, run, j["role"])
-        packet_dir = _materialized(conn, root, j)
-        adapter = _adapter(conn, root, run_id, j["role"], "review")
-        inv_id, attempt_id = _start_invocation(conn, run_id, job_id, "review", j["role"],
-                                               getattr(adapter, "name", None) or getattr(adapter, "NAME", "?"))
-        res = adapter.review(packet_dir, FINDINGS_SCHEMA, cfg, _budget(root), prompt=REVIEW_PROMPT,
-                             out_dir=_job_dir(root, j) / "attempts", job_id=job_id, attempt_id=attempt_id)
-        if res.ok:
-            ids = [f["id"] for f in res.payload["findings"]]
-            if len(ids) != len(set(ids)):
-                res.fail("schema_violation", f"duplicate finding ids: {ids}")
+        return _run_claimed(root, conn, run_id, job(conn, run_id, job_id))
     except Exception as e:  # noqa: BLE001 - any worker error fails the job; it is never "no findings"
         with store.tx(conn):
             conn.execute("UPDATE review_jobs SET state='failed', failure='worker_error', failure_detail=?,"
-                         " updated_at=? WHERE job_id=?", (f"{type(e).__name__}: {e}"[:2000], store.now(), job_id))
+                         " updated_at=? WHERE job_id=? AND state='running' AND pid=?",
+                         (f"{type(e).__name__}: {e}"[:2000], store.now(), job_id, os.getpid()))
             store.append_event(conn, run_id, "review_job_failed", {"job_id": job_id, "failure": "worker_error"})
         raise
+
+
+def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
+    job_id = j["job_id"]
+    run = store.get_run(conn, run_id)
+    cfg = role_cfg(conn, root, run, j["role"])
+    packet_dir = _materialized(conn, root, j)
+    inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", j["role"],
+                                              _adapter_name(conn, root, run_id, j["role"]))
+    adapter = _adapter(conn, root, run_id, j["role"], "review", n)
+    res = adapter.review(packet_dir, FINDINGS_SCHEMA, cfg, _budget(root), prompt=REVIEW_PROMPT,
+                         out_dir=_job_dir(root, j) / "attempts", job_id=job_id, attempt_id=attempt_id)
+    if res.ok:
+        ids = [f["id"] for f in res.payload["findings"]]
+        if len(ids) != len(set(ids)):
+            res.fail("schema_violation", f"duplicate finding ids: {ids}")
     rel = str((_job_dir(root, j) / "findings.json").relative_to(_run_dir(root, run_id)))
     with store.tx(conn):
         _finish_invocation(conn, inv_id, res)
@@ -325,8 +361,8 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
         doc = {"schema_version": 1, "job_id": job_id, "candidate_id": j["candidate_id"],
                "scope_id": j["scope_id"], "reviewer": j["reviewer"], "round": j["round"],
                "attempt_id": res.attempt_id, "findings": res.payload["findings"]}
-        digest, _ = write_once(_run_dir(root, run_id) / rel, pretty_json(doc))
-        store.record_artifact(conn, run_id, rel, digest)
+        # The DB record is authoritative: a file left unrecorded by a crashed attempt is replaced.
+        store.freeze(conn, run_id, _run_dir(root, run_id), rel, pretty_json(doc))
         conn.execute("UPDATE review_jobs SET state='done', result_ref=?, failure=NULL, failure_detail=NULL,"
                      " updated_at=? WHERE job_id=?", (rel, store.now(), job_id))
         store.append_event(conn, run_id, "review_job_done",
@@ -352,7 +388,23 @@ def _maybe_stored(conn, root: Path, run_id: str, j) -> None:
 
 # --- request a review ---------------------------------------------------------------------------
 
-def _run_checks(root: Path, run_id: str, cand: dict, check_ids, worktree: Path) -> list[dict]:
+def _checkout(root: Path, run_id: str, cand: dict) -> Path:
+    """A run-owned detached checkout of exactly the frozen candidate commit (discarded after use)."""
+    d = _run_dir(root, run_id) / "validations" / cand["candidate_id"] / f"tree-{uuid.uuid4().hex[:8]}"
+    d.parent.mkdir(parents=True, exist_ok=True)
+    git(root, "worktree", "add", "-q", "--detach", "--", str(d), cand["candidate_sha"])
+    return d
+
+
+def _discard(root: Path, tree: Path) -> None:
+    git(root, "worktree", "remove", "--force", "--", str(tree))
+
+
+def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path) -> list[dict]:
+    """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged."""
+    if not check_ids:
+        return [{"check": None, "candidate_sha": cand["candidate_sha"], "status": "not_run",
+                 "reason": "the plan registers no checks"}]
     cfg = config(root).get("checks", {})
     log_dir = _run_dir(root, run_id) / "validations" / cand["candidate_id"]
     out = []
@@ -366,11 +418,10 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, worktree: Path) 
         if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
             out.append({**res, "status": "not_run", "reason": "command must be a list of strings"})
             continue
-        log_dir.mkdir(parents=True, exist_ok=True)
         log = log_dir / f"{cid}-{uuid.uuid4().hex[:8]}.log"
         t0 = time.monotonic()
         try:
-            proc = subprocess.run(cmd, cwd=worktree, stdin=subprocess.DEVNULL, capture_output=True,
+            proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
                                   timeout=entry.get("timeout_seconds", 600),
                                   env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         except FileNotFoundError:
@@ -383,6 +434,11 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, worktree: Path) 
         out.append({**res, "status": "passed" if proc.returncode == 0 else "failed",
                     "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
                     "log": str(log.relative_to(_run_dir(root, run_id)))})
+    head = git(tree, "rev-parse", "HEAD").strip()
+    changed = workspace.uncommitted(tree)
+    if head != cand["candidate_sha"] or changed:
+        out.append({"check": None, "candidate_sha": cand["candidate_sha"], "status": "failed",
+                    "reason": "tree_modified", "head": head, "changes": changed})
     return out
 
 
@@ -396,16 +452,28 @@ def _memory(conn, root: Path, run, *, role, level, destination, task_id, job_id,
                                   purpose=f"{role} context", query=query)
 
 
-def _validation_failed(conn, run_id: str, payload: dict) -> dict:
+def _pinned(conn, run_id: str, versions: tuple, states=("validating",)):
+    """Inside tx: the run must still be on the versions (and in a state) this request started with."""
+    run = store.get_run(conn, run_id)
+    if (run["plan_version"], run["brief_version"]) != versions or run["state"] not in states:
+        raise MaestroError(f"run changed concurrently (state {run['state']}, plan v{run['plan_version']}); retry",
+                           code="version_conflict", state=run["state"], plan_version=run["plan_version"])
+    return run
+
+
+def _validation_failed(conn, run_id: str, versions: tuple, payload: dict) -> dict:
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
         store.apply_transition(conn, run_id, "validation_failed", payload)
     return {"run_id": run_id, "state": "implementing", "job_id": None, **payload,
             "next_command": f"{FLOW} review {run_id}"}
 
 
 def request_review(root: Path, conn, run_id: str) -> dict:
-    """`flow review ID` (A/B)."""
+    """`flow review ID` (A/B). The plan/brief versions read here are pinned: every later
+    transaction re-checks them, so a stale request never schedules under a newer plan."""
     run = store.get_run(conn, run_id)
+    versions = (run["plan_version"], run["brief_version"])
     plan = plan_of(conn, root, run)
     task = lead_task(plan)
     state = run["state"]
@@ -416,6 +484,10 @@ def request_review(root: Path, conn, run_id: str) -> dict:
         raise MaestroError(f"review needs an implementing run (state {state})", code="invalid_state",
                            state=state, next_command=next_command(conn, run_id))
     slots = [s for s in plan["review_slots"] if s["required"] and s["scope_id"] == task["task_id"]]
+    if multi := [s["slot_id"] for s in slots if len(s["phases"]) > 1]:
+        raise MaestroError(f"required slots with several phases are not implemented yet: {multi} "
+                           "(only one phase per required slot runs; ADR-0005 R5)",
+                           code="phase_not_implemented", slots=multi)
     _check_roles(conn, root, run, [f"{s['reviewer']}_reviewer" for s in slots])
     wt = root / ".maestro" / "worktrees" / run_id / task["task_id"]
     if not wt.is_dir():
@@ -427,78 +499,87 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     cand = frozen["candidate"]
     cdir = f"tasks/{task['task_id']}/candidates/{cand['candidate_id']}"
     with store.tx(conn):
-        for rel, digest in frozen["files"].items():
-            store.record_artifact(conn, run_id, rel, digest)
-        conn.execute("INSERT OR REPLACE INTO candidates VALUES (?,?,?,?,?,?,?,?)",
-                     (run_id, run["plan_version"], task["task_id"], cand["candidate_id"], cand["candidate_sha"],
-                      run["base_sha"], cdir, store.now()))
-        if store.get_run(conn, run_id)["state"] == "implementing":
+        cur = _pinned(conn, run_id, versions, ("implementing", "validating"))
+        record_candidate(conn, run_id, versions[0], task["task_id"], run["base_sha"], frozen)
+        if cur["state"] == "implementing":
             store.apply_transition(conn, run_id, "candidates_submitted",
                                    {"task_id": task["task_id"], "candidate_id": cand["candidate_id"],
                                     "candidate_sha": cand["candidate_sha"]})
-    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], wt)
+    # Checks and packet read only a run-owned checkout of the frozen commit, never the lead worktree.
+    tree = _checkout(root, run_id, cand)
+    try:
+        return _validate_and_schedule(root, conn, run, versions, plan, task, slots, cand, tree,
+                                      (rd / cdir / "change.diff").read_bytes().decode("utf-8", "replace"))
+    finally:
+        _discard(root, tree)
+
+
+def _validate_and_schedule(root, conn, run, versions, plan, task, slots, cand, tree, diff) -> dict:
+    run_id = run["run_id"]
+    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree)
     passed = all(c["status"] == "passed" for c in checks)
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
         conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at) VALUES (?,?,?,?,?)",
                      (run_id, cand["candidate_id"], int(passed), json.dumps(checks), store.now()))
         store.append_event(conn, run_id, "validation_recorded",
                            {"candidate_id": cand["candidate_id"], "passed": passed,
-                            "checks": [{k: c.get(k) for k in ("check", "status", "exit_code")} for c in checks]})
+                            "checks": [{k: c.get(k) for k in ("check", "status", "exit_code", "reason")}
+                                       for c in checks]})
     base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
     if not passed:
-        return _validation_failed(conn, run_id, {**base, "reason": "checks_not_passed"})
+        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"})
 
     max_rounds, max_calls = _limits(conn, run_id, plan)
     rounds_used = conn.execute("SELECT COALESCE(MAX(round), 0) FROM review_jobs WHERE run_id=? AND plan_version=?",
-                               (run_id, run["plan_version"])).fetchone()[0]
+                               (run_id, versions[0])).fetchone()[0]
     calls_used = conn.execute("SELECT COUNT(*) FROM review_jobs WHERE run_id=? AND plan_version=?",
-                              (run_id, run["plan_version"])).fetchone()[0]
+                              (run_id, versions[0])).fetchone()[0]
     if rounds_used + 1 > max_rounds or calls_used + len(slots) > max_calls:
         info = {**base, "reason": "review_budget_exhausted", "rounds_used": rounds_used,
                 "max_review_rounds": max_rounds, "calls_used": calls_used, "max_review_calls": max_calls}
         with store.tx(conn):
+            _pinned(conn, run_id, versions)
             store.apply_transition(conn, run_id, "decision_required", info)
         return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
                 "next_command": f"{FLOW} decide {run_id} --file FILE"}
 
-    diff = (rd / cdir / "change.diff").read_bytes().decode("utf-8", "replace")
     files = sorted({c["path"] for c in cand["changes"] if c["kind"] not in ("D", "R-from", "C-from")})
     evidence = {"checks.json": json.dumps(checks, indent=2) + "\n"}
     specs = []
     for s in slots:
-        phase = s["phases"][0]  # ponytail: later phases (reveal/reconciliation) are not scheduled yet
+        phase = s["phases"][0]  # exactly one phase (multi-phase slots are refused above)
         level = "L0" if s["mode"] == "blind" and phase == "initial" else s["level"]
         role = f"{s['reviewer']}_reviewer"
         mem = _memory(conn, root, run, role=role, level=level, destination=s["reviewer"],
                       task_id=task["task_id"], job_id=f"review-{s['slot_id']}", query=task["deliverable"])
         pk = packets.build_packet(conn, root, run_id, task_id=task["task_id"], role=f"reviewer:{s['slot_id']}:{phase}",
                                   level=level, destination=s["reviewer"], memory=mem,
-                                  candidate={"root": wt, "commit": cand["candidate_sha"], "diff": diff,
+                                  candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff,
                                              "files": files, "claims": None, "evidence": evidence})
         if pk["status"] != "ready":
-            return _validation_failed(conn, run_id, {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
-                                                     "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
+            return _validation_failed(conn, run_id, versions,
+                                      {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
+                                       "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
         specs.append((s, phase, level, role, pk["packet_id"]))
 
     with store.tx(conn):
-        run = store.get_run(conn, run_id)
-        if run["state"] != "validating":
-            raise MaestroError(f"run changed concurrently (state {run['state']}); retry", code="version_conflict")
+        _pinned(conn, run_id, versions)
         ts, now = time.time(), store.now()
         for s, phase, level, role, packet_id in specs:
             conn.execute("INSERT INTO review_jobs (job_id, run_id, brief_version, plan_version, candidate_id, round,"
                          " scope_id, reviewer, review_slot_id, phase, role, level, packet_id, state, created_ts,"
                          " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
-                         ("j-" + uuid.uuid4().hex[:12], run_id, run["brief_version"], run["plan_version"],
+                         ("j-" + uuid.uuid4().hex[:12], run_id, versions[1], versions[0],
                           cand["candidate_id"], rounds_used + 1, task["task_id"], s["reviewer"], s["slot_id"],
                           phase, role, level, packet_id, ts, now, now))
-        jobs = round_jobs(conn, run_id, run["plan_version"], rounds_used + 1)
+        jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
                                {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
                                 "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs]})
     for j in jobs:
         spawn(root, conn, run_id, j["job_id"])
-    return _jobs_out(run_id, "reviewing", round_jobs(conn, run_id, run["plan_version"]), existing=False,
+    return _jobs_out(run_id, "reviewing", round_jobs(conn, run_id, versions[0]), existing=False,
                      candidate_sha=cand["candidate_sha"], checks=checks)
 
 
@@ -619,8 +700,12 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     jobs = round_jobs(conn, run_id, run["plan_version"])
     resp = {r["job_id"]: json.loads(r["doc"]) for r in conn.execute(
         "SELECT * FROM responses WHERE run_id=? AND stale=0", (run_id,))}
-    if not jobs or any(j["job_id"] not in resp for j in jobs):
-        return  # a required response is missing
+    task = lead_task(plan)
+    planned = {(sl["slot_id"], ph) for sl in plan["review_slots"]
+               if sl["required"] and sl["scope_id"] == task["task_id"] for ph in sl["phases"]}
+    have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
+    if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
+        return  # a required result or response is missing
     statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]]
     max_rounds, _ = _limits(conn, run_id, plan)
     round_ = jobs[0]["round"]
@@ -633,7 +718,6 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
-        task = lead_task(plan)
         latest = latest_candidate(conn, run_id, run["plan_version"], task["task_id"])
         val = conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
                            (run_id, latest["candidate_id"])).fetchone()
@@ -672,38 +756,43 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
 
 
 def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = False) -> dict:
-    """`flow resume ID [--restart | --check]`: recover interrupted/failed jobs of the current round."""
+    """`flow resume ID [--restart | --check]`: recover interrupted/failed jobs of the current round.
+    Selection and requeue happen under one write lock, and each requeue is conditional on the job
+    row as observed, so concurrent resumes restart a job exactly once."""
     reconcile(conn, run_id)
-    run = store.get_run(conn, run_id)
-    jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
-    stuck = [j for j in jobs if j["state"] in ("interrupted", "failed")]
-    out = {"run_id": run_id, "state": run["state"], "jobs": [job_view(j) for j in stuck]}
-    if run["state"] not in ("interrupted", "reviewing") or not stuck:
-        return {**out, "resumed": [], "next_command": next_command(conn, run_id)}
-    if not (restart or check):
-        return {**out, "resumed": [], "choices": ["--restart", "--check"],
-                "next_command": f"{FLOW} resume {run_id} --restart"}
-    if check:  # result confirmation: only a stored, recorded result counts
-        found = [j["job_id"] for j in stuck if j["result_ref"] and store.artifact_sha(conn, run_id, j["result_ref"])]
-        with store.tx(conn):
+    requeued = []
+    with store.tx(conn):
+        run = store.get_run(conn, run_id)
+        jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
+        stuck = [j for j in jobs if j["state"] in ("interrupted", "failed")]
+        out = {"run_id": run_id, "state": run["state"], "jobs": [job_view(j) for j in stuck]}
+        if run["state"] not in ("interrupted", "reviewing") or not stuck:
+            return {**out, "resumed": [], "next_command": next_command(conn, run_id)}
+        if not (restart or check):
+            return {**out, "resumed": [], "choices": ["--restart", "--check"],
+                    "next_command": f"{FLOW} resume {run_id} --restart"}
+        if check:  # result confirmation: only a stored, recorded result counts
+            found = [j["job_id"] for j in stuck
+                     if j["result_ref"] and store.artifact_sha(conn, run_id, j["result_ref"])]
             for job_id in found:
                 conn.execute("UPDATE review_jobs SET state='done', updated_at=? WHERE job_id=?", (store.now(), job_id))
             if len(found) == len(stuck) and run["state"] == "interrupted":
                 store.apply_transition(conn, run_id, "resume_selected", {"choice": "check", "jobs": found})
                 _maybe_stored(conn, root, run_id, stuck[0])
-        missing = [j["job_id"] for j in stuck if j["job_id"] not in found]
-        return {**out, "state": store.get_run(conn, run_id)["state"], "resumed": found, "no_result": missing,
-                "next_command": f"{FLOW} resume {run_id} --restart" if missing else next_command(conn, run_id)}
-    with store.tx(conn):
+            missing = [j["job_id"] for j in stuck if j["job_id"] not in found]
+            return {**out, "state": store.get_run(conn, run_id)["state"], "resumed": found, "no_result": missing,
+                    "next_command": f"{FLOW} resume {run_id} --restart" if missing else next_command(conn, run_id)}
         for j in stuck:
-            conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
-                         " created_ts=?, updated_at=? WHERE job_id=?", (time.time(), store.now(), j["job_id"]))
-        if store.get_run(conn, run_id)["state"] == "interrupted":
-            store.apply_transition(conn, run_id, "resume_selected",
-                                   {"choice": "restart", "jobs": [j["job_id"] for j in stuck]})
-    for j in stuck:
-        spawn(root, conn, run_id, j["job_id"])
-    return {**out, "state": "reviewing", "resumed": [j["job_id"] for j in stuck],
+            cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
+                               " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
+                               (time.time(), store.now(), j["job_id"], j["state"], j["attempts"], j["pid"]))
+            if cur.rowcount:
+                requeued.append(j["job_id"])
+        if requeued and run["state"] == "interrupted":
+            store.apply_transition(conn, run_id, "resume_selected", {"choice": "restart", "jobs": requeued})
+    for job_id in requeued:
+        spawn(root, conn, run_id, job_id)
+    return {**out, "state": "reviewing", "resumed": requeued,
             "next_command": f"{FLOW} review {run_id} --wait --job {stuck[0]['job_id']}"}
 
 
@@ -768,11 +857,10 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
                            code="invalid_state")
     run = store.get_run(conn, run_id)
     _check_roles(conn, root, run, [st["role"]])
-    adapter = _adapter(conn, root, run_id, st["role"], "implement")
-    n = adapter._n[("implement", st["role"])] + 1 if isinstance(adapter, FakeAdapter) else None
     job_id = f"lead-{task_id}-{uuid.uuid4().hex[:8]}"
-    inv_id, attempt_id = _start_invocation(conn, run_id, job_id, "implement", st["role"],
-                                           getattr(adapter, "name", None) or getattr(adapter, "NAME", "?"))
+    inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"],
+                                              _adapter_name(conn, root, run_id, st["role"]))
+    adapter = _adapter(conn, root, run_id, st["role"], "implement", n)
     res = adapter.implement(Path(st["worktree"]), Path(st["packet_dir"]), role_cfg(conn, root, run, st["role"]),
                             prompt=LEAD_PROMPT, out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
                             job_id=job_id, budget=_budget(root), attempt_id=attempt_id)
