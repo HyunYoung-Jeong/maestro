@@ -1,0 +1,27 @@
+# Private design specs: local only, never tracked (see docs/decisions/ADR-0001)
+/docs/MULTI_LLM_ORCHESTRATION_TEMPLATE_SPEC.md
+/docs/ADAPTIVE_SEMANTIC_MEMORY_SYSTEM_SPEC.md
+
+# Maestro local runtime state, run records, indexes, tool envs
+.maestro/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Local settings, credentials, auth artifacts
+.env
+.env.*
+*.local.toml
+*.local.yaml
+.claude/settings.local.json
+
+# OS
+.DS_Store
+.claude/scheduled_tasks.lock
