@@ -12,3 +12,15 @@
 | F6 | Divergences from the fake | Ingest needs a real `source_commit`; unverifiable bytes → `source_bytes_unverified`; FTS ranking instead of substring matching; conflict notes in `coverage_notes`; links are versioned per local revision and also derived from Markdown links and decision-ID mentions |
 | F7 | `catalog_from_docs` defaults | Default trust `observed` for every kind (never `user_decision` unless the policy says so). Revisions start at 1. Non-decision IDs are the path under `docs/` without `.md`. Only regular `.md` files |
 | F8 | Contract suite change | `stage(record)` may return a commit token that the checks pass as `source_commit`; `None` keeps the fake's `"commit-1"`. No assertion changed |
+
+## Amendments after the P3 independent review (same day)
+| # | Change |
+|---|---|
+| F9 | The search corpus and conflict notes use grant ∩ active ∩ request scope, built before FTS. Required refs are still looked up by grant alone (ADR-0003 M5). Conflict notes never name a source that isn't returned |
+| F10 | Links belong to the source revision that produced them, so traversal uses only links from revisions pinned in the snapshot (replaces the "links per local revision" part of F6) |
+| F11 | `trace(trace_ref, grant)`: trace ids are derived from project, snapshot, request and grant, and reading a trace needs the same valid grant |
+| F12 | Every catalog write is checked and published under one `BEGIN IMMEDIATE`. The lock is held during Git reads (fine for one local writer, marked `ponytail:`) |
+| F13 | The index stores a per-source chunk digest, so a missing or altered chunk makes retrieval `unavailable` |
+| F14 | A snapshot is tied to its `index_version`: a query from another tokenizer config returns `unavailable` (refusal chosen over re-pinning, for simplicity). Required-only lookups still work |
+| F15 | Git runs with no inherited `GIT_*` variables, `GIT_NO_REPLACE_OBJECTS=1`, and no system or global config |
+| F16 | Required refs are checked (presence, budget) before the index is touched, so BLOCKED wins over `unavailable`. FTS errors become `unavailable`, never an empty success. `rebuild()` reports write failures |
