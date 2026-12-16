@@ -181,3 +181,37 @@ D1에 따른 변경: C2 해결(개발 문서는 `maestro` repo에만, 템플릿 
 - P0: `git check-ignore -v docs/MULTI_LLM_ORCHESTRATION_TEMPLATE_SPEC.md docs/ADAPTIVE_SEMANTIC_MEMORY_SYSTEM_SPEC.md`, `git ls-files`에 spec 없음, 첫 커밋에 문서 골격 + ADR-0001.
 - P1: `scripts/step0/*` 재실행으로 지원 표 재현, 결과 ADR 커밋.
 - P2~P9: 각 패키지 `pytest`(네트워크 차단), `./dev/flow demo --fake --execution {claude_lead,codex_lead,parallel}`, spec 파일을 제거한 별도 clone에서 동일 테스트 통과(MEM-19).
+
+---
+
+## 7. P5~P9 재계획 (2026-12-16, **승인 대기**)
+
+### 7.1 재계획의 근거
+- **P0~P4는 fake로만 완료.** 실제 Claude/Codex/agy 호출 경로는 막혀 있다. 모델별 `effort_map`이 없고 실측 안 된 옵션 조합 5개가 있다(ADR-0005 A2·A4). MVP 인수 기준은 "실제 CLI로 두 방향 구현·검토"이므로, 실제 adapter 활성화를 가장 앞에 둔다.
+- **P1 실측(ADR-0002)에서 제약이 확인됐다.** agy는 프로젝트 AGENTS.md/GEMINI.md를 항상 로드한다. 실제 model을 보고하는 CLI는 Claude뿐이고, effort를 보고하는 CLI는 없다. Codex 격리에는 임시 `CODEX_HOME`이 필요하다.
+- **보류된 범위(ADR-0005 R5·R8):**
+  - 명령: `doctor`, `start`, `watch`, `ask`, `questions`, `report`, `specialists`, `cancel`
+  - 모드 C
+  - review reveal/reconciliation
+- **`maestro-template` 저장소(ADR-0001 D1)를 아직 만들지 않았다.**
+- **Slack 토큰·앱이 없다.** 실제 DM 왕복은 사용자가 워크스페이스와 앱을 준비해야 가능하다.
+- **실제 호출 예산:** 승인된 30~50회 중 약 31회를 썼다(P1 27회, Codex 리뷰 4회).
+
+### 7.2 Phase 표
+
+| Phase | 내용 | 통과 기준 | 실제 호출 |
+|---|---|---|---|
+| **P5 실제 adapter 활성화 + doctor** | `models.yaml` `effort_map` 스키마와 검증(ADR)을 추가한다. `scripts/step0` 실측을 `flow doctor`로 옮긴다(역할별 쓰기/네트워크 거부, 격리 canary, `enforced/unavailable/unverified` 표시). 미검증 조합 5개를 실측한다. canary fixture로 A·B를 실제 CLI에서 1회씩 끝까지 돌린다(`flow demo --real`). 결과는 real로 표시한다 | doctor가 역할별 검사 증거를 남긴다. A·B 실제 실행 각 1회가 `done`이고, 리뷰한 SHA와 최종 SHA가 같다. 실패 조합은 미지원으로 기록하고 fake로 대체한다 | **약 20회** (effort low, Claude 호출당 `--max-budget-usd` 상한) |
+| **P6 HITL: 질문함 + Slack(fake 우선) + 터미널** | `flow ask/questions/decide --question`, 문서·위임·사람 분류(Neon은 fake, 실제는 P8), 질문별 대기와 재개 키, fake Slack bridge(이벤트 fixture, 버튼, `thread_ts`, 영속 수신·발신 큐, 멱등), `flow report`(fake clock, 60분), `flow watch`, `dev/start`(tmux 세션 + `tmux -CC`, 4개 영역), `cancel` | §7 "질문 세 건/Slack 한 건", "중복·오래된 답", "정기 보고", "Slack 단절과 복구"를 fake로 통과한다. 창을 다시 열어도 호출이 늘지 않는다 | 0회. 실제 Slack 왕복은 사용자가 앱을 만들면 별도로 진행 |
+| **P7 모드 C + 위험 기반 리뷰** | 작업별 worktree 병렬, `flow ready --task`, 통합 담당자와 통합 worktree, 양방향 교차 리뷰, 위임 기록과 worker 범위 검사 연결, `review-policy.yaml`(위험 → slot), dual-perspective, two-pass blind(initial → reveal → reconciliation), 부모·자식 범위 검사 | §7 "두 리드의 동등성과 통합" 인수 테스트와 "Dual-perspective, Two-pass"를 fake로 통과한다. 다단계 required slot 거부(R5′)를 실제 실행으로 대체한다 | 0회(fake). C 실제 실행 1회는 P9 평가에 포함 |
+| **P8 Gemini 역할: Neon·Carbon·Hydrogen** | antigravity adapter의 `effort_map`(모델 ID 접미사)을 설정한다. agy는 프로젝트 지침 파일을 로드하므로 materialized packet 디렉터리에서만 실행한다. Neon 질문 분류와 보고 요약, Carbon 자문과 학술 작성(`claims.json`, 문서 게이트), Hydrogen 운영 초안 + 실행기 수치 대조, fallback 승인, `flow specialists` | §7 "역할별 routing·전문 모델" 인수 테스트를 fake로 통과하고, 각 역할 실제 호출 1~2회로 구조화 출력과 격리를 확인한다 | **약 10회** |
+| **P9 템플릿 저장소 + 평가** | `maestro-template` 저장소(공개, 생성은 별도 승인)와 `dev/bootstrap`·`dev/flow`·pin(`[runtime]` rev/version), `--dev` 덮어쓰기, 파생 repo 2개(작은 앱 + 작은 수치실험)로 실제 실행, `metrics.json`, README에 real/fake/unverified 정리 | "패키지 업그레이드" 인수 테스트를 통과하고, 템플릿으로 만든 새 repo에서 첫 실행을 재현한다. MVP 인수 기준 체크리스트를 채운다 | **약 15회** |
+
+### 7.3 MVP 범위 밖으로 옮기는 것
+- **원래 P8 Hierarchical Memory(M2)와 원래 P9의 M5 비교 harness.** 설계서 §7 "Memory 병행 계획"이 확장 릴리스로 분류하고 MVP 배포를 막지 않는다. 그래서 P9 뒤의 **P10(선택)**으로 옮긴다.
+- 그 밖에 M3 Graph, M4 Evolution, M6 SABER, 모드 D/E는 그대로 범위 밖이다.
+
+### 7.4 진행 원칙 (변경 없음)
+- Phase마다 테스트, 데모, `TEST_RESULTS`(real/fake/unverified), Codex 독립 리뷰, ADR, CURRENT_STATE와 handoff 갱신을 남긴다.
+- 원격 push, 새 저장소 생성, Slack 앱 생성, 승인 예산을 넘는 실제 호출은 각각 별도 승인을 받는다.
+- 실제 호출에는 무해한 canary fixture만 보내고, 비공개 spec과 개인 자료는 보내지 않는다.
