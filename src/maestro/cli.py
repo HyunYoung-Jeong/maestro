@@ -20,7 +20,7 @@ from . import context as ctx
 from . import decisions
 from . import memory_bridge
 from . import model_registry as mr
-from . import questions, reporting, reviews, slack_bridge, store, workspace
+from . import integration, questions, reporting, review_routing, reviews, slack_bridge, store, workspace
 from . import context_routing
 from .artifacts import pretty_json, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
@@ -170,12 +170,15 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     routing["adapters_mode"] = (reviews.run_mode(p.conn, p.root, run) if run["plan_version"]
                                 else reviews.adapter_mode(p.root))
     routing_bytes = pretty_json(routing)
+    review_policy = review_routing.snapshot(p.root, plan)  # refuses a plan weaker than the policy
+    review_policy_bytes = pretty_json(review_policy)
     policy = mr.policy_hash(models)
     with store.tx(p.conn):
         if store.get_run(p.conn, run_id)["plan_version"] != run["plan_version"]:
             raise MaestroError("run changed concurrently; retry", code="version_conflict")
         hashes = {name: _freeze(p, run_id, name, data)[0] for name, data in
-                  ((brief_name, brief_bytes), (plan_name, plan_bytes), (routing_name, routing_bytes))}
+                  ((brief_name, brief_bytes), (plan_name, plan_bytes), (routing_name, routing_bytes),
+                   (plan["review_policy_ref"], review_policy_bytes))}
         questions.supersede_old(p.conn, run_id, bv, pv)  # old-version questions stop blocking
         p.conn.execute(
             "INSERT INTO submissions VALUES (?,?,?,?,?,?,?,?,?)",
@@ -184,7 +187,9 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
         seq = store.apply_transition(
             p.conn, run_id, event,
             {"brief_version": bv, "plan_version": pv, "context_ref": brief["context_ref"],
-             "policy_hash": policy, "artifacts": hashes},
+             "policy_hash": policy, "artifacts": hashes,
+             "review_policy": {k: review_policy[k] for k in ("source", "source_sha256", "policy_hash",
+                                                              "task_classes")}},
             brief_version=bv, plan_version=pv)
     return {"run_id": run_id, "state": "specified", "brief_version": bv, "plan_version": pv,
             "routing_ref": routing_name, "policy_hash": policy, "event_seq": seq, "idempotent": False}
@@ -214,6 +219,7 @@ def status(p: Project, run_id: str) -> dict:
                                p.conn.execute("SELECT * FROM questions WHERE run_id=? AND state IN ('open','held')"
                                               " ORDER BY n", (run_id,))],
             "waiting_tasks": questions.blocked_tasks(p.conn, run_id),
+            "parallel": integration.status(p.conn, p.root, run),
             "artifacts": artifacts}
 
 
@@ -323,6 +329,8 @@ def memory_cmd(p: Project, action: str, run_id: str, file: str | None) -> dict:
 
 def ready(p: Project, run_id: str, task_id: str) -> dict:
     run = p.run(run_id)
+    if run["plan_version"] is not None and reviews.plan_of(p.conn, p.root, run)["mode"] == "parallel":
+        return integration.ready(p.root, p.conn, run_id, task_id)
     if run["state"] != "implementing":
         raise MaestroError(f"ready needs an implementing run (state {run['state']})", code="invalid_state",
                            state=run["state"], next_command=reviews.next_command(p.conn, run_id))
@@ -356,11 +364,13 @@ def reviews_cmd(p: Project, run_id: str) -> dict:
     out = []
     for j in p.conn.execute("SELECT * FROM review_jobs WHERE run_id=? ORDER BY plan_version, round, review_slot_id",
                             (run_id,)):
-        latest = reviews.latest_candidate(p.conn, run_id, j["plan_version"], j["scope_id"])
+        job_plan = reviews._frozen_json(p.conn, p.root, run_id, f"plan-v{j['plan_version']}.json")
+        latest = reviews.latest_candidate(p.conn, run_id, j["plan_version"], reviews.review_task(job_plan))
         calls = p.conn.execute("SELECT COUNT(*), SUM(ok IS NULL) FROM invocations WHERE job_id=?",
                                (j["job_id"],)).fetchone()
         resp = p.conn.execute("SELECT author, stale FROM responses WHERE job_id=?", (j["job_id"],)).fetchall()
-        out.append({**reviews.job_view(j), "required": True, "isolation": "materialized packet dir",
+        out.append({**reviews.job_view(j), "required": True,
+                    "isolation": reviews.ISOLATION_LEVEL,
                     "stale": j["plan_version"] != run["plan_version"] or latest is None
                     or latest["candidate_id"] != j["candidate_id"],
                     "invocations": calls[0], "unfinished_invocations": calls[1] or 0,
@@ -534,7 +544,7 @@ def _parser() -> argparse.ArgumentParser:
     g = s.add_mutually_exclusive_group()
     g.add_argument("--fake", action="store_true")
     g.add_argument("--real", action="store_true")
-    s.add_argument("--execution", choices=("claude_lead", "codex_lead"), default="claude_lead")
+    s.add_argument("--execution", choices=("claude_lead", "codex_lead", "parallel"), default="claude_lead")
     s.add_argument("--dir")
     s = sub.add_parser("_run-job")
     s.add_argument("run_id")

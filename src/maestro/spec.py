@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections import Counter
 from functools import cache
 from importlib.resources import files
@@ -17,6 +18,19 @@ from .artifacts import migrate, sha256
 LEADS = ("claude", "codex")
 SINGLE_LEAD_MODES = {"claude_lead": "claude", "codex_lead": "codex"}
 MVP_MODES = (*SINGLE_LEAD_MODES, "parallel")
+# spec §2.5: the context level each review mode runs at (blind is L0, reconciliation is a phase)
+MODE_LEVELS = {"independent": ("L1",), "context_aware": ("L2", "L3"), "blind": ("L0",),
+               "adversarial": ("L0", "L1", "L2")}
+PHASES = ("initial", "reveal", "reconciliation")   # spec §4.10, always in this order
+
+
+def phase_problem(phases) -> str | None:
+    """A slot's phases start with `initial` and keep the order initial -> reveal -> reconciliation."""
+    if not phases or phases[0] != "initial":
+        return "phases must start with 'initial'"
+    if [p for p in PHASES if p in phases] != list(phases):
+        return f"phases must keep the order {list(PHASES)}"
+    return None
 
 
 def _fail(kind: str, msg: str, **details):
@@ -66,9 +80,10 @@ def validate_brief(brief, run_id: str, run_dir: Path, recorded: Callable[[str], 
     ctx_ref = brief["context_ref"]
     ctx_sha = recorded(ctx_ref)
     ctx_path = run_dir / ctx_ref
-    if ctx_sha is None or not ctx_path.is_file() or sha256(ctx_path.read_bytes()) != ctx_sha:
+    ctx_data = ctx_path.read_bytes() if ctx_path.is_file() and not ctx_path.is_symlink() else None
+    if ctx_sha is None or ctx_data is None or sha256(ctx_data) != ctx_sha:
         _fail("brief", f"context_ref {ctx_ref!r} is not a fixed context bundle of this run")
-    context = json.loads(ctx_path.read_bytes())
+    context = json.loads(ctx_data)  # exactly the bytes that were hashed
     known_decisions = {d["id"] for d in context["decisions"]}
     unknown = [d for d in brief["decision_refs"] if d not in known_decisions]
     if unknown:
@@ -118,11 +133,18 @@ def _check_path(p: str) -> str:
     return p
 
 
+def norm_path(p: str) -> str:
+    """The one comparison form for scope, overlap and policy matching: Unicode NFC, then casefold.
+    Two spellings that a case-insensitive or normalising filesystem treats as one path compare
+    equal (a collision is an overlap, never two separate scopes)."""
+    return unicodedata.normalize("NFC", p).casefold()
+
+
 def _overlap(a: str, b: str) -> bool:
-    """Directories end with '/'; `tests/` covers `tests/x` but not `tests_old/`."""
-    if a.rstrip("/") == b.rstrip("/"):
-        return True
-    return (a.endswith("/") and b.startswith(a)) or (b.endswith("/") and a.startswith(b))
+    """Path-component prefix overlap: `tests/` covers `tests/x` but not `tests_old/`. A path without a
+    trailing '/' may still be a directory, so `pkg/a` and `pkg/a/b.py` overlap too."""
+    a, b = norm_path(a).rstrip("/"), norm_path(b).rstrip("/")
+    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
 
 def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
@@ -132,6 +154,8 @@ def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
         _fail("plan", "run_id/brief_version do not match the brief")
     if plan["routing_ref"] != f"routing-v{plan['plan_version']}.json":
         _fail("plan", f"routing_ref must be routing-v{plan['plan_version']}.json")
+    if plan["review_policy_ref"] != f"review-policy-v{plan['plan_version']}.json":
+        _fail("plan", f"review_policy_ref must be review-policy-v{plan['plan_version']}.json")
     mode = plan["mode"]
     if mode not in MVP_MODES:
         _fail("plan", f"mode {mode!r} is not supported (supported: {list(MVP_MODES)})")
@@ -162,6 +186,11 @@ def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
 
     owner_of = {t["task_id"]: t["owner"] for t in tasks}
     for s in plan["review_slots"]:
+        if s["level"] not in MODE_LEVELS[s["mode"]]:
+            _fail("plan", f"{s['slot_id']}: a {s['mode']} review runs at {list(MODE_LEVELS[s['mode']])}, "
+                          f"not {s['level']}")
+        if problem := phase_problem(s["phases"]):
+            _fail("plan", f"{s['slot_id']}: {problem}")
         if s["scope_id"] not in owner_of:
             _fail("plan", f"{s['slot_id']}: unknown scope_id {s['scope_id']!r}")
         if s["reviewer"] == owner_of[s["scope_id"]]:

@@ -66,15 +66,21 @@ def test_check_that_changes_the_tree_fails_validation(repo, spawned):
 
 
 # 2 -------------------------------------------------------------------------------------------------
-def test_multi_phase_required_slot_is_refused(repo, spawned):
-    slot = {"slot_id": "R-1", "scope_id": "T-1", "reviewer": "codex", "mode": "blind", "level": "L0",
-            "required": True, "phases": ["initial", "reveal"]}
-    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}}, slots=[slot])
+def test_multi_phase_required_slot_runs_its_phases(repo, spawned):
+    """P7 replaces the R5' refusal: the initial phase starts now, reveal once every initial is stored."""
+    blind = {"slot_id": "R-1", "scope_id": "T-1", "reviewer": "codex", "mode": "blind", "level": "L0",
+             "required": True, "phases": ["initial", "reveal"]}
+    indep = {**blind, "slot_id": "R-2", "mode": "independent", "level": "L1", "phases": ["initial"]}
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V2}}}, slots=[blind, indep],
+                             budget={"max_review_rounds": 1, "max_review_calls": 3})
     implement(repo, conn, run_id)
-    with pytest.raises(MaestroError) as e:
-        request(repo, conn, run_id)
-    assert e.value.code == "phase_not_implemented"
-    assert store.get_run(conn, run_id)["state"] == "implementing" and not spawned
+    out = request(repo, conn, run_id)
+    assert out["state"] == "reviewing" and {(j["review_slot_id"], j["phase"]) for j in out["jobs"]} == \
+        {("R-1", "initial"), ("R-2", "initial")}
+    for j in out["jobs"]:
+        run_inline(repo, run_id, j["job_id"])
+    phases = [(j["review_slot_id"], j["phase"]) for j in reviews.round_jobs(conn, run_id, 1)]
+    assert ("R-1", "reveal") in phases and store.get_run(conn, run_id)["state"] == "reviewing"
 
 
 def test_completion_needs_a_result_for_every_planned_slot(repo, spawned):
@@ -152,7 +158,7 @@ def test_stale_request_cannot_schedule_under_a_newer_plan(repo, spawned, monkeyp
             fired.append(1)
             brief = repo.json_file("brief-v2.json", run_id=run_id)
             plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2,
-                                  routing_ref="routing-v2.json")
+                                  routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
             assert repo.flow("submit", run_id, "--brief", repo.save("b.json", brief),
                              "--plan", repo.save("p.json", plan))["ok"]
             other = conn_of(repo)
@@ -231,7 +237,7 @@ def test_concurrent_fake_reviewers_get_distinct_call_numbers(repo, spawned, monk
 # 9 -------------------------------------------------------------------------------------------------
 def test_no_checks_is_not_run_and_blocks_review(repo, spawned):
     run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
-    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json")
+    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
     plan["integration"]["checks"] = []
     repo.flow("submit", run_id, "--brief", repo.save("b.json", repo.json_file("brief-v2.json", run_id=run_id)),
               "--plan", repo.save("p.json", plan))

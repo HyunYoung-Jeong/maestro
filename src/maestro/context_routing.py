@@ -27,11 +27,8 @@ def _reject(code, reason, cap=None):
 
 
 def _recorded_json(conn, root: Path, run_id: str, rel: str):
-    digest = store.artifact_sha(conn, run_id, rel)
-    path = root / ".maestro" / "runs" / run_id / rel
-    if digest is None or not path.is_file() or sha256(path.read_bytes()) != digest:
-        return None
-    return json.loads(path.read_bytes())
+    data = store.read_frozen(conn, run_id, root / ".maestro" / "runs" / run_id, rel)
+    return None if data is None else json.loads(data)
 
 
 def validate(conn, root: Path, run_id: str, req: dict) -> dict:

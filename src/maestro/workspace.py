@@ -12,8 +12,11 @@ from pathlib import Path
 from . import MaestroError
 from .artifacts import canonical_json, pretty_json, sha256, write_once
 from .context import git
+from .spec import norm_path
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+GITLINK = "160000"
 
 
 def _check_id(kind: str, value: str) -> str:
@@ -24,8 +27,10 @@ def _check_id(kind: str, value: str) -> str:
 
 def in_scope(path: str, owned_paths) -> bool:
     """`path` is a changed file. Owned entries are files or directories ending in '/'.
-    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`."""
-    return any(path == o or (o.endswith("/") and path.startswith(o)) for o in owned_paths)
+    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`. Compared in
+    spec.norm_path form (case and Unicode normalisation aliases count as the same path)."""
+    path = norm_path(path)
+    return any(path == o or (o.endswith("/") and path.startswith(o)) for o in map(norm_path, owned_paths))
 
 
 # --- worktrees ---------------------------------------------------------------------------------
@@ -82,16 +87,23 @@ def remove_worktree(repo: Path, run_id: str, task_id: str, delete_branch: bool =
 # --- changes and scope -------------------------------------------------------------------------
 
 def _diff_changes(repo: Path, base: str, cand: str) -> list[dict]:
-    fields = git(repo, "diff", "--name-status", "-z", "-M", "--no-ext-diff", base, cand, "--").split("\0")
+    """Committed changes base..cand from `git diff --raw -z` (modes included). Both must be full
+    SHAs (never parsed as options); submodule ignore settings are overridden, and a gitlink change
+    is marked so scope checks refuse it."""
+    if not (_SHA.fullmatch(base) and _SHA.fullmatch(cand)):
+        raise MaestroError(f"diff needs two resolved commit SHAs, not {base!r}..{cand!r}", code="invalid_input")
+    fields = git(repo, "diff", "--raw", "-z", "-M", "--no-ext-diff", "--no-abbrev", "--ignore-submodules=none",
+                 base, cand, "--").split("\0")
     changes, i = [], 0
     while i < len(fields) and fields[i]:
-        status = fields[i]
+        old_mode, new_mode, *_rest, status = fields[i].lstrip(":").split(" ")
+        extra = {"gitlink": True} if GITLINK in (old_mode, new_mode) else {}
         if status[0] in "RC":  # rename/copy: both sides are checked
-            changes += [{"path": fields[i + 1], "kind": f"{status[0]}-from", "source": "committed"},
-                        {"path": fields[i + 2], "kind": f"{status[0]}-to", "source": "committed"}]
+            changes += [{"path": fields[i + 1], "kind": f"{status[0]}-from", "source": "committed", **extra},
+                        {"path": fields[i + 2], "kind": f"{status[0]}-to", "source": "committed", **extra}]
             i += 3
         else:
-            changes.append({"path": fields[i + 1], "kind": status[0], "source": "committed"})
+            changes.append({"path": fields[i + 1], "kind": status[0], "source": "committed", **extra})
             i += 2
     return changes
 
@@ -126,11 +138,13 @@ def scope_check(repo: Path, task_id: str, base_sha: str, owned_paths, *,
     where = worktree if worktree is not None else repo
     cand = git(where, "rev-parse", "--verify", "--end-of-options",
                f"{candidate_ref or 'HEAD'}^{{commit}}").strip()
+    base_sha = git(where, "rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}").strip()
     changes = _diff_changes(where, base_sha, cand)
     pending = uncommitted(worktree) if worktree is not None else []
     owned = sorted(owned_paths)
+    # a gitlink (submodule) change is never in scope until an ADR allows submodules
     violations = [{"task_id": task_id, "owned_paths": owned, **c}
-                  for c in changes + pending if not in_scope(c["path"], owned)]
+                  for c in changes + pending if c.get("gitlink") or not in_scope(c["path"], owned)]
     return {"task_id": task_id, "base_sha": base_sha, "candidate_sha": cand, "owned_paths": owned,
             "changes": changes, "uncommitted": pending, "violations": violations,
             "ok": not violations and not pending}
@@ -164,9 +178,9 @@ def freeze_candidate(repo: Path, run_dir: Path, run_id: str, task_id: str, base_
         arts.append({"id": art_id, "path": str(p), "sha256": sha256(p.read_bytes())})
     cand = check["candidate_sha"]
     diff = git(worktree, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
-               "-M", base_sha, cand, "--", text=False)
+               "--ignore-submodules=none", "-M", check["base_sha"], cand, "--", text=False)
     cid = candidate_id(cand, arts)
-    doc = {"schema_version": 1, "run_id": run_id, "task_id": task_id, "base_sha": base_sha,
+    doc = {"schema_version": 1, "run_id": run_id, "task_id": task_id, "base_sha": check["base_sha"],
            "candidate_sha": cand, "candidate_id": cid, "owned_paths": check["owned_paths"],
            "changes": check["changes"], "artifacts": arts, "diff_sha256": sha256(diff)}
     rel = f"tasks/{task_id}/candidates/{cid}"

@@ -131,5 +131,109 @@
     "max_usd": 0.5,
     "timeout_seconds": 300,
     "wait_seconds": 30
+  },
+  "parallel": {
+    "request": "Add mean(xs) to calc/stats.py (0.0 for an empty list) and shout(s) to calc/text.py (upper case plus '!').\n",
+    "files": {
+      "calc/text.py": "\"\"\"Text helpers.\"\"\"\n\n\ndef strip(s):\n    return s.strip()\n",
+      "tests/test_text.py": "import unittest\n\nfrom calc.text import strip\n\n\nclass TextTest(unittest.TestCase):\n    def test_strip(self):\n        self.assertEqual(strip(\" a \"), \"a\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    },
+    "acceptance": [
+      {
+        "id": "AC-3",
+        "basis": [],
+        "given": "a string",
+        "when": "shout(s) is called",
+        "then": "it returns s in upper case followed by '!'"
+      }
+    ],
+    "plan": {
+      "schema_version": 3,
+      "run_id": "RUN",
+      "brief_version": 1,
+      "plan_version": 1,
+      "mode": "parallel",
+      "routing_ref": "routing-v1.json",
+      "memory_ref": "memory-snapshot-v1.json",
+      "review_policy_ref": "review-policy-v1.json",
+      "context_defaults": {
+        "lead": "L2"
+      },
+      "review_slots": [
+        {
+          "slot_id": "R-1",
+          "scope_id": "T-1",
+          "reviewer": "codex",
+          "mode": "independent",
+          "level": "L1",
+          "required": true,
+          "phases": [
+            "initial"
+          ]
+        },
+        {
+          "slot_id": "R-2",
+          "scope_id": "T-2",
+          "reviewer": "claude",
+          "mode": "independent",
+          "level": "L1",
+          "required": true,
+          "phases": [
+            "initial"
+          ]
+        }
+      ],
+      "specialist_jobs": [],
+      "reason": "Two independent helpers with a fixed interface: each lead builds one, Claude integrates.",
+      "contract_refs": [],
+      "tasks": [
+        {
+          "task_id": "T-1",
+          "owner": "claude",
+          "reviewer": "codex",
+          "controller": "headless",
+          "owned_paths": [
+            "calc/stats.py",
+            "tests/test_stats.py"
+          ],
+          "deliverable": "mean() with empty-list handling",
+          "criteria": [
+            "AC-1",
+            "AC-2"
+          ]
+        },
+        {
+          "task_id": "T-2",
+          "owner": "codex",
+          "reviewer": "claude",
+          "controller": "headless",
+          "owned_paths": [
+            "calc/text.py",
+            "tests/test_text.py"
+          ],
+          "deliverable": "shout() for text",
+          "criteria": [
+            "AC-3"
+          ]
+        }
+      ],
+      "integration": {
+        "owner": "claude",
+        "owned_paths": [],
+        "checks": [
+          "unit"
+        ]
+      },
+      "budget": {
+        "max_review_rounds": 2,
+        "max_review_calls": 4
+      }
+    },
+    "t2_writes": [
+      {
+        "calc/text.py": "\"\"\"Text helpers.\"\"\"\n\n\ndef strip(s):\n    return s.strip()\n\n\ndef shout(s):\n    return s.upper() + \"!\"\n",
+        "tests/test_text.py": "import unittest\n\nfrom calc.text import shout, strip\n\n\nclass TextTest(unittest.TestCase):\n    def test_strip(self):\n        self.assertEqual(strip(\" a \"), \"a\")\n\n    def test_shout(self):\n        self.assertEqual(shout(\"hi\"), \"HI!\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      }
+    ]
   }
 }

@@ -128,13 +128,13 @@ def test_new_plan_version_for_same_brief(repo):
     submit(repo, rid, brief, p)
     changed = {**p, "budget": {"max_review_rounds": 1, "max_review_calls": 2}}
     assert submit(repo, rid, brief, changed)["error"]["code"] == "version_conflict"
-    changed.update(plan_version=2, routing_ref="routing-v2.json")
+    changed.update(plan_version=2, routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
     out = submit(repo, rid, brief, changed)
     assert (out["state"], out["plan_version"]) == ("specified", 2)
     assert (run_dir(repo, rid) / "routing-v2.json").is_file()
     # A different brief under an already frozen brief_version is rejected.
     other = {**brief, "goal": "something else"}
-    p3 = {**changed, "plan_version": 3, "routing_ref": "routing-v3.json"}
+    p3 = {**changed, "plan_version": 3, "routing_ref": "routing-v3.json", "review_policy_ref": "review-policy-v3.json"}
     assert submit(repo, rid, other, p3)["error"]["code"] == "artifact_conflict"
 
 

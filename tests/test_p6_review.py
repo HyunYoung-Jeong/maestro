@@ -82,7 +82,7 @@ def test_spec_change_supersedes_old_questions(repo):
     review(repo, run_id)
     classify_as(repo, HUMAN)
     qid = ask(repo, run_id, issue="about T-1")["question_id"]
-    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json")
+    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
     repo.flow("submit", run_id, "--brief", repo.save("b.json", repo.json_file("brief-v2.json", run_id=run_id)),
               "--plan", repo.save("p2.json", plan))
     assert q_row(conn, run_id, qid)["state"] == "superseded" and questions.blocked_tasks(conn, run_id) == {}
@@ -331,7 +331,7 @@ def test_decide_reads_stdin_once(repo):
 
 
 # 29
-def test_watch_prints_the_terminal_event(repo, capsys, monkeypatch):
+def test_watch_prints_the_terminal_event(repo, capsys, monkeypatch, bounded_watch):
     run_id, conn = setup_run(repo, {})
     real, fired = questions.redact, []
 

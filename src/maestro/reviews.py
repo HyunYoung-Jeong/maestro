@@ -2,7 +2,8 @@
 job run by a detached worker, long-poll `wait`, `respond`, recovery of interrupted jobs, and the
 headless lead step used by `flow demo`.
 
-Single-lead modes only (claude_lead / codex_lead). Mode C (parallel) is not implemented here.
+Every required slot runs all of its phases (initial -> reveal -> reconciliation, see review_routing).
+Mode C (parallel) builds its integrated candidate in integration.py and schedules through here.
 
 Config (`orchestration/config.toml`):
     [checks.<id>]  command = ["argv", ...]   # absent command -> recorded as "not_run" (never "passed")
@@ -24,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -31,9 +33,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import MaestroError
-from . import memory_bridge, packets, prompts, store, workspace
+from . import memory_bridge, packets, prompts, review_routing, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
-from .adapters.base import new_result
+from .adapters.base import kill_attempt_groups, new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
 from . import model_registry as mr
 from .context import git
@@ -45,6 +47,10 @@ RETRY_AFTER = (0, 30, 60, 120)   # proposed extra wait after repeated short runn
 SPAWN_GRACE_S = 30               # a queued job without a pid is presumed starting this long
 STATUSES = ("fixed", "disputed", "needs_user")
 DEFAULT_MAX_REAL_CALLS = 6          # per run; `[review] max_real_calls` (spec §4.3, ADR-0002 rule 2)
+# What the runtime can enforce for reviewer isolation (ADR-0008): a fresh packet dir outside the
+# repo as cwd, no runtime paths in argv/env/packet, no other slot's output before reveal. The CLIs
+# run as the same OS user, so the filesystem itself is not isolated.
+ISOLATION_LEVEL = "packet_only (filesystem not OS-isolated)"
 RUNTIME_AUTHOR = {"GIT_AUTHOR_NAME": "maestro-runtime", "GIT_AUTHOR_EMAIL": "maestro@localhost.invalid",
                   "GIT_COMMITTER_NAME": "maestro-runtime", "GIT_COMMITTER_EMAIL": "maestro@localhost.invalid"}
 
@@ -85,25 +91,42 @@ def _run_dir(root: Path, run_id: str) -> Path:
 
 
 def _frozen_json(conn, root: Path, run_id: str, rel: str) -> dict:
-    digest = store.artifact_sha(conn, run_id, rel)
-    path = _run_dir(root, run_id) / rel
-    if digest is None or not path.is_file() or sha256(path.read_bytes()) != digest:
+    data = store.read_frozen(conn, run_id, _run_dir(root, run_id), rel)
+    if data is None:
         raise MaestroError(f"{rel} is missing or does not match its recorded hash", code="artifact_missing",
                            path=rel)
-    return json.loads(path.read_bytes())
+    return json.loads(data)
 
 
 def plan_of(conn, root: Path, run) -> dict:
+    """The frozen plan; its frozen review policy must be intact too (a missing or changed policy
+    blocks review and completion)."""
     if run["plan_version"] is None:
         raise MaestroError("the run has no submitted plan", code="no_plan")
-    return _frozen_json(conn, root, run["run_id"], f"plan-v{run['plan_version']}.json")
+    plan = _frozen_json(conn, root, run["run_id"], f"plan-v{run['plan_version']}.json")
+    _frozen_json(conn, root, run["run_id"], plan["review_policy_ref"])
+    return plan
 
 
 def lead_task(plan: dict) -> dict:
     if plan["mode"] not in SINGLE_LEAD_MODES:
-        raise MaestroError(f"mode {plan['mode']!r}: only claude_lead/codex_lead are implemented",
-                           code="mode_not_implemented")
+        raise MaestroError(f"mode {plan['mode']!r} has no single lead task", code="mode_not_implemented")
     return plan["tasks"][0]
+
+
+def review_task(plan: dict) -> str:
+    """The task id whose candidate the reviews cover: the integrated candidate in mode C."""
+    return "integration" if plan["mode"] == "parallel" else plan["tasks"][0]["task_id"]
+
+
+def scope_paths(plan: dict, scope_id: str) -> list[str] | None:
+    """Paths one review scope covers. A/B: None (the whole candidate). C: the task's owned paths,
+    plus the integration paths when its owner integrates (spec 4.3: the counterpart reviews them)."""
+    if plan["mode"] != "parallel":
+        return None
+    t = next(t for t in plan["tasks"] if t["task_id"] == scope_id)
+    extra = plan["integration"]["owned_paths"] if plan["integration"]["owner"] == t["owner"] else []
+    return t["owned_paths"] + extra
 
 
 def role_cfg(conn, root: Path, run, role: str) -> dict:
@@ -264,9 +287,14 @@ def _extra(conn, run_id: str, key: str) -> int:
 
 def _limits(conn, run_id: str, plan: dict) -> tuple[int, int]:
     extra = _extra(conn, run_id, "extra_review_rounds")
-    per_round = sum(1 for s in plan["review_slots"] if s["required"])
+    per_round = calls_per_round(plan)
     b = plan["budget"]
     return b["max_review_rounds"] + extra, b["max_review_calls"] + extra * per_round
+
+
+def calls_per_round(plan: dict) -> int:
+    """Review calls one round needs: every phase of every required slot (spec 4.3 budget)."""
+    return sum(len(s["phases"]) for s in review_routing.required_slots(plan))
 
 
 def _job_dir(root: Path, j) -> Path:
@@ -309,20 +337,25 @@ def reconcile(conn, run_id: str) -> list[str]:
         return []
     done = []
     with store.tx(conn):
-        for r in dead:  # only the worker we observed: a restarted job has a new pid/attempt
+        for r in dead:  # only the worker we observed: a restarted job has a new pid/attempt/created_ts
             cur = conn.execute("UPDATE review_jobs SET state='interrupted', updated_at=? WHERE job_id=? AND state=?"
-                               " AND pid IS ? AND attempts=? AND heartbeat_at IS ?",
-                               (store.now(), r["job_id"], r["state"], r["pid"], r["attempts"], r["heartbeat_at"]))
+                               " AND pid IS ? AND attempts=? AND heartbeat_at IS ? AND created_ts=?",
+                               (store.now(), r["job_id"], r["state"], r["pid"], r["attempts"], r["heartbeat_at"],
+                                r["created_ts"]))
             if cur.rowcount:
-                done.append(r["job_id"])
+                done.append(r)
                 store.append_event(conn, run_id, "review_job_interrupted",
                                    {"job_id": r["job_id"], "pid": r["pid"], "attempt": r["attempts"],
                                     "reason": "worker process gone"})
-        live = conn.execute("SELECT COUNT(*) FROM review_jobs WHERE run_id=? AND state IN ('queued','running')",
-                            (run_id,)).fetchone()[0]
-        if done and not live and store.get_run(conn, run_id)["state"] == "reviewing":
-            store.apply_transition(conn, run_id, "external_result_unknown", {"jobs": done})
-    return done
+        # only jobs of the current plan and round can interrupt the run; superseded ones are history
+        run = store.get_run(conn, run_id)
+        cur_jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
+        ids = {j["job_id"] for j in cur_jobs}
+        live = [j for j in cur_jobs if j["state"] in ("queued", "running")]
+        current = [r["job_id"] for r in done if r["job_id"] in ids]
+        if current and not live and run["state"] == "reviewing":
+            store.apply_transition(conn, run_id, "external_result_unknown", {"jobs": current})
+    return [r["job_id"] for r in done]
 
 
 # --- the worker ---------------------------------------------------------------------------------
@@ -342,15 +375,10 @@ def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
     return proc.pid
 
 
-def _materialized(conn, root: Path, j) -> Path:
-    pk = packets.load_packet(conn, root, j["run_id"], j["packet_id"])
-    dest = _job_dir(root, j) / "packet"
-    if dest.exists():
-        try:
-            packets.verify_materialized(pk, dest)
-            return dest
-        except MaestroError:
-            shutil.rmtree(dest)  # our own scratch copy from a killed attempt
+def _materialized(pk: dict) -> Path:
+    """A fresh packet dir outside the repository (the reviewer's cwd): nothing above it leads to
+    the run dir, the state DB or other reviewers' results. The caller removes it."""
+    dest = Path(tempfile.mkdtemp(prefix="maestro-packet-"))
     packets.materialize(pk, dest)
     return dest
 
@@ -377,11 +405,21 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
 
 
 def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
+    pk = packets.load_packet(conn, root, run_id, j["packet_id"])
+    packet_dir = _materialized(pk)
+    try:
+        return _run_in_packet(root, conn, run_id, j, pk, packet_dir)
+    finally:
+        shutil.rmtree(packet_dir, ignore_errors=True)
+
+
+def _run_in_packet(root: Path, conn, run_id: str, j, pk: dict, packet_dir: Path) -> dict:
     job_id = j["job_id"]
     run = store.get_run(conn, run_id)
     cfg = role_cfg(conn, root, run, j["role"])
-    packet_dir = _materialized(conn, root, j)
-    prompt = prompts.reviewer(packets.load_packet(conn, root, run_id, j["packet_id"]))
+    initial = j["phase"] == "initial"
+    prompt = prompts.reviewer(pk) if initial else prompts.phase_reviewer(pk, j["phase"])
+    schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
         name = _adapter_name(conn, root, run, j["role"])
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", j["role"], name,
@@ -398,14 +436,19 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
                                        {"reason": "real_call_cap", **e.details})
         return {"job_id": job_id, "state": "failed", "failure": "real_call_cap"}
     res = _invoke(root, name, cfg, "review", n, job_id, attempt_id, packet_dir,
-                  lambda a: a.review(packet_dir, FINDINGS_SCHEMA, cfg, _budget(root), prompt=prompt,
+                  lambda a: a.review(packet_dir, schema, cfg, _budget(root), prompt=prompt,
                                      out_dir=_job_dir(root, j) / "attempts", job_id=job_id,
                                      attempt_id=attempt_id))
     if res.ok:
         ids = [f["id"] for f in res.payload["findings"]]
         if len(ids) != len(set(ids)):
             res.fail("schema_violation", f"duplicate finding ids: {ids}")
-    rel = str((_job_dir(root, j) / "findings.json").relative_to(_run_dir(root, run_id)))
+    inputs = {}
+    if res.ok and not initial:  # verdicts on exactly the records sealed in the packet
+        problem, inputs = review_routing.check_verdicts(pk, res.payload)
+        if problem:
+            res.fail("schema_violation", problem)
+    rel = _result_rel(root, j)
     with store.tx(conn):
         _finish_invocation(conn, inv_id, res)
         if not res.ok:
@@ -416,7 +459,10 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
             return {"job_id": job_id, "state": "failed", "failure": res.failure}
         doc = {"schema_version": 1, "job_id": job_id, "candidate_id": j["candidate_id"],
                "scope_id": j["scope_id"], "reviewer": j["reviewer"], "round": j["round"],
+               "review_slot_id": j["review_slot_id"], "phase": j["phase"],
                "attempt_id": res.attempt_id, "findings": res.payload["findings"]}
+        if not initial:  # earlier records stay as they are; their hashes say which ones were judged
+            doc |= {"verdicts": res.payload["verdicts"], "inputs": inputs}
         # The DB record is authoritative: a file left unrecorded by a crashed attempt is replaced.
         store.freeze(conn, run_id, _run_dir(root, run_id), rel, pretty_json(doc))
         conn.execute("UPDATE review_jobs SET state='done', result_ref=?, failure=NULL, failure_detail=NULL,"
@@ -425,21 +471,160 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
                            {"job_id": job_id, "result_ref": rel, "findings": len(doc["findings"]),
                             "blocking": sum(f["severity"] == "blocking" for f in doc["findings"])})
         _maybe_stored(conn, root, run_id, j)
+    advance(root, conn, run_id, j["plan_version"], j["round"])  # the next phase, if one is due
     return {"job_id": job_id, "state": "done", "result_ref": rel}
 
 
+def _result_rel(root: Path, j) -> str:
+    return str((_job_dir(root, j) / "findings.json").relative_to(_run_dir(root, j["run_id"])))
+
+
+def _result(conn, root: Path, j) -> dict:
+    """A job's stored result, read once by its recorded hash. The path is fixed by the job (a row
+    pointing at another job's record is refused) and the record must name this job."""
+    if j["result_ref"] != _result_rel(root, j):
+        raise MaestroError(f"job {j['job_id']} points at {j['result_ref']!r}, not its own result",
+                           code="artifact_mismatch", job_id=j["job_id"])
+    doc = _frozen_json(conn, root, j["run_id"], j["result_ref"])
+    if (doc.get("job_id"), doc.get("review_slot_id"), doc.get("phase")) != (j["job_id"], j["review_slot_id"], j["phase"]):
+        raise MaestroError(f"{j['result_ref']} is not the result of job {j['job_id']}", code="artifact_mismatch",
+                           job_id=j["job_id"])
+    return doc
+
+
 def _maybe_stored(conn, root: Path, run_id: str, j) -> None:
-    """Inside tx: reviewing -> responding once every job of the job's round is done."""
+    """Inside tx: reviewing -> responding once every phase of every required slot of the job's
+    round is done (a phase still to start keeps the run reviewing)."""
     run = store.get_run(conn, run_id)
     if run["state"] != "reviewing" or run["plan_version"] != j["plan_version"]:
         return
     jobs = round_jobs(conn, run_id, j["plan_version"], j["round"])
     current = round_jobs(conn, run_id, j["plan_version"])[0]["round"]
-    if j["round"] == current and all(x["state"] == "done" for x in jobs):
+    if j["round"] == current and all(x["state"] == "done" for x in jobs) \
+            and review_routing.next_phase(plan_of(conn, root, run), jobs) is None:
         store.apply_transition(conn, run_id, "reviews_stored",
                                {"round": j["round"], "jobs": [x["job_id"] for x in jobs],
                                 "result_refs": [x["result_ref"] for x in jobs]})
         _evaluate(conn, root, run_id)  # responses that arrived while another job was still running
+
+
+def advance(root: Path, conn, run_id: str, plan_version: int, round_: int) -> list[str]:
+    """After a job of `round_` finished: start the next phase once every job of the round is done."""
+    run = store.get_run(conn, run_id)
+    if run["state"] != "reviewing" or run["plan_version"] != plan_version:
+        return []
+    jobs = round_jobs(conn, run_id, plan_version, round_)
+    current = round_jobs(conn, run_id, plan_version)
+    if not jobs or current[0]["round"] != round_ or any(j["state"] != "done" for j in jobs):
+        return []
+    nxt = review_routing.next_phase(plan_of(conn, root, run), jobs)
+    return schedule_phase(root, conn, run_id, plan_version, round_, nxt[0]) if nxt else []
+
+
+def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int, phase: str) -> list[str]:
+    """Start `phase` jobs of `plan_version`'s round `round_`, once. Slots, packets and the final
+    insert all use that plan version (a later plan makes this a no-op). Every earlier result of the
+    round must be stored and intact by its recorded hash (else `initial_missing`/`artifact_missing`);
+    those hashes are sealed in `review_phase_started`."""
+    run = store.get_run(conn, run_id)
+    if run["plan_version"] != plan_version:
+        return []
+    versions = (plan_version, run["brief_version"])
+    plan = plan_of(conn, root, run)
+    jobs = round_jobs(conn, run_id, plan_version, round_)
+    earlier = review_routing.gate(plan, jobs, phase)
+    for j in jobs:  # every sealed record, not only the ones some packet shows
+        if j["job_id"] in earlier:
+            _result(conn, root, j)
+    sealed = {jid: store.artifact_sha(conn, run_id, ref) for jid, ref in earlier.items()}
+    have = {(j["review_slot_id"], j["phase"]) for j in jobs}
+    slots = [s for s in review_routing.required_slots(plan) if phase in s["phases"] and (s["slot_id"], phase) not in have]
+    if not slots:
+        return []
+    row = conn.execute("SELECT path FROM candidates WHERE run_id=? AND plan_version=? AND candidate_id=?",
+                       (run_id, versions[0], jobs[0]["candidate_id"])).fetchone()
+    cand = _frozen_json(conn, root, run_id, f"{row['path']}/candidate.json")
+    val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
+                       (run_id, cand["candidate_id"])).fetchone()
+    evidence = {"checks.json": json.dumps(json.loads(val[0]) if val else [], indent=2) + "\n"}
+    tree = _checkout(root, run_id, cand)
+    try:
+        specs = []
+        for s in slots:
+            prior = review_routing.prior_jobs(s, phase, jobs)
+            pk, level, role, seen = _slot_packet(conn, root, run, plan, s, phase, cand, tree, evidence, prior)
+            if pk["status"] != "ready":
+                with store.tx(conn):
+                    if store.get_run(conn, run_id)["state"] == "reviewing":
+                        store.apply_transition(conn, run_id, "decision_required",
+                                               {"reason": "packet_blocked", "phase": phase, "slot_id": s["slot_id"],
+                                                "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
+                return []
+            specs.append((s, phase, level, role, pk["packet_id"], seen))
+    finally:
+        _discard(root, tree)
+    with store.tx(conn):
+        cur = store.get_run(conn, run_id)
+        now = round_jobs(conn, run_id, versions[0], round_)
+        if cur["state"] != "reviewing" or (cur["plan_version"], cur["brief_version"]) != versions \
+                or round_jobs(conn, run_id, versions[0])[0]["round"] != round_ or any(j["state"] != "done" for j in now):
+            return []  # changed meanwhile, or another worker already started this phase
+        if {jid: store.artifact_sha(conn, run_id, ref) for jid, ref in
+                review_routing.gate(plan, now, phase).items()} != sealed:
+            return []  # the sealed set changed meanwhile
+        inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], round_, specs)
+        if inserted:
+            store.append_event(conn, run_id, "review_phase_started",
+                               {"round": round_, "phase": phase, "sealed": sealed, "jobs": inserted,
+                                "isolation_level": ISOLATION_LEVEL})
+    for jid in [x["job_id"] for x in inserted]:
+        spawn(root, conn, run_id, jid)
+    return [x["job_id"] for x in inserted]
+
+
+def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence, prior):
+    """The packet of one (slot, phase) job: its scope of the candidate, at the phase's level, with
+    exactly the review records the phase may see. Returns (packet, level, role, {job_id: sha256})."""
+    level = review_routing.phase_level(slot, phase)
+    role = f"{slot['reviewer']}_reviewer"
+    task = next(t for t in plan["tasks"] if t["task_id"] == slot["scope_id"])
+    paths = scope_paths(plan, slot["scope_id"])
+    changes = [c for c in cand["changes"] if paths is None or workspace.in_scope(c["path"], paths)]
+    files = sorted({c["path"] for c in changes if c["kind"] not in ("D", "R-from", "C-from")})
+    if paths is None:
+        diff = (_run_dir(root, run["run_id"]) / "tasks" / cand["task_id"] / "candidates" / cand["candidate_id"]
+                / "change.diff").read_bytes().decode("utf-8", "replace")
+    else:
+        diff = git(tree, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", cand["base_sha"],
+                   cand["candidate_sha"], "--", *sorted({f":(literal){c['path']}" for c in changes})) if changes else ""
+    mem = _memory(conn, root, run, role=role, level=level, destination=slot["reviewer"], task_id=task["task_id"],
+                  job_id=f"review-{slot['slot_id']}", query=task["deliverable"])
+    reviews_seen, hashes = review_routing.prior_material(conn, root, run["run_id"], prior)
+    pk = packets.build_packet(conn, root, run["run_id"], task_id=task["task_id"],
+                              role=f"reviewer:{slot['slot_id']}:{phase}", level=level, destination=slot["reviewer"],
+                              memory=mem, prior_reviews=reviews_seen,
+                              candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff, "files": files,
+                                         "claims": None, "evidence": evidence})
+    if pk["status"] == "ready":
+        review_routing.check_isolation(pk, phase, prior)
+    return pk, level, role, hashes
+
+
+def _insert_jobs(conn, run_id: str, versions: tuple, candidate_id: str, round_: int, specs) -> list[dict]:
+    """Inside tx: one job per (slot, phase), at most once (the table's unique key). Returns the
+    inserted jobs with their isolation record (packet, level, review records seen)."""
+    ts, now, out = time.time(), store.now(), []
+    for s, phase, level, role, packet_id, seen in specs:
+        job_id = "j-" + uuid.uuid4().hex[:12]
+        cur = conn.execute("INSERT OR IGNORE INTO review_jobs (job_id, run_id, brief_version, plan_version, candidate_id,"
+                           " round, scope_id, reviewer, review_slot_id, phase, role, level, packet_id, state, created_ts,"
+                           " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
+                           (job_id, run_id, versions[1], versions[0], candidate_id, round_, s["scope_id"],
+                            s["reviewer"], s["slot_id"], phase, role, level, packet_id, ts, now, now))
+        if cur.rowcount:
+            out.append({"job_id": job_id, "slot_id": s["slot_id"], "scope_id": s["scope_id"], "phase": phase,
+                        "level": level, "packet_id": packet_id, "reviews_seen": seen})
+    return out
 
 
 # --- request a review ---------------------------------------------------------------------------
@@ -456,12 +641,13 @@ def _discard(root: Path, tree: Path) -> None:
     git(root, "worktree", "remove", "--force", "--", str(tree))
 
 
-def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path) -> list[dict]:
-    """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged."""
+def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None) -> list[dict]:
+    """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged.
+    `checks_cfg` is a snapshot of `[checks]` (whose hash the caller records); default: read now."""
     if not check_ids:
         return [{"check": None, "candidate_sha": cand["candidate_sha"], "status": "not_run",
                  "reason": "the plan registers no checks"}]
-    cfg = config(root).get("checks", {})
+    cfg = config(root).get("checks", {}) if checks_cfg is None else checks_cfg
     log_dir = _run_dir(root, run_id) / "validations" / cand["candidate_id"]
     out = []
     for cid in check_ids:
@@ -508,12 +694,22 @@ def _memory(conn, root: Path, run, *, role, level, destination, task_id, job_id,
                                   purpose=f"{role} context", query=query)
 
 
-def _pinned(conn, run_id: str, versions: tuple, states=("validating",)):
-    """Inside tx: the run must still be on the versions (and in a state) this request started with."""
+def _pinned(conn, run_id: str, versions: tuple, states=("validating",), cand: dict | None = None, guard=None):
+    """Inside tx: the run must still be on the versions (and in a state) this request started with;
+    with `cand`, that candidate must still be its task's latest; `guard()` re-checks anything else
+    (mode C: ready inputs and the integration HEAD) and raises if it changed."""
     run = store.get_run(conn, run_id)
     if (run["plan_version"], run["brief_version"]) != versions or run["state"] not in states:
         raise MaestroError(f"run changed concurrently (state {run['state']}, plan v{run['plan_version']}); retry",
                            code="version_conflict", state=run["state"], plan_version=run["plan_version"])
+    if cand is not None:
+        latest = latest_candidate(conn, run_id, versions[0], cand["task_id"])
+        if latest is None or latest["candidate_id"] != cand["candidate_id"]:
+            raise MaestroError("a newer candidate was submitted meanwhile; this request is superseded",
+                               code="version_conflict", candidate_id=cand["candidate_id"],
+                               latest=latest and latest["candidate_id"])
+    if guard is not None:
+        guard()
     return run
 
 
@@ -531,6 +727,9 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     run = store.get_run(conn, run_id)
     versions = (run["plan_version"], run["brief_version"])
     plan = plan_of(conn, root, run)
+    if plan["mode"] == "parallel":
+        from . import integration  # late: integration imports this module
+        return integration.request_review(root, conn, run_id)
     task = lead_task(plan)
     state = run["state"]
     current = round_jobs(conn, run_id, run["plan_version"])
@@ -539,21 +738,18 @@ def request_review(root: Path, conn, run_id: str) -> dict:
             return _jobs_out(run_id, store.get_run(conn, run_id)["state"], current, existing=True)
         raise MaestroError(f"review needs an implementing run (state {state})", code="invalid_state",
                            state=state, next_command=next_command(conn, run_id))
-    slots = [s for s in plan["review_slots"] if s["required"] and s["scope_id"] == task["task_id"]]
-    if multi := [s["slot_id"] for s in slots if len(s["phases"]) > 1]:
-        raise MaestroError(f"required slots with several phases are not implemented yet: {multi} "
-                           "(only one phase per required slot runs; ADR-0005 R5)",
-                           code="phase_not_implemented", slots=multi)
+    slots = review_routing.required_slots(plan)
     _check_roles(conn, root, run, [f"{s['reviewer']}_reviewer" for s in slots])
     wt = root / ".maestro" / "worktrees" / run_id / task["task_id"]
     if not wt.is_dir():
         raise MaestroError("the lead has no worktree yet", code="no_worktree",
                            next_command=f"{FLOW} context {run_id} --task {task['task_id']}")
+    from . import integration  # late
+    integration.check_delegations(root, conn, run_id, task["task_id"], wt)
     rd = _run_dir(root, run_id)
     frozen = workspace.freeze_candidate(root, rd, run_id, task["task_id"], run["base_sha"], wt,
                                         task["owned_paths"])  # leftover/out-of-scope -> paths, no job
     cand = frozen["candidate"]
-    cdir = f"tasks/{task['task_id']}/candidates/{cand['candidate_id']}"
     with store.tx(conn):
         cur = _pinned(conn, run_id, versions, ("implementing", "validating"))
         record_candidate(conn, run_id, versions[0], task["task_id"], run["base_sha"], frozen)
@@ -564,13 +760,14 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     # Checks and packet read only a run-owned checkout of the frozen commit, never the lead worktree.
     tree = _checkout(root, run_id, cand)
     try:
-        return _validate_and_schedule(root, conn, run, versions, plan, task, slots, cand, tree,
-                                      (rd / cdir / "change.diff").read_bytes().decode("utf-8", "replace"))
+        return _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree)
     finally:
         _discard(root, tree)
 
 
-def _validate_and_schedule(root, conn, run, versions, plan, task, slots, cand, tree, diff) -> dict:
+def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, guard=None) -> dict:
+    """Checks, budget and the initial jobs. Every transaction that schedules or parks the run
+    re-checks that `cand` is still current (`_pinned` with cand and guard)."""
     run_id = run["run_id"]
     checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree)
     passed = all(c["status"] == "passed" for c in checks)
@@ -591,48 +788,33 @@ def _validate_and_schedule(root, conn, run, versions, plan, task, slots, cand, t
                                (run_id, versions[0])).fetchone()[0]
     calls_used = conn.execute("SELECT COUNT(*) FROM review_jobs WHERE run_id=? AND plan_version=?",
                               (run_id, versions[0])).fetchone()[0]
-    if rounds_used + 1 > max_rounds or calls_used + len(slots) > max_calls:
+    if rounds_used + 1 > max_rounds or calls_used + calls_per_round(plan) > max_calls:
         info = {**base, "reason": "review_budget_exhausted", "rounds_used": rounds_used,
                 "max_review_rounds": max_rounds, "calls_used": calls_used, "max_review_calls": max_calls}
         with store.tx(conn):
-            _pinned(conn, run_id, versions)
+            _pinned(conn, run_id, versions, cand=cand, guard=guard)
             store.apply_transition(conn, run_id, "decision_required", info)
         return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
                 "next_command": f"{FLOW} decide {run_id} --file FILE"}
 
-    files = sorted({c["path"] for c in cand["changes"] if c["kind"] not in ("D", "R-from", "C-from")})
     evidence = {"checks.json": json.dumps(checks, indent=2) + "\n"}
     specs = []
-    for s in slots:
-        phase = s["phases"][0]  # exactly one phase (multi-phase slots are refused above)
-        level = "L0" if s["mode"] == "blind" and phase == "initial" else s["level"]
-        role = f"{s['reviewer']}_reviewer"
-        mem = _memory(conn, root, run, role=role, level=level, destination=s["reviewer"],
-                      task_id=task["task_id"], job_id=f"review-{s['slot_id']}", query=task["deliverable"])
-        pk = packets.build_packet(conn, root, run_id, task_id=task["task_id"], role=f"reviewer:{s['slot_id']}:{phase}",
-                                  level=level, destination=s["reviewer"], memory=mem,
-                                  candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff,
-                                             "files": files, "claims": None, "evidence": evidence})
+    for s in slots:  # initial phase only; later phases start when every initial result is stored
+        pk, level, role, seen = _slot_packet(conn, root, run, plan, s, "initial", cand, tree, evidence, [])
         if pk["status"] != "ready":
             return _validation_failed(conn, run_id, versions,
                                       {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
                                        "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}})
-        specs.append((s, phase, level, role, pk["packet_id"]))
+        specs.append((s, "initial", level, role, pk["packet_id"], seen))
 
     with store.tx(conn):
-        _pinned(conn, run_id, versions)
-        ts, now = time.time(), store.now()
-        for s, phase, level, role, packet_id in specs:
-            conn.execute("INSERT INTO review_jobs (job_id, run_id, brief_version, plan_version, candidate_id, round,"
-                         " scope_id, reviewer, review_slot_id, phase, role, level, packet_id, state, created_ts,"
-                         " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
-                         ("j-" + uuid.uuid4().hex[:12], run_id, versions[1], versions[0],
-                          cand["candidate_id"], rounds_used + 1, task["task_id"], s["reviewer"], s["slot_id"],
-                          phase, role, level, packet_id, ts, now, now))
+        _pinned(conn, run_id, versions, cand=cand, guard=guard)
+        inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], rounds_used + 1, specs)
         jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
                                {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
-                                "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs]})
+                                "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs],
+                                "isolation": inserted, "isolation_level": ISOLATION_LEVEL})
     for j in jobs:
         spawn(root, conn, run_id, j["job_id"])
     return _jobs_out(run_id, "reviewing", round_jobs(conn, run_id, versions[0]), existing=False,
@@ -687,7 +869,7 @@ def wait(root: Path, conn, run_id: str, job_id: str, seconds: float | None = Non
 # --- respond ------------------------------------------------------------------------------------
 
 def _findings(conn, root: Path, j) -> list[dict]:
-    return _frozen_json(conn, root, j["run_id"], j["result_ref"])["findings"]
+    return _result(conn, root, j)["findings"]
 
 
 def respond(root: Path, conn, run_id: str, doc) -> dict:
@@ -718,7 +900,7 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
     run = store.get_run(conn, run_id)
     job_plan = _frozen_json(conn, root, run_id, f"plan-v{j['plan_version']}.json")
     author = next(t["owner"] for t in job_plan["tasks"] if t["task_id"] == j["scope_id"])
-    latest = latest_candidate(conn, run_id, j["plan_version"], j["scope_id"])
+    latest = latest_candidate(conn, run_id, j["plan_version"], review_task(job_plan))
     cur = round_jobs(conn, run_id, run["plan_version"])
     stale = (j["plan_version"] != run["plan_version"] or latest is None
              or latest["candidate_id"] != j["candidate_id"] or not cur or j["round"] != cur[0]["round"])
@@ -756,9 +938,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     jobs = round_jobs(conn, run_id, run["plan_version"])
     resp = {r["job_id"]: json.loads(r["doc"]) for r in conn.execute(
         "SELECT * FROM responses WHERE run_id=? AND stale=0", (run_id,))}
-    task = lead_task(plan)
-    planned = {(sl["slot_id"], ph) for sl in plan["review_slots"]
-               if sl["required"] and sl["scope_id"] == task["task_id"] for ph in sl["phases"]}
+    planned = {(sl["slot_id"], ph) for sl in review_routing.required_slots(plan) for ph in sl["phases"]}
     have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
     if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
         return  # a required result or response is missing
@@ -766,6 +946,11 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     max_rounds, _ = _limits(conn, run_id, plan)
     round_ = jobs[0]["round"]
     info = {"round": round_, "statuses": statuses}
+    latest = latest_candidate(conn, run_id, run["plan_version"], review_task(plan))
+    from . import integration, questions  # late: they import this module
+    stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" else []
+    if stale and not statuses:  # the reviewed integration is no longer what the worktrees hold
+        statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if "needs_user" in statuses and not decided:
         store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "needs_user"})
     elif statuses:
@@ -774,13 +959,11 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
-        latest = latest_candidate(conn, run_id, run["plan_version"], task["task_id"])
         val = conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
                            (run_id, latest["candidate_id"])).fetchone()
         blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
-        from . import questions  # late: questions imports this module
         if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
-                and not questions.open_blockers(conn, run_id):  # every open question (workers too) first
+                and not questions.open_blockers(conn, run_id):  # every open question first
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
@@ -824,6 +1007,13 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
     from . import questions  # late: questions imports this module
     reconcile(conn, run_id)
     resumed_tasks = questions.consume_resumes(root, conn, run_id)  # answers committed before a restart
+    run = store.get_run(conn, run_id)
+    if run["state"] == "reviewing":  # a worker that died between a phase's last result and the next phase
+        cur = round_jobs(conn, run_id, run["plan_version"])
+        if cur:
+            with store.tx(conn):
+                _maybe_stored(conn, root, run_id, cur[0])
+            advance(root, conn, run_id, run["plan_version"], cur[0]["round"])
     requeued = []
     with store.tx(conn):
         run = store.get_run(conn, run_id)
@@ -845,17 +1035,22 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
                 store.apply_transition(conn, run_id, "resume_selected", {"choice": "check", "jobs": found})
                 _maybe_stored(conn, root, run_id, stuck[0])
             missing = [j["job_id"] for j in stuck if j["job_id"] not in found]
-            return {**out, "state": store.get_run(conn, run_id)["state"], "resumed": found, "no_result": missing,
-                    "next_command": f"{FLOW} resume {run_id} --restart" if missing else next_command(conn, run_id)}
-        _check_roles(conn, root, run, sorted({j["role"] for j in stuck}))  # under the pinned mode
-        for j in stuck:
-            cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
-                               " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
-                               (time.time(), store.now(), j["job_id"], j["state"], j["attempts"], j["pid"]))
-            if cur.rowcount:
-                requeued.append(j["job_id"])
-        if requeued and run["state"] == "interrupted":
-            store.apply_transition(conn, run_id, "resume_selected", {"choice": "restart", "jobs": requeued})
+        else:
+            _check_roles(conn, root, run, sorted({j["role"] for j in stuck}))  # under the pinned mode
+            for j in stuck:  # a CLI left running by a killed worker never overlaps the rerun
+                kill_attempt_groups(_job_dir(root, j) / "attempts")
+            for j in stuck:
+                cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
+                                   " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
+                                   (time.time(), store.now(), j["job_id"], j["state"], j["attempts"], j["pid"]))
+                if cur.rowcount:
+                    requeued.append(j["job_id"])
+            if requeued and run["state"] == "interrupted":
+                store.apply_transition(conn, run_id, "resume_selected", {"choice": "restart", "jobs": requeued})
+    if check:
+        advance(root, conn, run_id, run["plan_version"], stuck[0]["round"])  # the next phase, if due
+        return {**out, "state": store.get_run(conn, run_id)["state"], "resumed": found, "no_result": missing,
+                "next_command": f"{FLOW} resume {run_id} --restart" if missing else next_command(conn, run_id)}
     for job_id in requeued:
         spawn(root, conn, run_id, job_id)
     return {**out, "state": "reviewing", "resumed": requeued,
@@ -869,11 +1064,14 @@ def next_command(conn, run_id: str) -> str | None:
     if s == "specified":
         return f"{FLOW} context {run_id} --task TASK"
     if s in ("implementing", "validating"):
-        return f"{FLOW} review {run_id}"
+        from . import integration  # late
+        return integration.next_command(conn, run_id) or f"{FLOW} review {run_id}"
     if s == "reviewing":
         pending = [j for j in jobs if j["state"] != "done"]
         if any(j["state"] in ("failed", "interrupted") for j in pending):
             return f"{FLOW} resume {run_id} --restart"
+        if not pending:  # every job done, the next phase not started (its worker stopped): resume starts it
+            return f"{FLOW} resume {run_id}"
         return f"{FLOW} review {run_id} --wait --job {(pending or jobs)[0]['job_id']}"
     if s == "responding":
         return f"{FLOW} respond {run_id} --file FILE"
@@ -928,13 +1126,30 @@ def _stage(wt: Path, paths: list[str]) -> None:
 
 def _staged_paths(wt: Path) -> set[str]:
     """Both sides of every staged change (renames included), from `git diff --cached -z -M`."""
-    fields = git(wt, "diff", "--cached", "--name-status", "-z", "-M", "--no-ext-diff").split("\0")
+    fields = git(wt, "diff", "--cached", "--name-status", "-z", "-M", "--no-ext-diff",
+                 "--ignore-submodules=none").split("\0")
     out, i = set(), 0
     while i < len(fields) and fields[i]:
         n = 2 if fields[i][0] in "RC" else 1
         out.update(fields[i + 1:i + 1 + n])
         i += 1 + n
     return out
+
+
+def commit_exact(wt: Path, approved: list[str], owned, message: str) -> None:
+    """Stage exactly `approved` (literal pathspecs), verify the index holds only those paths inside
+    `owned`, then commit under the runtime identity. A mismatch unstages and commits nothing."""
+    _stage(wt, approved)  # never `add -A .`
+    staged = _staged_paths(wt)
+    stray = sorted(p for p in staged if p not in approved or not workspace.in_scope(p, owned))
+    if stray or not staged:
+        git(wt, "reset", "-q")  # unstage; the worktree files are left as they are
+        raise MaestroError("staged changes differ from the scope-checked changes; nothing committed",
+                           code="scope_violation", staged=sorted(staged), approved=approved, stray=stray)
+    proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", message],
+                          capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
+    if proc.returncode != 0:
+        raise MaestroError(f"runtime commit failed: {proc.stderr.strip()}", code="git_error")
 
 
 def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
@@ -994,20 +1209,14 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
                                        {"reason": "lead_no_changes", "job_id": job_id})
         raise MaestroError("the lead call changed no files; nothing new to review", code="lead_no_changes",
                            job_id=job_id, next_command=next_command(conn, run_id))
-    _stage(wt, approved)  # exactly the paths the scope check saw, never `add -A .`
-    staged = _staged_paths(wt)
-    stray = sorted(p for p in staged if p not in approved or not workspace.in_scope(p, task["owned_paths"]))
-    if stray or not staged:
-        git(wt, "reset", "-q")  # unstage; the worktree files are left as they are
-        with store.tx(conn):
-            store.append_event(conn, run_id, "lead_scope_violation", {"job_id": job_id, "paths": stray,
-                                                                      "reason": "staged index mismatch"})
-        raise MaestroError("staged changes differ from the scope-checked changes; nothing committed",
-                           code="scope_violation", staged=sorted(staged), approved=approved, stray=stray)
-    proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", f"maestro: {task_id} lead changes"],
-                          capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
-    if proc.returncode != 0:
-        raise MaestroError(f"runtime commit failed: {proc.stderr.strip()}", code="git_error")
+    try:
+        commit_exact(wt, approved, task["owned_paths"], f"maestro: {task_id} lead changes")
+    except MaestroError as e:
+        if e.code == "scope_violation":
+            with store.tx(conn):
+                store.append_event(conn, run_id, "lead_scope_violation", {"job_id": job_id, "paths": e.details["stray"],
+                                                                          "reason": "staged index mismatch"})
+        raise
     check = workspace.scope_check(root, task_id, run["base_sha"], task["owned_paths"], worktree=wt)
     if not check["ok"]:
         raise MaestroError("worktree not clean and in scope after the runtime commit", code="scope_violation",

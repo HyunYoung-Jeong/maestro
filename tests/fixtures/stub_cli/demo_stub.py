@@ -14,7 +14,7 @@ if args == ["--version"]:
 prompt = args[-1]
 with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"name": name, "argv": args[:-1] + ["<prompt>"], "cwd": os.getcwd(),
-                        "env": {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CODE_DISABLE_AUTO_MEMORY")},
+                        "env": {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "PWD", "OLDPWD")},
                         "prompt_has_f01": "F-01" in prompt}) + "\n")
 BASE = '"""Small statistics helpers."""\n\n\ndef total(xs):\n    return sum(xs)\n\n\ndef mean(xs):\n'
 FINDING = {"id": "F-01", "criterion": "AC-2", "severity": "blocking", "location": "calc/stats.py::mean",

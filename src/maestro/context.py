@@ -15,11 +15,12 @@ CONTEXT_DIRS = ("docs/decisions", "docs/handoffs")
 
 
 def git(root: Path, *args: str, text: bool = True):
-    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text)
+    """stdout of git. Text is decoded as UTF-8 without universal-newline translation, so a CR in
+    a NUL-delimited path stays a CR (never aliased to LF); undecodable bytes stay distinct."""
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     if proc.returncode != 0:
-        err = proc.stderr if text else proc.stderr.decode(errors="replace")
-        raise MaestroError(f"git {args[0]} failed: {err.strip()}", code="git_error")
-    return proc.stdout
+        raise MaestroError(f"git {args[0]} failed: {proc.stderr.decode(errors='replace').strip()}", code="git_error")
+    return proc.stdout.decode("utf-8", "surrogateescape") if text else proc.stdout
 
 
 def project_root(cwd: Path) -> Path:

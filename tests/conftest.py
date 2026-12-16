@@ -73,3 +73,17 @@ def repo(tmp_path, monkeypatch, capsys):
     git(root, "commit", "-q", "-m", "init")
     monkeypatch.chdir(root)
     return Repo(root, capsys, monkeypatch)
+
+
+@pytest.fixture
+def bounded_watch(monkeypatch):
+    """`watch` follows a run until a terminal state; fail with a clear error instead of spinning."""
+    import time
+    real, deadline = time.sleep, time.monotonic() + 30
+
+    def sleep(seconds):
+        if time.monotonic() > deadline:
+            raise AssertionError("watch did not reach a terminal state within 30 s")
+        real(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)

@@ -21,7 +21,7 @@ def test_watch_once_prints_every_event_and_changes_nothing(repo, capsys):
     assert store.last_seq(conn, run_id) == before
 
 
-def test_watch_follow_ends_on_a_terminal_run(repo, capsys):
+def test_watch_follow_ends_on_a_terminal_run(repo, capsys, bounded_watch):
     run_id, conn = setup_run(repo, {})
     repo.flow("cancel", run_id)
     capsys.readouterr()

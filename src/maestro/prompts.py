@@ -54,3 +54,19 @@ def reviewer(packet: dict) -> str:
         'Return only the findings JSON object {"findings": [...]}. Return {"findings": []} only if you '
         "found nothing.",
     ]) + "\n"
+
+
+def phase_reviewer(packet: dict, phase: str) -> str:
+    """Reveal/reconciliation (spec 4.10): classify every earlier finding, then add new ones."""
+    head = reviewer(packet).rsplit("\n\n", 1)[0]
+    scope = ("prior-reviews/ holds your own initial review of this candidate" if phase == "reveal" else
+             "prior-reviews/ holds every initial and reveal review of this scope")
+    return "\n\n".join([
+        head,
+        f"This is the {phase} phase. {scope}; those records are fixed and cannot be changed. Classify "
+        "every earlier finding once by its `ref` as confirmed, retracted, context_missing or needs_evidence, "
+        "with the grounds (code, test, decision or reasoning) in `grounds`. Do not agree just because "
+        "another reviewer did. Report anything new as new findings with ids not used before.",
+        'Return only {"findings": [...new findings...], "verdicts": [{"ref": ..., "verdict": ..., '
+        '"grounds": ...}]}.',
+    ]) + "\n"

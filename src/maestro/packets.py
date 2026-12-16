@@ -219,13 +219,16 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
 def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, level: str,
                  destination: str, candidate: dict | None = None, memory: dict | None = None,
                  config: dict | None = None, context_request: str | None = None,
-                 instruction_files_as_data: bool = False, write: bool = True) -> dict:
+                 instruction_files_as_data: bool = False, write: bool = True,
+                 prior_reviews: list[dict] | None = None) -> dict:
     """Build (and by default write) a context packet. Returns the packet dict (status "ready")
     or a blocked result {"status": "blocked", "code", "missing", "secrets", ...} with no content.
 
     candidate: {"root": worktree path, "commit": sha, "diff": str, "files": [repo-relative],
                 "claims": str | None, "evidence": {name: text}}
     memory:    result of memory_bridge.retrieve(); None = no memory step.
+    prior_reviews: [{"job_id", "name", "content"}] stored review records a reveal/reconciliation
+               job may see (spec 4.10); listed in the manifest as `review:<job_id>`.
     config:    load_config(root) (token_budget, canaries).
     """
     if level not in LEVELS:
@@ -341,6 +344,10 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
 
     if candidate is not None:
         _candidate(candidate, rank, b, instruction_files_as_data)
+    for r in prior_reviews or ():
+        b.add(f"prior-reviews/{r['name']}", r["content"], ref=f"review:{r['job_id']}", provenance="runtime_frozen",
+              trust="review_record", reason="earlier review result this phase may see", mandatory=True,
+              min_level="L0", source_sha=sha256(r["content"].encode("utf-8")))
 
     mem_meta = None
     if memory is not None:
@@ -428,11 +435,10 @@ def _write(conn, run_id: str, run_dir: Path, packet: dict) -> None:
 
 def load_packet(conn, root: Path, run_id: str, packet_id: str) -> dict:
     rel = f"packets/{packet_id}.json"
-    recorded = store.artifact_sha(conn, run_id, rel)
-    path = root / ".maestro" / "runs" / run_id / rel
-    if recorded is None or not path.is_file() or sha256(path.read_bytes()) != recorded:
+    data = store.read_frozen(conn, run_id, root / ".maestro" / "runs" / run_id, rel)
+    if data is None:
         raise MaestroError(f"{rel} is not a recorded packet of this run", code="packet_missing")
-    return json.loads(path.read_bytes())
+    return json.loads(data)
 
 
 def materialize(packet: dict, dest_dir: Path) -> dict:

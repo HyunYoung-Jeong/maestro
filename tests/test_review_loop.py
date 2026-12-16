@@ -133,6 +133,7 @@ def test_long_poll_counts_and_retry_after(repo):
     r = review(repo, run_id)
     t0, outs = time.monotonic(), []
     while True:
+        assert time.monotonic() - t0 < 60, "review job never finished"
         out = repo.flow("review", run_id, "--wait", "--job", r["job_id"])
         outs.append(out)
         if out["state"] == "done":
@@ -260,7 +261,7 @@ def test_old_plan_response_is_history_only(repo):
     r = review(repo, run_id)
     wait_done(repo, run_id, r["job_id"])
     brief = repo.json_file("brief-v2.json", run_id=run_id)
-    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json")
+    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
     assert repo.flow("submit", run_id, "--brief", repo.save("brief.json", brief),
                      "--plan", repo.save("plan.json", plan))["state"] == "specified"
     out = respond(repo, run_id, r["jobs"][0], [{"finding_id": "F-01", "status": "fixed"}])

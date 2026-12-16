@@ -193,7 +193,7 @@ def test_answers_after_spec_change_candidate_change_or_cancel_apply_zero_times(r
     run_id, conn = setup_run(repo, {})
     classify_as(repo, HUMAN)
     q = ask(repo, run_id, issue="x", tasks=("W-1",))
-    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json")
+    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, plan_version=2, routing_ref="routing-v2.json", review_policy_ref="review-policy-v2.json")
     plan["tasks"][0].update(owner="claude", reviewer="codex")
     repo.flow("submit", run_id, "--brief", repo.save("brief.json", repo.json_file("brief-v2.json", run_id=run_id)),
               "--plan", repo.save("plan2.json", plan))

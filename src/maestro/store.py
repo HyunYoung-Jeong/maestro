@@ -150,9 +150,9 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
-    from . import decisions, memory_bridge, questions, reporting, slack_bridge  # late: they import this module
+    from . import decisions, integration, memory_bridge, questions, reporting, slack_bridge  # late: they import this module
     conn.executescript(memory_bridge.SCHEMA + decisions.SCHEMA + questions.SCHEMA + slack_bridge.SCHEMA
-                       + reporting.SCHEMA)
+                       + reporting.SCHEMA + integration.SCHEMA)
     return conn
 
 
@@ -222,6 +222,21 @@ def freeze(conn, run_id: str, run_dir: Path, rel: str, data: bytes) -> tuple[str
     replace_file(run_dir / rel, data)
     record_artifact(conn, run_id, rel, digest)
     return digest, True
+
+
+def read_frozen(conn, run_id: str, run_dir: Path, rel: str) -> bytes | None:
+    """The bytes of a recorded run artifact, read once and checked against the recorded hash;
+    None if unrecorded, absent, a symlink or changed. Callers parse exactly these bytes."""
+    from .artifacts import sha256  # late: see freeze
+    digest = artifact_sha(conn, run_id, rel)
+    path = run_dir / rel
+    if digest is None or path.is_symlink():
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return data if sha256(data) == digest else None
 
 
 def artifact_sha(conn, run_id: str, path: str) -> str | None:

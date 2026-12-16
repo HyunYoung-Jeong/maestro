@@ -3,6 +3,7 @@
 Scenario: {(role, n): step, role: step} where n is the 1-based call number for that role
 (reviews and implements counted separately); the role-only key is the default. A step is
     {"findings": [...]}            review result (validated against the schema)
+    {"verdicts": [...]}             reveal/reconciliation verdicts on earlier findings
     {"failure": "<kind>"}           any of base.FAILURES
     {"delay": seconds}              sleeps; >= budget.timeout_s yields "timeout"
     {"write": {"rel/path": "text"}} implement: files written into the worktree
@@ -12,11 +13,24 @@ Missing step -> review returns {"findings": []}, implement writes nothing, class
 
 from __future__ import annotations
 
+import os
 import time
 from collections import Counter
 from pathlib import Path
 
 from .base import Budget, InvocationResult, check_payload, new_result
+
+
+def _inside(worktree: Path, rel: str) -> Path | None:
+    """worktree/rel if `rel` is relative, has no `..`, and resolves (symlinks followed) inside the
+    worktree without the final component being a symlink; else None."""
+    parts = Path(rel).parts
+    if not rel or Path(rel).is_absolute() or ".." in parts:
+        return None
+    root, path = worktree.resolve(), worktree / rel
+    if path.is_symlink() or not path.parent.resolve().is_relative_to(root):
+        return None
+    return path
 
 
 class FakeAdapter:
@@ -55,7 +69,10 @@ class FakeAdapter:
         res, step = self._step("review", role_cfg, job_id, budget, attempt_id, packet_dir)
         if res.failure:
             return res
-        return check_payload(res, {"findings": step.get("findings", [])}, schema)
+        payload = {"findings": step.get("findings", [])}
+        if "verdicts" in step or Path(schema).name.startswith("review-verdicts"):
+            payload["verdicts"] = step.get("verdicts", [])  # reveal/reconciliation (spec 4.10)
+        return check_payload(res, payload, schema)
 
     def implement(self, worktree: Path, packet_dir: Path, role_cfg: dict, session: str | None = None, *,
                   prompt: str, out_dir: Path, job_id: str, budget: Budget | None = None,
@@ -65,9 +82,13 @@ class FakeAdapter:
         if res.failure:
             return res
         for rel, text in (step.get("write") or {}).items():
-            path = Path(worktree) / rel
+            path = _inside(Path(worktree), rel)
+            if path is None:  # nothing outside the worktree is ever touched
+                return res.fail("adapter_error", f"fake write {rel!r} leaves the worktree")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, "utf-8")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
         res.payload = {"result": step.get("result", "fake implementation done")}
         return res
 

@@ -27,6 +27,7 @@ FAILURES = ("timeout", "nonzero_exit", "malformed_json", "schema_violation", "mi
             "aborted", "missing_executable", "launch_failed", "adapter_error", "unconfigured",
             "unsupported_effort")
 UNREPORTED = "unreported"
+PGID_FILE = "pgid"   # in the attempt dir while the CLI may be running
 # Effort flags each adapter accepts from config: flag name -> required value prefix. Shared by
 # config validation (model_registry.real_status) and call time (resolve_model). agy: none.
 EFFORT_FLAGS = {"claude": {"--effort": ""}, "codex": {"-c": "model_reasoning_effort="}, "antigravity": {}}
@@ -173,15 +174,21 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
     res.env_keys = sorted(env)
     res.stdout_path, res.stderr_path = str(out / "stdout"), str(out / "stderr")
     res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # The CLI never learns where the runtime lives: no shell PWD/OLDPWD and no MAESTRO_* settings.
+    base_env = {k: v for k, v in os.environ.items() if k not in ("PWD", "OLDPWD") and not k.startswith("MAESTRO_")}
+    pgid_file = out / PGID_FILE
     t0 = time.monotonic()
     with open(res.stdout_path, "wb") as so, open(res.stderr_path, "wb") as se:
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(argv, cwd=cwd, env={**base_env, **env}, stdin=subprocess.DEVNULL,
                                     stdout=so, stderr=se, start_new_session=True)
         except OSError as e:  # bad shebang, no exec permission, vanished binary...
             res.duration_s = round(time.monotonic() - t0, 3)
             res.fail("launch_failed", f"{type(e).__name__}: {e}")
             return None
+        # the CLI's own process group (new session: pgid == pid); kept while it may still run, so a
+        # restart can kill a group left behind by a killed worker (kill_attempt_groups)
+        pgid_file.write_text(str(proc.pid))
         try:
             res.exit_code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
@@ -190,6 +197,7 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
             except ProcessLookupError:
                 pass
             proc.wait()
+        pgid_file.unlink(missing_ok=True)
     res.duration_s = round(time.monotonic() - t0, 3)
     if res.exit_code is None:
         res.fail("timeout", f"killed process group after {timeout_s}s")
@@ -200,6 +208,21 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
                  + Path(res.stderr_path).read_text("utf-8", errors="replace")[-1000:])
         return stdout  # caller may still harvest session id / usage, failure stays set
     return stdout
+
+
+def kill_attempt_groups(attempts_dir: Path) -> list[int]:
+    """Kill the CLI process group of every attempt under `attempts_dir` whose worker died while
+    the CLI ran (its pgid file is still there). Returns the groups signalled."""
+    killed = []
+    for f in sorted(Path(attempts_dir).glob(f"*/{PGID_FILE}")):
+        try:
+            pgid = int(f.read_text())
+            os.killpg(pgid, signal.SIGKILL)  # ponytail: pgid reuse after a reboot could hit another group
+            killed.append(pgid)
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+        f.unlink(missing_ok=True)
+    return killed
 
 
 def safe_positional(prompt: str) -> str:

@@ -77,7 +77,10 @@ def test_demo_real_against_stub_clis(tmp_path, capsys, stub_clis, execution, lea
     for c in calls:
         is_lead = c["name"] == lead
         assert (Path(c["cwd"]).resolve() == wt.resolve()) == is_lead          # leads in the worktree
-        assert ("/reviews/" in c["cwd"] and c["cwd"].endswith("/packet")) != is_lead  # reviewers in packets
+        # reviewers run in a fresh packet dir outside the project: no path back to the run dir/DB (P7 item 1)
+        assert ("maestro-packet-" in c["cwd"]
+                and not Path(c["cwd"]).resolve().is_relative_to(Path(out["demo_dir"]).resolve())) != is_lead
+        assert c["env"]["PWD"] is None and c["env"]["OLDPWD"] is None
         if c["name"] == "claude":
             assert c["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
             assert not is_lead or c["argv"][c["argv"].index("--tools") + 1] == "Read,Edit,Write,Glob,Grep"
