@@ -10,7 +10,7 @@ _Derived summary. Last updated 2026-12-16._
 | P3 FileMemoryProvider | **done**: 139 tests (3.12/3.14), Codex review fixes, ADR-0004 |
 | P4 orchestration + context routing + A/B | **done (fake)**: 244 tests, `flow demo --fake` A and B pass from a fresh clone, Codex review fixes, ADR-0005. Real adapters unverified |
 | P5 real adapters + doctor | **done (real)**: A and B finish on real Claude/Codex CLIs; 285 tests; ADR-0006 |
-| P6 HITL (question box, fake Slack, terminal) | **done (fake)**: 333 tests; ADR-0007. Codex review pending budget approval |
+| P6 HITL (question box, fake Slack, terminal) | **done (fake)**: 362 tests; ADR-0007; Codex review (30 findings) fixed |
 | P7 | **next** |
 | P7–P9 | approved order; P8/P9 real-call budgets need separate approval |
 

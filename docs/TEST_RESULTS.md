@@ -41,4 +41,5 @@ Each entry lists date, commit, command, and the result labelled **real** (instal
 | 2026-12-16 | P6 | Periodic/final reports with a fake clock; `watch --once`; `cancel` | fake | pass (`test_reporting.py`, `test_watch_cancel.py`) |
 | 2026-12-16 | P6 | `maestro start` tmux layout | real tmux 3.8a on a private `-L` socket (killed after) + `--dry-run` | pass; iTerm2 `-CC` GUI **unverified** |
 | 2026-12-16 | P6 | `pytest tests packages` on Python 3.12 and 3.14 | fake (stub CLIs) | 333 passed on both; fake demos A/B `done` |
-| 2026-12-16 | P6 | Independent Codex review | — | **not run**: the approved real-call budget is used up; waiting for approval |
+| 2026-12-16 | P6 | Independent Codex review (approved: 1 call) | real (1 call) | 30 findings (28 high), all reproduced and fixed; 29 regression tests fail on the old code; spot check: the bot-button test fails when the check is removed |
+| 2026-12-16 | P6 | `pytest tests packages` after review fixes, Python 3.12 and 3.14 | fake (stub CLIs) | 362 passed on both; fake demos A/B `done` |
