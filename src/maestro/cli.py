@@ -1,4 +1,5 @@
-"""`maestro` CLI: new, attach-request, attach-answer, submit, status.
+"""`maestro` CLI (`./dev/flow`): new, attach-request, attach-answer, submit, status, plan, models,
+context, memory, ready, review, reviews, respond, decide, resume, demo, and the hidden `_run-job`.
 
 Every command prints one JSON object on stdout. Failures print {"ok": false, "error": ...}
 and exit 1.
@@ -15,8 +16,11 @@ from pathlib import Path
 
 from . import MaestroError
 from . import context as ctx
+from . import decisions
+from . import memory_bridge
 from . import model_registry as mr
-from . import store
+from . import reviews, store, workspace
+from . import context_routing
 from .artifacts import pretty_json, replace_file, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
 from .spec import validate_brief, validate_plan
@@ -115,8 +119,10 @@ def new(p: Project, topic: str | None, request: bytes | None) -> dict:
         store.append_event(p.conn, run_id, "run_created",
                            {"base_sha": base_sha, "topic": topic, "artifacts": hashes},
                            None, "draft")
+    snap = memory_bridge.take_snapshot(p.conn, p.root, run_id)
     out = {"run_id": run_id, "state": "draft", "base_sha": base_sha, "project_id": project_id,
-           "context_ref": "context-v1.json", "routing_draft": "routing-draft.json" in hashes}
+           "context_ref": "context-v1.json", "routing_draft": "routing-draft.json" in hashes,
+           "memory_snapshot": {"path": "memory-snapshot-v1.json", "status": snap["status"]}}
     if request is not None:
         out["request"] = attach_request(p, run_id, request)
     return out
@@ -189,12 +195,16 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
 
 
 def status(p: Project, run_id: str) -> dict:
+    p.run(run_id)
+    reviews.reconcile(p.conn, run_id)  # a dead review worker shows as interrupted, never as done
     run = p.run(run_id)
     has_request = store.artifact_sha(p.conn, run_id, "request.md") is not None
-    next_command = None
     if run["state"] == "draft":
         next_command = (f"{FLOW} submit {run_id} --brief FILE --plan FILE" if has_request
                         else f"{FLOW} attach-request {run_id} --file <path|->")
+    else:
+        next_command = reviews.next_command(p.conn, run_id)
+    jobs = reviews.round_jobs(p.conn, run_id, run["plan_version"]) if run["plan_version"] else []
     artifacts = {r["path"]: r["sha256"] for r in p.conn.execute(
         "SELECT path, sha256 FROM artifacts WHERE run_id=? ORDER BY path", (run_id,))}
     return {"run_id": run_id, "state": run["state"], "resume_state": run["resume_state"],
@@ -202,6 +212,8 @@ def status(p: Project, run_id: str) -> dict:
             "context_version": run["context_version"], "brief_version": run["brief_version"],
             "plan_version": run["plan_version"], "request_attached": has_request,
             "last_event_seq": store.last_seq(p.conn, run_id), "next_command": next_command,
+            "review_jobs": [{k: j[k] for k in ("job_id", "round", "state", "review_slot_id", "result_ref")}
+                            for j in jobs],
             "artifacts": artifacts}
 
 
@@ -212,6 +224,201 @@ def _read_input(path: str) -> bytes:
         return Path(path).read_bytes()
     except OSError as e:
         raise MaestroError(f"cannot read {path!r}: {e}", code="invalid_input") from None
+
+
+def _json_input(path: str, kind: str):
+    try:
+        return json.loads(_read_input(path))
+    except ValueError as e:
+        raise MaestroError(f"{kind} is not valid JSON: {e}", code="invalid_input") from None
+
+
+def plan_cmd(p: Project, run_id: str) -> dict:
+    run = p.run(run_id)
+    plan = reviews.plan_of(p.conn, p.root, run)
+    sub = p.conn.execute("SELECT * FROM submissions WHERE run_id=? AND plan_version=?",
+                         (run_id, run["plan_version"])).fetchone()
+    return {"run_id": run_id, "state": run["state"], "brief_version": run["brief_version"],
+            "plan_version": run["plan_version"], "mode": plan["mode"], "reason": plan["reason"],
+            "tasks": [{k: t[k] for k in ("task_id", "owner", "reviewer", "controller", "owned_paths")}
+                      for t in plan["tasks"]],
+            "review_slots": plan["review_slots"], "integration": plan["integration"], "budget": plan["budget"],
+            "specialist_jobs": plan["specialist_jobs"], "routing_ref": plan["routing_ref"],
+            "policy_hash": sub["policy_hash"] if sub else None}
+
+
+def models_cmd(p: Project, run_id: str | None) -> dict:
+    if run_id is None:
+        doc = mr.load_models(p.root)
+        return {"source": str(mr.MODELS_PATH), "policy_hash": mr.policy_hash(doc),
+                "roles": mr.resolve_roles(doc), "adapters_mode": reviews.adapter_mode(p.root)}
+    run = p.run(run_id)
+    if run["plan_version"] is None:
+        raise MaestroError("the run has no frozen routing yet (submit first)", code="no_plan")
+    routing = reviews._frozen_json(p.conn, p.root, run_id, f"routing-v{run['plan_version']}.json")
+    inv = [{**{k: r[k] for k in ("job_id", "attempt_id", "method", "role", "adapter", "created_at")},
+            "ok": None if r["ok"] is None else bool(r["ok"]),
+            **({k: json.loads(r["result"]).get(k) for k in ("requested_model", "requested_effort",
+                                                              "observed_model", "observed_effort", "failure",
+                                                              "duration_s")} if r["result"] else {})}
+           for r in p.conn.execute("SELECT * FROM invocations WHERE run_id=? ORDER BY id", (run_id,))]
+    return {"run_id": run_id, "routing_ref": f"routing-v{run['plan_version']}.json",
+            "policy_hash": routing["policy_hash"], "roles": routing["roles"],
+            "plan_roles": routing.get("plan_roles"), "adapters_mode": reviews.adapter_mode(p.root),
+            "invocations": inv}
+
+
+def context_cmd(p: Project, args) -> dict:
+    target = args.target
+    if target[0] == "request":
+        if len(target) != 2 or not args.file:
+            raise MaestroError("usage: context request ID --task TASK --file FILE", code="invalid_input")
+        run_id = target[1]
+        run = p.run(run_id)
+        req = _json_input(args.file, "context request")
+        if not isinstance(req, dict):
+            raise MaestroError("context request must be a JSON object", code="invalid_request")
+        req.setdefault("task_id", args.task)
+        plan = reviews.plan_of(p.conn, p.root, run)
+        task = next((t for t in plan["tasks"] if t["task_id"] == args.task), None)
+        if task is None:
+            raise MaestroError(f"task {args.task!r} is not in the plan", code="unknown_task")
+        slot = next((s for s in plan["review_slots"] if s["slot_id"] == req.get("slot_id")), None)
+        dest = slot["reviewer"] if req.get("requester_role") == "reviewer" and slot else task["owner"]
+        mem = None
+        if req.get("level") in ("L2", "L3"):
+            mem = reviews._memory(p.conn, p.root, run, role=str(req.get("requester_role")), level=req["level"],
+                                  destination=dest, task_id=args.task, job_id=str(req.get("job_id")),
+                                  query=str(req.get("purpose", "")))
+        out = context_routing.handle(p.conn, p.root, run_id, req, destination=dest, memory=mem)
+        if out["packet"]:
+            pk = out["packet"]
+            out["packet"] = {k: pk.get(k) for k in ("packet_id", "status", "code", "level", "missing")}
+        return out
+    if len(target) != 1 or not args.task:
+        raise MaestroError("usage: context ID --task TASK", code="invalid_input")
+    return reviews.start_task(p.root, p.conn, target[0], args.task)
+
+
+def memory_cmd(p: Project, action: str, run_id: str, file: str | None) -> dict:
+    run = p.run(run_id)
+    if action == "status":
+        snap = memory_bridge.take_snapshot(p.conn, p.root, run_id)
+        policy = memory_bridge.load_policy(p.root)
+        counts = {r[0]: r[1] for r in p.conn.execute(
+            "SELECT state, COUNT(*) FROM memory_outbox WHERE project_id=? GROUP BY state", (run["project_id"],))}
+        return {"run_id": run_id, "provider": policy["provider"], "api": "memory-interface v1",
+                "snapshot": {k: snap.get(k) for k in ("status", "provider_id", "base_sha", "fallback_reason",
+                                                      "approved_local_revision")},
+                "snapshot_id": (snap.get("snapshot") or {}).get("snapshot_id"),
+                "policy_hash": memory_bridge.policy_hash(policy), "proposals": counts}
+    if action == "proposals":
+        rows = p.conn.execute("SELECT key, state, attempts, last_error, created_at FROM memory_outbox"
+                              " WHERE run_id=? ORDER BY created_at, key", (run_id,)).fetchall()
+        return {"run_id": run_id, "proposals": [dict(r) for r in rows]}
+    if not file:
+        raise MaestroError("memory propose needs --file", code="invalid_input")
+    return {"run_id": run_id, **memory_bridge.propose(p.conn, p.root, run_id, _json_input(file, "proposal"))}
+
+
+def ready(p: Project, run_id: str, task_id: str) -> dict:
+    run = p.run(run_id)
+    plan = reviews.plan_of(p.conn, p.root, run)
+    task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
+    if task is None:
+        raise MaestroError(f"task {task_id!r} is not in the plan", code="unknown_task")
+    wt = p.state_dir / "worktrees" / run_id / task_id
+    if not wt.is_dir():
+        raise MaestroError("the task has no worktree yet", code="no_worktree",
+                           next_command=f"{FLOW} context {run_id} --task {task_id}")
+    frozen = workspace.freeze_candidate(p.root, p.run_dir(run_id), run_id, task_id, run["base_sha"], wt,
+                                        task["owned_paths"])
+    cand = frozen["candidate"]
+    with store.tx(p.conn):
+        for rel, digest in frozen["files"].items():
+            store.record_artifact(p.conn, run_id, rel, digest)
+        p.conn.execute("INSERT OR REPLACE INTO candidates VALUES (?,?,?,?,?,?,?,?)",
+                       (run_id, run["plan_version"], task_id, cand["candidate_id"], cand["candidate_sha"],
+                        run["base_sha"], f"tasks/{task_id}/candidates/{cand['candidate_id']}", store.now()))
+        store.append_event(p.conn, run_id, "candidate_ready",
+                           {"task_id": task_id, "candidate_id": cand["candidate_id"],
+                            "candidate_sha": cand["candidate_sha"]})
+    return {"run_id": run_id, "state": run["state"], "task_id": task_id, "candidate_id": cand["candidate_id"],
+            "candidate_sha": cand["candidate_sha"], "files": frozen["files"]}
+
+
+def reviews_cmd(p: Project, run_id: str) -> dict:
+    p.run(run_id)
+    reviews.reconcile(p.conn, run_id)
+    run = p.run(run_id)
+    out = []
+    for j in p.conn.execute("SELECT * FROM review_jobs WHERE run_id=? ORDER BY plan_version, round, review_slot_id",
+                            (run_id,)):
+        latest = reviews.latest_candidate(p.conn, run_id, j["plan_version"], j["scope_id"])
+        calls = p.conn.execute("SELECT COUNT(*), SUM(ok IS NULL) FROM invocations WHERE job_id=?",
+                               (j["job_id"],)).fetchone()
+        resp = p.conn.execute("SELECT author, stale FROM responses WHERE job_id=?", (j["job_id"],)).fetchall()
+        out.append({**reviews.job_view(j), "required": True, "isolation": "materialized packet dir",
+                    "stale": j["plan_version"] != run["plan_version"] or latest is None
+                    or latest["candidate_id"] != j["candidate_id"],
+                    "invocations": calls[0], "unfinished_invocations": calls[1] or 0,
+                    "responses": [dict(r) for r in resp], "cost": "unmeasured"})
+    return {"run_id": run_id, "state": run["state"], "jobs": out}
+
+
+def decide(p: Project, args) -> dict:
+    run_id = args.run_id
+    p.run(run_id)
+    if args.retry_commit:
+        rows = p.conn.execute("SELECT * FROM decisions WHERE run_id=? AND status!='committed'"
+                              + (" AND decision_id=?" if args.decision else ""),
+                              (run_id, args.decision) if args.decision else (run_id,)).fetchall()
+        if not rows:
+            raise MaestroError("no pending project decision to retry", code="no_pending_decision")
+        if len(rows) > 1:
+            raise MaestroError("several pending decisions; choose one with --decision ID",
+                               code="ambiguous_decision", decisions=[r["decision_id"] for r in rows])
+        row = rows[0]
+        return _commit(p, run_id, row["decision_id"], row["branch"], row["content"])
+    if not args.file:
+        raise MaestroError("decide needs --file (or --retry-commit)", code="invalid_input")
+    doc = _json_input(args.file, "decision")
+    if args.scope == "run":
+        return reviews.decide_run(p.root, p.conn, run_id, doc, args.question)
+    # project scope: the user confirmed the target branch by naming it (§3.1)
+    if not args.branch:
+        raise MaestroError("--scope project needs --branch BRANCH (the confirmed target branch)",
+                           code="branch_required")
+    if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) and doc[k].strip()
+                                            for k in ("decision", "reason", "evidence")):
+        raise MaestroError("project decision needs decision, reason and evidence strings", code="invalid_decision")
+    scope, sup = doc.get("scope", "global"), doc.get("supersedes")
+    render = lambda did: decisions.render(did, scope, doc["decision"], doc["reason"], doc["evidence"],
+                                          supersedes=sup)
+    with store.tx(p.conn):  # a retry of the same request reuses its ID
+        did = next((r["decision_id"] for r in p.conn.execute(
+            "SELECT decision_id, content FROM decisions WHERE run_id=? AND branch=?", (run_id, args.branch))
+            if r["content"] == render(r["decision_id"])), None) or decisions.new_decision_id()
+        decisions.record(p.conn, args.branch, render(did), run_id=run_id, decision_id=did)
+    out = _commit(p, run_id, did, args.branch, render(did))
+    if out["status"] != "decision_pending":
+        run_effect = reviews.decide_run(p.root, p.conn, run_id, {"decision": doc["decision"], "project_decision": did},
+                                        args.question)
+        out["state"] = run_effect["state"]
+    return out
+
+
+def _commit(p: Project, run_id: str, did: str, branch: str, content: str) -> dict:
+    result = decisions.commit_decision(p.root, branch, did, content)
+    with store.tx(p.conn):
+        decisions.mark(p.conn, did, result)
+        store.append_event(p.conn, run_id, "project_decision_commit",
+                           {"decision_id": did, "branch": branch, **{k: v for k, v in result.items()}})
+    out = {"run_id": run_id, "decision_id": did, "branch": branch, **result,
+           "path": f"{decisions.DECISIONS_DIR}/{did}.md", "state": p.run(run_id)["state"]}
+    if result["status"] == "decision_pending":
+        out["next_command"] = f"{FLOW} decide {run_id} --retry-commit --decision {did}"
+    return out
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -231,31 +438,111 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("run_id")
     s.add_argument("--brief", required=True)
     s.add_argument("--plan")
-    s = sub.add_parser("status")
+    for name in ("status", "plan", "reviews"):
+        sub.add_parser(name).add_argument("run_id")
+    sub.add_parser("models").add_argument("run_id", nargs="?")
+    s = sub.add_parser("context")
+    s.add_argument("target", nargs="+", metavar="ID | request ID")
+    s.add_argument("--task")
+    s.add_argument("--file")
+    s = sub.add_parser("memory")
+    s.add_argument("action", choices=("status", "proposals", "propose"))
     s.add_argument("run_id")
+    s.add_argument("--file")
+    s = sub.add_parser("ready")
+    s.add_argument("run_id")
+    s.add_argument("--task", required=True)
+    s = sub.add_parser("review")
+    s.add_argument("run_id")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--job")
+    s = sub.add_parser("respond")
+    s.add_argument("run_id")
+    s.add_argument("--file", required=True)
+    s = sub.add_parser("decide")
+    s.add_argument("run_id")
+    s.add_argument("--file")
+    s.add_argument("--scope", choices=("run", "project"), default="run")
+    s.add_argument("--question")
+    s.add_argument("--branch")
+    s.add_argument("--retry-commit", action="store_true")
+    s.add_argument("--decision")
+    s = sub.add_parser("resume")
+    s.add_argument("run_id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--restart", action="store_true")
+    g.add_argument("--check", action="store_true")
+    s = sub.add_parser("demo")
+    s.add_argument("--fake", action="store_true")
+    s.add_argument("--execution", choices=("claude_lead", "codex_lead"), default="claude_lead")
+    s.add_argument("--dir")
+    s = sub.add_parser("_run-job")
+    s.add_argument("run_id")
+    s.add_argument("job_id")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        p = Project(Path.cwd())
-        if args.cmd == "new":
-            out = new(p, args.topic, _read_input(args.request) if args.request else None)
-        elif args.cmd == "attach-request":
-            out = attach_request(p, args.run_id, _read_input(args.file))
-        elif args.cmd == "attach-answer":
-            out = attach_answer(p, args.run_id, args.question, _read_input(args.file))
-        elif args.cmd == "submit":
-            out = submit(p, args.run_id, args.brief, args.plan)
+        if args.cmd == "demo":
+            from .examples.demo import demo
+            if not args.fake:
+                raise MaestroError("only `demo --fake` is available", code="fake_required")
+            out = demo(args.execution, args.dir)
         else:
-            out = status(p, args.run_id)
+            out = _dispatch(Project(Path.cwd()), args)
     except MaestroError as e:
         print(json.dumps({"ok": False, "error": {"code": e.code, "message": str(e), **e.details}},
-                         ensure_ascii=False))
+                         ensure_ascii=False, default=str))
         return 1
-    print(json.dumps({"ok": True, **out}, ensure_ascii=False))
+    print(json.dumps({"ok": True, **out}, ensure_ascii=False, default=str))
     return 0
+
+
+def _dispatch(p: Project, args) -> dict:
+    c = args.cmd
+    if c == "new":
+        return new(p, args.topic, _read_input(args.request) if args.request else None)
+    if c == "attach-request":
+        return attach_request(p, args.run_id, _read_input(args.file))
+    if c == "attach-answer":
+        return attach_answer(p, args.run_id, args.question, _read_input(args.file))
+    if c == "submit":
+        return submit(p, args.run_id, args.brief, args.plan)
+    if c == "status":
+        return status(p, args.run_id)
+    if c == "plan":
+        return plan_cmd(p, args.run_id)
+    if c == "models":
+        return models_cmd(p, args.run_id)
+    if c == "context":
+        return context_cmd(p, args)
+    if c == "memory":
+        return memory_cmd(p, args.action, args.run_id, args.file)
+    if c == "ready":
+        return ready(p, args.run_id, args.task)
+    if c == "reviews":
+        return reviews_cmd(p, args.run_id)
+    if c == "review":
+        p.run(args.run_id)
+        if args.wait:
+            if not args.job:
+                raise MaestroError("--wait needs --job JOB", code="invalid_input")
+            return reviews.wait(p.root, p.conn, args.run_id, args.job)
+        return reviews.request_review(p.root, p.conn, args.run_id)
+    if c == "respond":
+        p.run(args.run_id)
+        return reviews.respond(p.root, p.conn, args.run_id, _json_input(args.file, "response"))
+    if c == "decide":
+        return decide(p, args)
+    if c == "resume":
+        p.run(args.run_id)
+        return reviews.resume(p.root, p.conn, args.run_id, restart=args.restart, check=args.check)
+    if c == "_run-job":
+        p.run(args.run_id)
+        return reviews.run_job(p.root, p.conn, args.run_id, args.job_id)
+    raise AssertionError(c)
 
 
 if __name__ == "__main__":

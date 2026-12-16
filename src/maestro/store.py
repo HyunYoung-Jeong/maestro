@@ -55,6 +55,77 @@ CREATE TABLE IF NOT EXISTS events (
   to_state TEXT,
   payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS candidates (
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  plan_version INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  candidate_id TEXT NOT NULL,
+  candidate_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  path TEXT NOT NULL,                 -- run-relative dir holding candidate.json + change.diff
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, plan_version, task_id, candidate_id)
+);
+CREATE TABLE IF NOT EXISTS validations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  candidate_id TEXT NOT NULL,
+  passed INTEGER NOT NULL,
+  results TEXT NOT NULL,              -- [{check, status: passed|failed|not_run, exit_code, ...}]
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_jobs (
+  job_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id),
+  brief_version INTEGER NOT NULL,
+  plan_version INTEGER NOT NULL,
+  candidate_id TEXT NOT NULL,
+  round INTEGER NOT NULL,
+  scope_id TEXT NOT NULL,
+  reviewer TEXT NOT NULL,
+  review_slot_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  role TEXT NOT NULL,
+  level TEXT NOT NULL,
+  packet_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued','running','done','failed','interrupted')),
+  pid INTEGER,
+  heartbeat_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  result_ref TEXT,
+  failure TEXT,
+  failure_detail TEXT,
+  poll_count INTEGER NOT NULL DEFAULT 0,
+  short_polls INTEGER NOT NULL DEFAULT 0,
+  created_ts REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (run_id, brief_version, plan_version, candidate_id, round, scope_id, reviewer,
+          review_slot_id, phase)
+);
+CREATE TABLE IF NOT EXISTS invocations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  method TEXT NOT NULL,               -- review | implement
+  role TEXT NOT NULL,
+  adapter TEXT NOT NULL,
+  ok INTEGER,                         -- NULL while the call is in flight (or was killed)
+  result TEXT,                        -- json of dataclasses.asdict(InvocationResult)
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS responses (
+  job_id TEXT NOT NULL REFERENCES review_jobs(job_id),
+  author TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  candidate_id TEXT NOT NULL,
+  stale INTEGER NOT NULL,             -- 1 = for an old candidate/round/plan: history only
+  doc TEXT NOT NULL,
+  doc_sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (job_id, author)
+);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -78,6 +149,8 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    from . import decisions, memory_bridge  # late: both import this module
+    conn.executescript(memory_bridge.SCHEMA + decisions.SCHEMA)
     return conn
 
 

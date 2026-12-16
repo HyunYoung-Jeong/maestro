@@ -1,0 +1,128 @@
+{
+  "request": "Add mean(xs) to calc/stats.py. It must return 0.0 for an empty list instead of failing.\n",
+  "files": {
+    ".gitignore": ".maestro/\n__pycache__/\n",
+    "README.md": "# maestro demo project\n\nA tiny Python package used by `flow demo --fake`.\n",
+    "calc/__init__.py": "",
+    "calc/stats.py": "\"\"\"Small statistics helpers.\"\"\"\n\n\ndef total(xs):\n    return sum(xs)\n",
+    "tests/__init__.py": "",
+    "tests/test_stats.py": "import unittest\n\nfrom calc.stats import total\n\n\nclass TotalTest(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2, 3]), 6)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+    "orchestration/models.yaml": "# Demo registry: model_id null = unconfigured, so only the fake adapters can run.\nschema_version: 1\nregistry:\n  opus: {adapter: claude, model_id: null}\n  astra: {adapter: codex, model_id: null}\nroles:\n  claude_lead: {model_ref: opus, effort: high, fallback: []}\n  claude_reviewer: {model_ref: opus, effort: high, fallback: []}\n  codex_lead: {model_ref: astra, effort: high, fallback: []}\n  codex_reviewer: {model_ref: astra, effort: high, fallback: []}\npolicy:\n  max_attempts_per_job: 2\n  allow_unverified_effort: false\n"
+  },
+  "brief": {
+    "schema_version": 2,
+    "run_id": "RUN",
+    "brief_version": 1,
+    "source": "request.md",
+    "context_ref": "context-v1.json",
+    "decision_refs": [],
+    "clarifications": [],
+    "goal": "Add mean(xs) to calc.stats.",
+    "acceptance": [
+      {
+        "id": "AC-1",
+        "basis": [],
+        "given": "a non-empty list",
+        "when": "mean(xs) is called",
+        "then": "it returns the arithmetic mean"
+      },
+      {
+        "id": "AC-2",
+        "basis": [],
+        "given": "an empty list",
+        "when": "mean([]) is called",
+        "then": "it returns 0.0 and does not raise"
+      }
+    ],
+    "constraints": [
+      "Keep total() unchanged."
+    ],
+    "delegated_decisions": [
+      "internal function layout"
+    ],
+    "open_questions": []
+  },
+  "plan": {
+    "schema_version": 3,
+    "run_id": "RUN",
+    "brief_version": 1,
+    "plan_version": 1,
+    "mode": "MODE",
+    "routing_ref": "routing-v1.json",
+    "memory_ref": "memory-snapshot-v1.json",
+    "review_policy_ref": "review-policy-v1.json",
+    "context_defaults": {
+      "lead": "L2"
+    },
+    "review_slots": [
+      {
+        "slot_id": "R-1",
+        "scope_id": "T-1",
+        "reviewer": "REVIEWER",
+        "mode": "independent",
+        "level": "L1",
+        "required": true,
+        "phases": [
+          "initial"
+        ]
+      }
+    ],
+    "specialist_jobs": [],
+    "reason": "Single small change: one lead, the other provider reviews.",
+    "contract_refs": [],
+    "tasks": [
+      {
+        "task_id": "T-1",
+        "owner": "LEAD",
+        "reviewer": "REVIEWER",
+        "controller": "headless",
+        "owned_paths": [
+          "calc/",
+          "tests/"
+        ],
+        "deliverable": "mean() with empty-list handling",
+        "criteria": [
+          "AC-1",
+          "AC-2"
+        ]
+      }
+    ],
+    "integration": {
+      "owner": "LEAD",
+      "owned_paths": [],
+      "checks": [
+        "unit"
+      ]
+    },
+    "budget": {
+      "max_review_rounds": 2,
+      "max_review_calls": 2
+    }
+  },
+  "lead_writes": [
+    {
+      "calc/stats.py": "\"\"\"Small statistics helpers.\"\"\"\n\n\ndef total(xs):\n    return sum(xs)\n\n\ndef mean(xs):\n    return total(xs) / len(xs)\n",
+      "tests/test_stats.py": "import unittest\n\nfrom calc.stats import mean, total\n\n\nclass TotalTest(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2, 3]), 6)\n\n    def test_mean(self):\n        self.assertEqual(mean([1, 2, 3]), 2)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    },
+    {
+      "calc/stats.py": "\"\"\"Small statistics helpers.\"\"\"\n\n\ndef total(xs):\n    return sum(xs)\n\n\ndef mean(xs):\n    if not xs:\n        return 0.0\n    return total(xs) / len(xs)\n",
+      "tests/test_stats.py": "import unittest\n\nfrom calc.stats import mean, total\n\n\nclass TotalTest(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2, 3]), 6)\n\n    def test_mean(self):\n        self.assertEqual(mean([1, 2, 3]), 2)\n\n    def test_mean_empty(self):\n        self.assertEqual(mean([]), 0.0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    }
+  ],
+  "review_findings": [
+    [
+      {
+        "id": "F-01",
+        "criterion": "AC-2",
+        "severity": "blocking",
+        "location": "calc/stats.py::mean",
+        "condition": "mean([])",
+        "expected": "returns 0.0",
+        "observed": "ZeroDivisionError",
+        "evidence": "mean divides by len(xs) without an empty-list guard",
+        "verify": "python -m unittest discover -s tests -t . (add a test for mean([]))"
+      }
+    ],
+    []
+  ]
+}

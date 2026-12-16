@@ -7,7 +7,9 @@ name = "maestro-runtime"
 version = "0.1.0"
 description = "Maestro multi-LLM orchestration runtime"
 requires-python = ">=3.11"
-dependencies = ["PyYAML", "fastjsonschema"]
+# The two memory packages live in this repo (packages/); install them from there for now:
+#   pip install -e . -e packages/memory-interface -e packages/semantic-memory
+dependencies = ["PyYAML", "fastjsonschema", "maestro-memory-interface", "maestro-semantic-memory"]
 
 [project.scripts]
 maestro = "maestro.cli:main"
@@ -17,6 +19,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 maestro = ["schemas/*.json"]
+"maestro.examples" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -64,6 +64,7 @@ def resolve_roles(doc: dict) -> dict:
             "model_id": entry["model_id"],
             "effort": spec["effort"],
             "fallback": spec.get("fallback") or [],
+            "effort_map": entry.get("effort_map"),
             # null model_id = configuration incomplete: real calls for this role are blocked.
             "status": "configured" if entry["model_id"] else "unconfigured",
         }

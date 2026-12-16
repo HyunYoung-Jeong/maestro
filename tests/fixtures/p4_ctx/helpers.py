@@ -39,6 +39,9 @@ def make_run(repo, *, request=b"Resume the run after a crash.\n", policy=True, e
     conn = store.connect(repo.root / ".maestro")
     conn.executescript(memory_bridge.SCHEMA)
     snap = memory_bridge.take_snapshot(conn, repo.root, run_id) if snapshot else None
+    if not snapshot:  # `flow new` now records one; simulate a run without a recorded snapshot
+        conn.execute("DELETE FROM artifacts WHERE run_id=? AND path='memory-snapshot-v1.json'", (run_id,))
+        (repo.root / ".maestro" / "runs" / run_id / "memory-snapshot-v1.json").unlink()
     brief = repo.json_file("brief-v2.json", run_id=run_id, decision_refs=[DEC])
     plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, **(plan_changes or {}))
     out = repo.flow("submit", run_id, "--brief", repo.save("brief.json", brief),
