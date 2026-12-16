@@ -33,3 +33,13 @@ Other efforts stay unconfigured until measured. These live in config (`models.ya
 | A, demo dir in the system temp dir | `done` in round 1; reviewed SHA = final SHA; lead added `mean()` + test; registered check passed on the frozen candidate | 2 | Claude $0.027 |
 | B (codex_lead → claude_reviewer) | `done` in round 1; reviewed SHA = final SHA | 2 | Claude $0.054; Codex unreported |
 Observed models: Claude reports `claude-sonnet-5-5`; Codex reports none (`unreported`). Known limit: Maestro working dirs must not be under `~/.claude/` when Claude is a lead.
+
+## Amendments after the P5 independent review (same day)
+- The adapter mode (`fake`/`real`) is pinned per run in `routing-vN.json` (`adapters_mode`) at the first submit; config or `MAESTRO_ADAPTERS` changes affect only new runs. The adapter is resolved once per invocation and stored on its row. `[review] max_real_calls` is still read from config at each check.
+- Roles are checked (under the pinned mode) before any lead state change and before `resume --restart` requeues anything.
+- An `effort_map` entry needs non-empty `flags` from the adapter's allowlist (`adapters.base.EFFORT_FLAGS`) or a `model_id`; anything else is `unconfigured` at config time.
+- Claude success requires `type=result`, `subtype=success`, `is_error=false`; anything else (even exit 0, e.g. `error_max_budget_usd`) is `aborted`. Codex accepts only the `final_answer` message of the last completed turn; commentary never counts.
+- New failure kinds `launch_failed` and `adapter_error`; any adapter exception still finishes the invocation row as failed.
+- The runtime commit stages only the scope-checked paths (literal pathspecs) and verifies the staged index before committing; a mismatch unstages and blocks.
+- `demo` exits 0 only for `done`, 2 for any other stop, 1 for errors.
+- After these fixes both real demos were re-run: A `done` in round 1 ($0.029), B `done` in round 1 ($0.031). Codex cost and model remain unreported.
