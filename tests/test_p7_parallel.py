@@ -84,6 +84,12 @@ def respond(repo, conn, run_id, job, statuses=None):
     return reviews.respond(repo.root, conn, run_id, doc)
 
 
+def record_of(repo, conn, run_id, integ):
+    run = store.get_run(conn, run_id)
+    return integration._record(conn, repo.root, run, integ,
+                               integration.checks_sha(repo.root, reviews.plan_of(conn, repo.root, run)))
+
+
 def state(conn, run_id):
     return store.get_run(conn, run_id)["state"]
 
@@ -125,7 +131,7 @@ def test_parallel_candidates_integrate_cross_review_and_finish_on_one_sha(repo, 
     assert (jobs["T-1"]["reviewer"], jobs["T-2"]["reviewer"]) == ("codex", "claude")   # each reviews the other
     assert {p for p in packet_paths(conn, repo, run_id, jobs["T-1"]) if p.startswith("candidate/files")} == \
         {"candidate/files/src/a/x.py"}                                                  # its scope of the result
-    rec = reviews._frozen_json(conn, repo.root, run_id, f"integration/v1/{out['candidate_id']}.json")
+    rec = record_of(repo, conn, run_id, out)
     assert rec["inputs"] == {"T-1": {"candidate_id": r1["candidate_id"], "candidate_sha": r1["candidate_sha"]},
                              "T-2": {"candidate_id": r2["candidate_id"], "candidate_sha": r2["candidate_sha"]}}
     assert rec["coverage"]["src/a/x.py"] == {"scope": "T-1", "author": "claude", "reviewers": ["codex"]}
@@ -188,7 +194,7 @@ def test_integrator_additions_need_the_counterpart_review_and_never_overwrite(re
     jobs = {j["scope_id"]: j for j in out["jobs"]}
     assert "candidate/files/tests/integration/test_glue.py" in packet_paths(conn, repo, run_id, jobs["T-1"])
     assert "candidate/files/tests/integration/test_glue.py" not in packet_paths(conn, repo, run_id, jobs["T-2"])
-    rec = reviews._frozen_json(conn, repo.root, run_id, f"integration/v1/{out['candidate_id']}.json")
+    rec = record_of(repo, conn, run_id, out)
     assert rec["coverage"]["tests/integration/test_glue.py"] == {"scope": "T-1", "author": "claude",
                                                                 "reviewers": ["codex"], "integrator_addition": True}
 

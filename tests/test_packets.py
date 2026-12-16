@@ -133,6 +133,7 @@ def test_diff_touching_secret_file_blocks(repo, tmp_path):
     run_id, conn, _ = make_run(repo)
     cand = make_candidate(tmp_path)
     cand["diff"] += "diff --git a/.env.local b/.env.local\n+++ b/.env.local\n+X=1\n"
+    cand["paths"].append(".env.local")
     out = build(repo, conn, run_id, "L1", candidate=cand)
     assert out["code"] == "secret_detected" and out["secrets"][0]["path"] == ".env.local"
 

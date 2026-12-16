@@ -40,7 +40,7 @@ def test_profile_denies_project_run_dir_and_packets_but_reads_its_own(tmp_path, 
     assert f'(deny file-read* file-write* (subpath "{real_proj}"))' in lines
     assert f'(deny file-read* file-write* (subpath "{real_proj}/.maestro/runs/r"))' in lines
     packet_rule = next(line for line in lines if "regex" in line)
-    assert packet_rule.startswith("(deny file-read* file-write* (regex #\"^") and sandbox.PACKET_PREFIX in packet_rule
+    assert packet_rule == f'(deny file-read* file-write* (regex #"/{sandbox.PACKET_PREFIX}"))'
     assert lines.index(packet_rule) < len(lines) - 1                                  # before the own-packet allow
     assert lines[-1] == f'(allow file-read* (subpath "{real_own}"))'                 # later rules win
     assert "(deny file-write*)" not in lines                                          # claude: writes default
@@ -54,9 +54,9 @@ def test_codex_profile_denies_every_write_but_its_home(tmp_path, packets):
             '(literal "/dev/tty") (regex #"^/dev/fd/"))') in text
 
 
-def test_packet_dir_regex_is_escaped():
+def test_packet_dir_regex_matches_the_prefix_as_a_path_component_anywhere():
     text = sandbox.profile(sandbox.Spec(deny=(), packet="/tmp/a.b+c/maestro-packet-x"))
-    assert '(regex #"^/private/tmp/a\\.b\\+c/maestro-packet-")' in text
+    assert '(regex #"/maestro-packet-")' in text
 
 
 @pytest.mark.parametrize("bad", ['/tmp/a"b', "/tmp/a\\b", "/tmp/a\nb"])

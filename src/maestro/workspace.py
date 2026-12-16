@@ -7,7 +7,7 @@ claim. File names are data: spaces, unicode and leading dashes pass through unto
 from __future__ import annotations
 
 import re
-import unicodedata
+import subprocess
 from pathlib import Path
 
 from . import MaestroError
@@ -31,20 +31,16 @@ def _covers(path: str, owned_paths, form) -> bool:
     return any(path == o or (o.endswith("/") and path.startswith(o)) for o in map(form, owned_paths))
 
 
-def _nfc(p: str) -> str:
-    return unicodedata.normalize("NFC", p)
-
-
 def in_scope(path: str, owned_paths) -> bool:
-    """`path` is a changed file. Owned entries are files or directories ending in '/'.
-    Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`. Exact match
-    after Unicode NFC only: case folding never widens what a task may write."""
-    return _covers(path, owned_paths, _nfc)
+    """`path` is a changed file (as git reports it). Owned entries are files or directories ending
+    in '/'. Same boundary as spec._overlap: `tests/` covers `tests/x`, never `tests_old/x`. Exact
+    match only: neither Unicode normalisation nor case folding widens what a task may write."""
+    return _covers(path, owned_paths, str)
 
 
 def case_collision(path: str, owned_paths) -> bool:
-    """`path` is not in scope but matches an owned entry once case is folded (on a case-insensitive
-    filesystem it would overwrite the owned file): reported on the violation, never allowed."""
+    """`path` is not in scope but matches an owned entry once normalised (NFC) or case-folded (on
+    such a filesystem it would overwrite the owned file): reported on the violation, never allowed."""
     return not in_scope(path, owned_paths) and _covers(path, owned_paths, norm_path)
 
 
@@ -85,7 +81,16 @@ def create_worktree(repo: Path, run_id: str, task_id: str, base_sha: str) -> dic
                 raise MaestroError(f"{path} is checked out on {wt.get('branch') or 'a detached HEAD'}",
                                    code="worktree_mismatch", path=str(path))
             return {**info, "path": str(path)}
-    git(repo, "worktree", "add", "-q", "-b", branch, "--", str(path), base_sha)
+    git(repo, "worktree", "prune")  # a worktree dir deleted by hand keeps its branch checked out otherwise
+    tip = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}"],
+                         capture_output=True, text=True).stdout.strip()
+    if not tip:
+        git(repo, "worktree", "add", "-q", "-b", branch, "--", str(path), base_sha)
+    elif subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", base_sha, tip]).returncode == 0:
+        git(repo, "worktree", "add", "-q", "--", str(path), branch)  # recreated on its branch: the work stays
+    else:
+        raise MaestroError(f"branch {branch} exists but does not start at {base_sha}", code="worktree_mismatch",
+                           path=str(path), branch_tip=tip)
     return {**info, "path": str(path)}
 
 

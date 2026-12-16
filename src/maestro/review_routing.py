@@ -124,16 +124,25 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     an explicit key may override a merged one, as in YAML."""
 
     def construct_mapping(self, node, deep=False):
-        keys = []
-        explicit = [k for k, _ in node.value if k.tag != "tag:yaml.org,2002:merge"]
         if isinstance(node, yaml.MappingNode):
+            self._unique(node)
             self.flatten_mapping(node)
-        for key_node in explicit:
+        return super().construct_mapping(node, deep)
+
+    def _unique(self, node) -> None:
+        """Explicit keys of `node` and, recursively, of every merge source (inline ones are never
+        constructed as mappings of their own, so they are checked here)."""
+        keys = []
+        for key_node, value in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                for src in value.value if isinstance(value, yaml.SequenceNode) else [value]:
+                    if isinstance(src, yaml.MappingNode):
+                        self._unique(src)
+                continue
             key = self.construct_object(key_node, deep=True)
             if key in keys:
                 raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
             keys.append(key)
-        return super().construct_mapping(node, deep)
 
 
 FLOOR = {"mode": "independent", "phases": ["initial"]}   # spec 2.5: always required, per task

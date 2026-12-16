@@ -18,7 +18,6 @@ have no implementation: real reviewers there need `[review] isolation = "packet_
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -31,7 +30,6 @@ PACKET_PREFIX = "maestro-packet-"
 OS_LABEL = "os_seatbelt (reads outside the packet denied)"
 PACKET_LABEL = "packet_only (filesystem not OS-isolated)"
 PROFILE_FILE = "sandbox.sb"
-_ERE_SPECIAL = re.compile(r"([.\[\]()*+?{}|^$\\])")
 
 
 class Unavailable(Exception):
@@ -68,10 +66,9 @@ def profile(spec: Spec, write_only: list | None = None, io_files: list | None = 
     """The SBPL text for one reviewer attempt. `write_only` (Codex): deny every write except
     these subpaths and the tty/null/fd devices. `io_files`: the attempt's stdout/stderr files."""
     packet = _real(spec.packet)
-    packets_dir = _ERE_SPECIAL.sub(r"\\\1", os.path.dirname(packet))
     lines = ["(version 1)", "(allow default)"]
     lines += [f"(deny file-read* file-write* (subpath {_lit(p)}))" for p in spec.deny]
-    lines.append(f'(deny file-read* file-write* (regex #"^{packets_dir}/{PACKET_PREFIX}"))')  # every packet
+    lines.append(f'(deny file-read* file-write* (regex #"/{PACKET_PREFIX}"))')  # every packet, wherever it lives
     if write_only is not None:
         allowed = " ".join(f"(subpath {_lit(p)})" for p in write_only)
         lines += ["(deny file-write*)",

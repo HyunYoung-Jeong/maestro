@@ -30,15 +30,18 @@ import time
 import tomllib
 import uuid
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
 from . import MaestroError
 from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
+from .adapters import base as adapter_base
 from .adapters.base import kill_attempt_groups, new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
 from . import model_registry as mr
 from .context import git
+from .runs import TERMINAL
 from .spec import SINGLE_LEAD_MODES
 
 FLOW = "./dev/flow"
@@ -411,10 +414,10 @@ def _materialized(pk: dict, j) -> Path:
     return dest
 
 
-def _sweep_packets(conn, run_id: str) -> None:
+def _sweep_packets(conn, run_id: str, live=("queued", "running")) -> None:
     """Remove packet dirs left by killed workers of this run's jobs that are not live now."""
-    for (job_id,) in conn.execute("SELECT job_id FROM review_jobs WHERE run_id=? AND state NOT IN ('queued','running')",
-                                  (run_id,)):
+    for (job_id,) in conn.execute(f"SELECT job_id FROM review_jobs WHERE run_id=? AND state NOT IN"
+                                  f" ({','.join('?' * len(live))})", (run_id, *live)):
         for d in Path(tempfile.gettempdir()).glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
             shutil.rmtree(d, ignore_errors=True)
 
@@ -425,6 +428,11 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
         j = job(conn, run_id, job_id)
         if j["state"] != "queued":
             return {"job_id": job_id, "state": j["state"], "skipped": True}
+        if why := _job_stale(conn, run_id, j):  # never invoke for a cancelled/done run or an old plan/round
+            conn.execute("UPDATE review_jobs SET state='failed', failure=?, failure_detail=?, updated_at=?"
+                         " WHERE job_id=?", (why[0], why[1], store.now(), job_id))
+            store.append_event(conn, run_id, "review_job_failed", {"job_id": job_id, "failure": why[0]})
+            return {"job_id": job_id, "state": "failed", "failure": why[0]}
         conn.execute("UPDATE review_jobs SET state='running', pid=?, heartbeat_at=?, attempts=attempts+1,"
                      " updated_at=? WHERE job_id=?", (os.getpid(), store.now(), store.now(), job_id))
         store.append_event(conn, run_id, "review_job_started", {"job_id": job_id, "pid": os.getpid(),
@@ -440,42 +448,64 @@ def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
         raise
 
 
+def _job_stale(conn, run_id: str, j) -> tuple[str, str] | None:
+    """Inside tx: why a queued job must not run now, or None."""
+    run = store.get_run(conn, run_id)
+    if run["state"] in TERMINAL:
+        return "run_" + run["state"], f"the run is {run['state']}"
+    cur = round_jobs(conn, run_id, j["plan_version"])
+    if run["plan_version"] != j["plan_version"] or not cur or cur[0]["round"] != j["round"]:
+        return "superseded", f"plan v{run['plan_version']} round {cur[0]['round'] if cur else None} replaced it"
+    return None
+
+
+def _created_spec(conn, run_id: str, j) -> dict:
+    """The spec frozen on the job row, which must be the one sealed in its creation event and
+    must still describe the row (role, reviewer) and an independent reviewer."""
+    sealed = _created_record(conn, run_id, j["job_id"]) or {}
+    spec = json.loads(j["spec"]) if j["spec"] else None
+    if spec is None or sealed.get("spec") != spec or (spec["role"], spec["reviewer"]) != (j["role"], j["reviewer"]) \
+            or spec["role"] != f"{spec['reviewer']}_reviewer" or spec["reviewer"] == spec["owner"]:
+        raise MaestroError(f"job {j['job_id']} no longer matches the role/reviewer it was created with",
+                           code="artifact_mismatch", job_id=j["job_id"])
+    return spec
+
+
 def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
     # a queued job may start long after scheduling: its plan's frozen policy must still be intact
     plan = _frozen_json(conn, root, run_id, f"plan-v{j['plan_version']}.json")
     _frozen_json(conn, root, run_id, plan["review_policy_ref"])
-    if (bound := _created_packet(conn, run_id, j["job_id"])) != j["packet_id"]:
+    spec = _created_spec(conn, run_id, j)
+    if (bound := (_created_record(conn, run_id, j["job_id"]) or {}).get("packet_id")) != j["packet_id"]:
         raise MaestroError(f"job {j['job_id']} points at packet {j['packet_id']}, not the packet {bound} it was "
                            "created with", code="artifact_mismatch", job_id=j["job_id"])
     pk = packets.load_packet(conn, root, run_id, j["packet_id"])
     packet_dir = _materialized(pk, j)
     try:
-        return _run_in_packet(root, conn, run_id, j, pk, packet_dir)
+        return _run_in_packet(root, conn, run_id, j, spec, pk, packet_dir)
     finally:
         shutil.rmtree(packet_dir, ignore_errors=True)
 
 
-def _created_packet(conn, run_id: str, job_id: str) -> str | None:
-    """The packet a job was created with, from the append-only event that inserted it."""
+def _created_record(conn, run_id: str, job_id: str) -> dict | None:
+    """The job's record in the append-only event that inserted it (packet, spec)."""
     for (payload,) in conn.execute("SELECT payload FROM events WHERE run_id=? AND type IN"
                                    " ('validation_passed','review_phase_started')", (run_id,)):
         doc = json.loads(payload)
         for rec in doc.get("isolation") or doc.get("jobs") or []:
             if isinstance(rec, dict) and rec.get("job_id") == job_id:
-                return rec.get("packet_id")
+                return rec
     return None
 
 
-def _run_in_packet(root: Path, conn, run_id: str, j, pk: dict, packet_dir: Path) -> dict:
+def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packet_dir: Path) -> dict:
     job_id = j["job_id"]
-    run = store.get_run(conn, run_id)
-    cfg = role_cfg(conn, root, run, j["role"])
+    cfg, name = spec["role_cfg"], spec["adapter"]
     initial = j["phase"] == "initial"
     prompt = prompts.reviewer(pk) if initial else prompts.phase_reviewer(pk, j["phase"])
     schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
-        name = _adapter_name(conn, root, run, j["role"])
-        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", j["role"], name,
+        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", spec["role"], name,
                                                   real_cap(conn, root, run_id))
     except MaestroError as e:
         if e.code != "real_call_cap":
@@ -490,7 +520,7 @@ def _run_in_packet(root: Path, conn, run_id: str, j, pk: dict, packet_dir: Path)
         return {"job_id": job_id, "state": "failed", "failure": "real_call_cap"}
     # OS isolation: the CLI may not read the project (worktrees, .maestro), the run dir or any other packet
     iso = {"sandbox": sandbox.Spec(deny=(str(root), str(_run_dir(root, run_id))), packet=str(packet_dir))} \
-        if name != FakeAdapter.name and _isolation(conn, root, run_id, j["plan_version"]) == "os" else {}
+        if name != FakeAdapter.name and spec["isolation"] == "os" else {}
     res = _invoke(root, name, cfg, "review", n, job_id, attempt_id, packet_dir,
                   lambda a: a.review(packet_dir, schema, cfg, _budget(root), prompt=prompt,
                                      out_dir=_job_dir(root, j) / "attempts", job_id=job_id,
@@ -600,7 +630,8 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     row = conn.execute("SELECT path FROM candidates WHERE run_id=? AND plan_version=? AND candidate_id=?",
                        (run_id, versions[0], jobs[0]["candidate_id"])).fetchone()
     cand = _frozen_json(conn, root, run_id, f"{row['path']}/candidate.json")
-    val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
+    val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT NULL"
+                       " ORDER BY id DESC LIMIT 1",
                        (run_id, cand["candidate_id"])).fetchone()
     evidence = {"checks.json": json.dumps(json.loads(val[0]) if val else [], indent=2) + "\n"}
     tree = _checkout(root, run_id, cand)
@@ -622,7 +653,7 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     with store.tx(conn):
         if not _phase_current(conn, root, run_id, versions, round_, plan, phase, cand, sealed):
             return []  # changed meanwhile, or another worker already started this phase
-        inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], round_, specs)
+        inserted = _insert_jobs(conn, root, run_id, plan, versions, cand["candidate_id"], round_, specs)
         if inserted:
             store.append_event(conn, run_id, "review_phase_started",
                                {"round": round_, "phase": phase, "sealed": sealed, "jobs": inserted,
@@ -663,7 +694,11 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
     if paths is None:
         row = conn.execute("SELECT path FROM candidates WHERE run_id=? AND plan_version=? AND candidate_id=?",
                            (run["run_id"], plan["plan_version"], cand["candidate_id"])).fetchone()
-        diff = (_run_dir(root, run["run_id"]) / row["path"] / "change.diff").read_bytes().decode("utf-8", "replace")
+        data = store.read_frozen(conn, run["run_id"], _run_dir(root, run["run_id"]), f"{row['path']}/change.diff")
+        if data is None:  # the frozen bytes or nothing: a replaced diff never reaches a reviewer
+            raise MaestroError(f"{row['path']}/change.diff is missing or does not match its recorded hash",
+                               code="artifact_missing", path=f"{row['path']}/change.diff")
+        diff = data.decode("utf-8", "replace")
     else:
         diff = git(tree, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", cand["base_sha"],
                    cand["candidate_sha"], "--", *sorted({f":(literal){c['path']}" for c in changes})) if changes else ""
@@ -674,26 +709,44 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
                               role=f"reviewer:{slot['slot_id']}:{phase}", level=level, destination=slot["reviewer"],
                               memory=mem, prior_reviews=reviews_seen,
                               candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff, "files": files,
+                                         "paths": sorted({c["path"] for c in changes}),
                                          "claims": None, "evidence": evidence})
     if pk["status"] == "ready":
         review_routing.check_isolation(pk, phase, prior)
     return pk, level, role, hashes
 
 
-def _insert_jobs(conn, run_id: str, versions: tuple, candidate_id: str, round_: int, specs) -> list[dict]:
+def _job_spec(conn, root: Path, run_id: str, plan: dict, s: dict, role: str) -> dict:
+    """What a job runs as, frozen at its creation: the worker uses only this (never the current
+    routing or a mutable row field), and judges independence from it."""
+    routing = _frozen_json(conn, root, run_id, f"routing-v{plan['plan_version']}.json")
+    if role not in routing["roles"]:
+        raise MaestroError(f"role {role!r} is not in the frozen routing", code="invalid_models", role=role)
+    owner = next(t["owner"] for t in plan["tasks"] if t["task_id"] == s["scope_id"])
+    fake = routing.get("adapters_mode") != "real"
+    return {"role": role, "reviewer": s["reviewer"], "owner": owner,
+            "adapter": FakeAdapter.name if fake else routing["roles"][role]["adapter"],
+            "role_cfg": {**routing["roles"][role], "role": role},
+            "isolation": _isolation(conn, root, run_id, plan["plan_version"])}
+
+
+def _insert_jobs(conn, root: Path, run_id: str, plan: dict, versions: tuple, candidate_id: str, round_: int,
+                 specs) -> list[dict]:
     """Inside tx: one job per (slot, phase), at most once (the table's unique key). Returns the
-    inserted jobs with their isolation record (packet, level, review records seen)."""
+    inserted jobs with their isolation record (packet, level, review records seen, frozen spec)."""
     ts, now, out = time.time(), store.now(), []
     for s, phase, level, role, packet_id, seen in specs:
         job_id = "j-" + uuid.uuid4().hex[:12]
+        spec = _job_spec(conn, root, run_id, plan, s, role)
         cur = conn.execute("INSERT OR IGNORE INTO review_jobs (job_id, run_id, brief_version, plan_version, candidate_id,"
-                           " round, scope_id, reviewer, review_slot_id, phase, role, level, packet_id, state, created_ts,"
-                           " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
+                           " round, scope_id, reviewer, review_slot_id, phase, role, level, packet_id, spec, state,"
+                           " created_ts, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
                            (job_id, run_id, versions[1], versions[0], candidate_id, round_, s["scope_id"],
-                            s["reviewer"], s["slot_id"], phase, role, level, packet_id, ts, now, now))
+                            s["reviewer"], s["slot_id"], phase, role, level, packet_id, canonical_json(spec).decode(),
+                            ts, now, now))
         if cur.rowcount:
             out.append({"job_id": job_id, "slot_id": s["slot_id"], "scope_id": s["scope_id"], "phase": phase,
-                        "level": level, "packet_id": packet_id, "reviews_seen": seen})
+                        "level": level, "packet_id": packet_id, "reviews_seen": seen, "spec": spec})
     return out
 
 
@@ -845,12 +898,53 @@ def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, g
     """Checks, budget and the initial jobs. Every transaction that schedules or parks the run
     re-checks that `cand` is still current (`_pinned` with cand and guard)."""
     run_id = run["run_id"]
+    if checks_cfg is None:
+        from . import integration  # late: integration imports this module
+        checks_cfg, _ = integration.checks_snapshot(root, plan)
+    ck = sha256(canonical_json(checks_cfg))
+    with store.tx(conn):  # one validation of a candidate at a time: a concurrent request waits for its result
+        _pinned(conn, run_id, versions)
+        busy = conn.execute("SELECT pid FROM validations WHERE run_id=? AND candidate_id=? AND pid IS NOT NULL",
+                            (run_id, cand["candidate_id"])).fetchall()
+        if any(_alive(r["pid"]) for r in busy):  # its checks and scheduling run until it releases the claim
+            return {"run_id": run_id, "state": "validating", "job_id": None, "candidate_id": cand["candidate_id"],
+                    "validation": "in_progress", "next_command": f"{FLOW} review {run_id}"}
+        _release(conn, run_id, cand["candidate_id"])  # claims of killed validations
+        claim = conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at, pid,"
+                             " checks_sha256) VALUES (?,?,NULL,'[]',?,?,?)",
+                             (run_id, cand["candidate_id"], store.now(), os.getpid(), ck)).lastrowid
+    try:
+        return _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks_cfg, claim)
+    finally:
+        with store.tx(conn):  # an unfinished claim (an error, a conflict) never blocks the next request
+            _release(conn, run_id, cand["candidate_id"], claim)
+
+
+def _release(conn, run_id: str, candidate_id: str, claim: int | None = None) -> None:
+    """Inside tx: end validation claims (one, or all of the candidate): results stay, unfinished rows go."""
+    where, args = ("id=?", (claim,)) if claim else ("run_id=? AND candidate_id=?", (run_id, candidate_id))
+    conn.execute(f"DELETE FROM validations WHERE {where} AND passed IS NULL", args)
+    conn.execute(f"UPDATE validations SET pid=NULL WHERE {where}", args)
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, TypeError):
+        return pid is not None
+    return True
+
+
+def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks_cfg, claim) -> dict:
+    run_id = run["run_id"]
     checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
     passed = all(c["status"] == "passed" for c in checks)
     with store.tx(conn):
         _pinned(conn, run_id, versions)
-        conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at) VALUES (?,?,?,?,?)",
-                     (run_id, cand["candidate_id"], int(passed), json.dumps(checks), store.now()))
+        conn.execute("UPDATE validations SET passed=?, results=?, created_at=? WHERE id=?",
+                     (int(passed), json.dumps(checks), store.now(), claim))
         store.append_event(conn, run_id, "validation_recorded",
                            {"candidate_id": cand["candidate_id"], "passed": passed,
                             "checks": [{k: c.get(k) for k in ("check", "status", "exit_code", "reason")}
@@ -885,7 +979,7 @@ def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, g
         if _used(conn, run_id, versions[0]) != (rounds_used, calls_used):  # the round and budget, now
             raise MaestroError("another review round ran meanwhile; this request is superseded, retry",
                                code="version_conflict", round=rounds_used + 1)
-        inserted = _insert_jobs(conn, run_id, versions, cand["candidate_id"], rounds_used + 1, specs)
+        inserted = _insert_jobs(conn, root, run_id, plan, versions, cand["candidate_id"], rounds_used + 1, specs)
         jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
                                {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
@@ -1025,7 +1119,10 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     info = {"round": round_, "statuses": statuses}
     latest = latest_candidate(conn, run_id, run["plan_version"], review_task(plan))
     from . import integration, questions  # late: they import this module
-    stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" else []
+    val = conn.execute("SELECT passed, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=? AND passed"
+                       " IS NOT NULL ORDER BY id DESC LIMIT 1", (run_id, latest["candidate_id"])).fetchone()
+    stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" \
+        else _lead_problems(root, run, plan, latest, val)
     if stale and not statuses:  # the reviewed integration is no longer what the worktrees hold
         statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if "needs_user" in statuses and not decided:
@@ -1036,14 +1133,32 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
-        val = conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
-                           (run_id, latest["candidate_id"])).fetchone()
         blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
         if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
                 and not questions.open_blockers(conn, run_id):  # every open question first
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
+
+
+def _lead_problems(root: Path, run, plan, latest, val) -> list[dict]:
+    """A/B: why the reviewed candidate is no longer what completes ([] if it is): validated under
+    the current checks config; the lead branch tip and worktree HEAD are exactly it, clean."""
+    from . import integration  # late: integration imports this module
+    problems, ck = [], integration.checks_sha(root, plan)
+    if val is None or val["checks_sha256"] != ck:
+        problems.append({"reason": "checks_changed", "validated_under": val and val["checks_sha256"], "current": ck})
+    tid = lead_task(plan)["task_id"]
+    state = integration._wt_state(integration._wt(root, run["run_id"], tid))
+    tip = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q",
+                          f"refs/heads/maestro/{run['run_id']}/{tid}^{{commit}}"], capture_output=True, text=True)
+    if state is None:
+        problems.append({"task_id": tid, "reason": "worktree_missing"})
+    elif tip.stdout.strip() != latest["candidate_sha"] or state[0] != latest["candidate_sha"] or state[1]:
+        problems.append({"task_id": tid, "reason": "lead_changed", "reviewed_sha": latest["candidate_sha"],
+                         "branch_tip": tip.stdout.strip() or None, "head": state[0],
+                         "uncommitted": sorted({c["path"] for c in state[1]})})
+    return problems
 
 
 # --- decisions (run scope) and resume -----------------------------------------------------------
@@ -1092,6 +1207,8 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
                 _maybe_stored(conn, root, run_id, cur[0])
             advance(root, conn, run_id, run["plan_version"], cur[0]["round"])
     requeued = []
+    if restart:  # packets a killed worker left, of every finished job (done and superseded ones too);
+        _sweep_packets(conn, run_id, live=("queued", "running", "interrupted"))  # interrupted: once its CLI is gone
     with store.tx(conn):
         run = store.get_run(conn, run_id)
         jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
@@ -1115,8 +1232,8 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
         else:
             _check_roles(conn, root, run, sorted({j["role"] for j in stuck}))  # under the pinned mode
             for j in stuck:  # a CLI left running by a killed worker never overlaps the rerun
-                kill_attempt_groups(_job_dir(root, j) / "attempts")
-            _sweep_packets(conn, run_id)
+                _settle_attempts(conn, root, j)
+            _sweep_packets(conn, run_id)  # the stuck jobs' too, now that their CLIs are gone
             for j in stuck:
                 cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
                                    " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
@@ -1133,6 +1250,30 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
         spawn(root, conn, run_id, job_id)
     return {**out, "state": "reviewing", "resumed": requeued,
             "next_command": f"{FLOW} review {run_id} --wait --job {stuck[0]['job_id']}"}
+
+
+LAUNCH_GRACE_S = 120  # how long a spawned attempt may take to record its process group
+
+
+def _settle_attempts(conn, root: Path, j) -> None:
+    """Inside tx (restart): every unfinished real attempt of the job must be provably gone. A
+    recorded group is killed (its leader start time verified); an attempt without a record may
+    still be starting, so it is unknown (no rerun) until LAUNCH_GRACE_S passed since it began."""
+    attempts = _job_dir(root, j) / "attempts"
+    rows = conn.execute("SELECT id, attempt_id, created_at FROM invocations WHERE job_id=? AND ok IS NULL"
+                        " AND adapter!=?", (j["job_id"], FakeAdapter.name)).fetchall()
+    for r in rows:
+        age = time.time() - datetime.fromisoformat(r["created_at"]).timestamp()
+        if adapter_base.record_state(attempts / r["attempt_id"] / adapter_base.PGID_FILE) == "missing" \
+                and age < LAUNCH_GRACE_S:
+            raise MaestroError(f"attempt {r['attempt_id']} of {j['job_id']} may still be starting (no process "
+                               f"group record yet); retry in {int(LAUNCH_GRACE_S - age) + 1}s",
+                               code="attempt_state_unknown", job_id=j["job_id"], attempt_id=r["attempt_id"])
+    kill_attempt_groups(attempts)
+    for r in rows:
+        conn.execute("UPDATE invocations SET ok=0, result=? WHERE id=?",
+                     (json.dumps({"failure": "abandoned", "failure_detail": "worker gone; settled on restart"}),
+                      r["id"]))
 
 
 def next_command(conn, run_id: str) -> str | None:

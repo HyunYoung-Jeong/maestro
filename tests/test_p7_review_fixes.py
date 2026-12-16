@@ -332,7 +332,7 @@ def test_23_a_new_plan_version_reuses_the_same_integrated_commit(repo, spawned):
         ready(repo, conn, run_id, t)
     out = reviews.request_review(repo.root, conn, run_id)
     assert out["state"] == "reviewing" and out["candidate_id"] == first["candidate_id"]
-    assert (run_dir(repo, run_id) / f"integration/v2/{out['candidate_id']}.json").is_file()
+    assert len(list((run_dir(repo, run_id) / f"integration/v2/{out['candidate_id']}").glob("*.json"))) == 1
 
 
 # test_25 (staging after the index check) moved to test_p7_verify_fixes.test_v25_*: commits now use a
@@ -400,11 +400,8 @@ def test_14_case_and_unicode_aliases_overlap(repo, a, b):
     out = repo.flow("submit", run_id, "--brief", repo.save("b.json", repo.json_file("brief-v2.json", run_id=run_id)),
                     "--plan", repo.save("p.json", plan))["error"]
     assert out["code"] == "invalid_plan" and "overlap" in out["message"]
-    # write scope: an NFC alias is the same path; a case variant is a refused collision (P7 verify)
-    if a.casefold() == a:
-        assert workspace.in_scope(b + "x.py", [a])
-    else:
-        assert not workspace.in_scope(b + "x.py", [a]) and workspace.case_collision(b + "x.py", [a])
+    # write scope: exact paths only; an NFC or case variant is a refused collision (P7 final, L1)
+    assert not workspace.in_scope(b + "x.py", [a]) and workspace.case_collision(b + "x.py", [a])
 
 
 def test_14_policy_rules_match_case_aliases(repo):
@@ -574,7 +571,8 @@ def test_22_restart_kills_the_cli_group_a_killed_worker_left(repo, spawned):
     orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     attempt = reviews._job_dir(repo.root, reviews.job(conn, run_id, job_id)) / "attempts" / "A-dead"
     attempt.mkdir(parents=True)
-    adapter_base._write_group_record(attempt / PGID_FILE, orphan.pid, "A-dead")  # pgid + leader start time
+    (attempt / PGID_FILE).write_text(json.dumps({"pgid": orphan.pid, "attempt_id": "A-dead",
+                                                 "leader_start": adapter_base._start_time(orphan.pid)}))
     conn.execute("UPDATE review_jobs SET state='interrupted' WHERE job_id=?", (job_id,))
     out = reviews.resume(repo.root, conn, run_id, restart=True)
     assert out["resumed"] == [job_id]

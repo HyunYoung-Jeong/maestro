@@ -225,8 +225,10 @@ def test_v12_a_merged_held_commit_stays_held_after_the_worker_branch_is_reset(re
     commit_in(w1, "src/a/x.py", "outside W-1\n")
     bad = git(w1, "rev-parse", "HEAD").strip()
     git(wt(repo, run_id, "T-1"), "merge", "-q", "--no-edit", bad)
+    with pytest.raises(MaestroError):
+        ready(repo, conn, run_id, "T-1")                               # observed: W-1's tip is recorded
     git(w1, "reset", "-q", "--hard", d["worker_base_sha"])            # the evidence leaves the worker branch
-    with pytest.raises(MaestroError) as e:
+    with pytest.raises(MaestroError) as e:                             # ...but not the DB (no reflog needed)
         ready(repo, conn, run_id, "T-1")
     assert e.value.code == "delegation_held" and bad in json.dumps(e.value.details)
 
@@ -307,32 +309,13 @@ def test_v16_a_directory_swapped_for_a_symlink_after_checking_cannot_escape(tmp_
 
 # --- 22, new base.py:220: process groups ----------------------------------------------------------
 
-def test_v22_a_failed_group_record_kills_the_cli_and_fails_the_attempt(tmp_path, monkeypatch):
-    real_write, real_popen, started = Path.write_text, subprocess.Popen, []
-
-    def write_text(self, *a, **kw):
-        if "pgid" in self.name:
-            raise OSError("disk full")
-        return real_write(self, *a, **kw)
-
-    def popen(*a, **kw):
-        started.append(real_popen(*a, **kw))
-        return started[-1]
-
-    monkeypatch.setattr(Path, "write_text", write_text)
-    monkeypatch.setattr(adapter_base.subprocess, "Popen", popen)
+def test_v22_a_failed_group_record_means_the_cli_never_starts(tmp_path):
+    (tmp_path / "out" / "A-1" / (adapter_base.PGID_FILE + ".tmp")).mkdir(parents=True)  # the record cannot be written
+    ran = tmp_path / "ran"
     res = new_result("x", {"role": "r"}, "j", "A-1", tmp_path)
-    try:
-        run_cli(res, sys.executable, ["-c", "import time; time.sleep(30)", "P"], "P", 2, tmp_path, {}, 60,
-                tmp_path / "out")
-    except OSError:
-        pass
-    proc = started[0]
-    alive = proc.poll() is None
-    if alive:
-        proc.kill()
-        proc.wait()
-    assert not alive and res.failure == "launch_failed"
+    run_cli(res, sys.executable, ["-c", f"open({str(ran)!r}, 'w').write('x')", "P"], "P", 2, tmp_path, {}, 60,
+            tmp_path / "out")
+    assert res.failure == "launch_failed" and "record" in res.failure_detail and not ran.exists()
 
 
 def test_v220_a_stale_group_record_never_kills_an_unrelated_group(tmp_path):

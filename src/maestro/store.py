@@ -71,9 +71,11 @@ CREATE TABLE IF NOT EXISTS validations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   candidate_id TEXT NOT NULL,
-  passed INTEGER NOT NULL,
+  passed INTEGER,                     -- NULL while a validation runs (its claim: pid)
   results TEXT NOT NULL,              -- [{check, status: passed|failed|not_run, exit_code, ...}]
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  pid INTEGER,
+  checks_sha256 TEXT                  -- the check config the results came from
 );
 CREATE TABLE IF NOT EXISTS review_jobs (
   job_id TEXT PRIMARY KEY,
@@ -89,6 +91,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
   role TEXT NOT NULL,
   level TEXT NOT NULL,
   packet_id TEXT NOT NULL,
+  spec TEXT,                          -- json frozen at creation: role, reviewer, owner, adapter, role_cfg, isolation
   state TEXT NOT NULL CHECK (state IN ('queued','running','done','failed','interrupted')),
   pid INTEGER,
   heartbeat_at TEXT,

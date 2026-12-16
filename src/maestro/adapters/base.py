@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -180,23 +181,16 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
     pgid_file = out / PGID_FILE
     t0 = time.monotonic()
     with open(res.stdout_path, "wb") as so, open(res.stderr_path, "wb") as se:
+        # The launcher (a new session: pgid == pid) records the group with its leader's start time
+        # before it execs the CLI, so no CLI code runs unrecorded and a restart can kill a group left
+        # behind by a killed worker (kill_attempt_groups). Worker death alone does not kill the CLI.
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, env={**base_env, **env}, stdin=subprocess.DEVNULL,
-                                    stdout=so, stderr=se, start_new_session=True)
-        except OSError as e:  # bad shebang, no exec permission, vanished binary...
+            proc = subprocess.Popen([sys.executable, "-I", "-c", _LAUNCHER, str(pgid_file), _ps(),
+                                     res.attempt_id, *argv], cwd=cwd, env={**base_env, **env},
+                                    stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
+        except OSError as e:
             res.duration_s = round(time.monotonic() - t0, 3)
             res.fail("launch_failed", f"{type(e).__name__}: {e}")
-            return None
-        # the CLI's own process group (new session: pgid == pid), recorded right after the start and
-        # kept while it may still run, so a restart can kill a group left behind by a killed worker
-        # (kill_attempt_groups). Worker death alone does not kill the CLI; `resume --restart` does.
-        try:
-            _write_group_record(pgid_file, proc.pid, res.attempt_id)
-        except OSError as e:  # no record = no way to clean up later: never let it run unrecorded
-            _kill_group(proc.pid)
-            proc.wait()
-            res.duration_s = round(time.monotonic() - t0, 3)
-            res.fail("launch_failed", f"could not record the process group: {type(e).__name__}: {e}")
             return None
         try:
             res.exit_code = proc.wait(timeout=timeout_s)
@@ -204,6 +198,13 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
             _kill_group(proc.pid)
             proc.wait()
         pgid_file.unlink(missing_ok=True)
+    if res.exit_code == LAUNCH_EXIT:
+        err = Path(res.stderr_path).read_text("utf-8", errors="replace")
+        if err.startswith(LAUNCH_MARK):  # the CLI never started (no record, bad shebang, vanished binary...)
+            res.duration_s = round(time.monotonic() - t0, 3)
+            res.exit_code = None
+            res.fail("launch_failed", err[len(LAUNCH_MARK):].strip()[-1000:])
+            return None
     res.duration_s = round(time.monotonic() - t0, 3)
     if res.exit_code is None:
         res.fail("timeout", f"killed process group after {timeout_s}s")
@@ -223,20 +224,54 @@ def _kill_group(pgid: int) -> None:
         pass
 
 
+def _ps() -> str:
+    return shutil.which("ps", path=os.defpath) or "ps"  # the system ps, whatever PATH the CLI gets
+
+
 def _start_time(pid: int) -> str | None:
     """The process's start time as `ps -o lstart=` prints it (None if it is gone)."""
-    ps = shutil.which("ps", path=os.defpath) or "ps"  # the system ps, whatever PATH the CLI gets
     try:
-        proc = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+        proc = subprocess.run([_ps(), "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
     except OSError:
         return None
     return (proc.stdout.strip() or None) if proc.returncode == 0 else None
 
 
-def _write_group_record(path: Path, pgid: int, attempt_id: str | None) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"pgid": pgid, "leader_start": _start_time(pgid), "attempt_id": attempt_id}))
-    tmp.replace(path)
+LAUNCH_EXIT, LAUNCH_MARK = 125, "maestro-launcher: "
+# argv: record path, ps, attempt id, then the CLI argv (absolute executable). Stdlib only, run with -I.
+_LAUNCHER = """
+import json, os, subprocess, sys
+rec, ps, attempt, argv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+def fail(why):
+    sys.stderr.write("maestro-launcher: " + why + "\\n"); sys.stderr.flush(); os._exit(125)
+try:
+    pid = os.getpid()
+    start = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    if not start:
+        fail("could not read the leader start time")
+    with open(rec + ".tmp", "w") as f:
+        json.dump({"pgid": os.getpgid(0), "leader_start": start, "attempt_id": attempt}, f)
+    os.replace(rec + ".tmp", rec)
+except Exception as e:
+    fail("could not record the process group: %s: %s" % (type(e).__name__, e))
+try:
+    os.execv(argv[0], argv)
+except OSError as e:
+    fail("%s: %s" % (type(e).__name__, e))
+"""
+
+
+def record_state(path: Path) -> str:
+    """"alive" (the recorded leader still runs), "gone" (no such process, or not the recorded
+    one) for a group record; "missing" without one."""
+    try:
+        rec = json.loads(Path(path).read_text())
+        pgid, start = int(rec["pgid"]), rec["leader_start"]
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "gone"
+    return "alive" if start and _start_time(pgid) == start else "gone"
 
 
 def kill_attempt_groups(attempts_dir: Path) -> list[int]:

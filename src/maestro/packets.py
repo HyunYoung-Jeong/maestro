@@ -110,15 +110,6 @@ def path_problem(rel: str) -> str | None:
     return None
 
 
-def _diff_paths(diff: str) -> set[str]:
-    out = set()
-    for line in diff.splitlines():
-        m = re.match(r"^diff --git a/(\S+) b/(\S+)", line) or re.match(r"^(?:\+\+\+|---) [ab]/(\S+)", line)
-        if m:
-            out.update(m.groups())
-    return out
-
-
 class _Builder:
     def __init__(self, role, destination, versions, base_sha, canaries):
         self.role, self.destination, self.versions, self.base_sha = role, destination, versions, base_sha
@@ -165,7 +156,11 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
     if not isinstance(diff, str):
         b.miss("candidate:diff", "missing")
     else:
-        for rel in sorted(_diff_paths(diff)):
+        paths = cand.get("paths")  # from git (`--raw -z`), never scanned out of the diff text
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            b.miss("candidate:paths", "missing")
+            paths = []
+        for rel in sorted(set(paths)):
             if path_problem(rel) == "secret_file_name":
                 b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "secret_file_in_diff"})
         b.add("candidate/change.diff", diff, ref="candidate:diff", provenance=f"candidate:{commit}",
@@ -225,6 +220,7 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
     or a blocked result {"status": "blocked", "code", "missing", "secrets", ...} with no content.
 
     candidate: {"root": worktree path, "commit": sha, "diff": str, "files": [repo-relative],
+                "paths": [every changed path, from git -z],
                 "claims": str | None, "evidence": {name: text}}
     memory:    result of memory_bridge.retrieve(); None = no memory step.
     prior_reviews: [{"job_id", "name", "content"}] stored review records a reveal/reconciliation

@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS delegations (
   created_at TEXT NOT NULL,
   PRIMARY KEY (run_id, task_id)
 );
+CREATE TABLE IF NOT EXISTS branch_tips (  -- worker evidence: what each task branch held when observed
+  run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  tip TEXT NOT NULL,
+  seq INTEGER NOT NULL,               -- observation (snapshot) number: tips recorded together share it
+  PRIMARY KEY (run_id, task_id, tip)  -- the first observation of a tip is kept
+);
 CREATE TABLE IF NOT EXISTS worker_checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL,
@@ -177,9 +184,9 @@ def ready(root: Path, conn, run_id: str, task_id: str) -> dict:
                                 json.dumps({"checks": checks, "missing_evidence": missing}), store.now()))
             if ins.rowcount:
                 reused = False
-                conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at)"
-                             " VALUES (?,?,?,?,?)", (run_id, cand["candidate_id"], int(not missing),
-                                                     json.dumps(checks), store.now()))
+                conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at,"
+                             " checks_sha256) VALUES (?,?,?,?,?,?)", (run_id, cand["candidate_id"], int(not missing),
+                                                                      json.dumps(checks), store.now(), ck))
                 store.append_event(conn, run_id, "task_ready",
                                    {"task_id": task_id, "candidate_id": cand["candidate_id"],
                                     "candidate_sha": cand["candidate_sha"], "status": status,
@@ -245,12 +252,20 @@ def _ready_inputs(root: Path, conn, run, plan, ck: str) -> dict:
     return inputs
 
 
-def _record_rel(plan_version: int, candidate_id: str) -> str:
-    return f"integration/v{plan_version}/{candidate_id}.json"
+def _record_rel(plan_version: int, candidate_id: str, ck: str) -> str:
+    """Keyed by the checks config too: the same integration commit validated under changed checks
+    gets a record of its own, never a conflict with the earlier one."""
+    return f"integration/v{plan_version}/{candidate_id}/{ck}.json"
 
 
-def _record(conn, root: Path, run, integ) -> dict:
-    rel = _record_rel(run["plan_version"], integ["candidate_id"])
+def _record(conn, root: Path, run, integ, ck: str) -> dict:
+    """The integration record of `integ` under checks `ck`; else any record of it (whose other
+    checks hash then shows as checks_changed); none at all is artifact_missing."""
+    rel = _record_rel(run["plan_version"], integ["candidate_id"], ck)
+    if store.artifact_sha(conn, run["run_id"], rel) is None:
+        other = conn.execute("SELECT path FROM artifacts WHERE run_id=? AND path LIKE ? ORDER BY rowid DESC LIMIT 1",
+                             (run["run_id"], _record_rel(run["plan_version"], integ["candidate_id"], "%"))).fetchone()
+        rel = other["path"] if other else rel
     rec = store.read_frozen(conn, run["run_id"], reviews._run_dir(root, run["run_id"]), rel)
     rec = rec and json.loads(rec)
     if not rec or "checks_sha256" not in rec:  # pre-alpha: no migration of older records
@@ -267,8 +282,8 @@ def current_problems(root: Path, conn, run, plan, integ) -> list[dict]:
     scheduling and again before completion."""
     if integ is None:
         return [{"reason": "no integrated candidate"}]
-    rec = _record(conn, root, run, integ)
     ck = checks_sha(root, plan)
+    rec = _record(conn, root, run, integ, ck)
     inputs, problems = _input_problems(root, conn, run, plan, ck)
     if rec["checks_sha256"] != ck:
         problems.append({"reason": "checks_changed", "validated_under": rec["checks_sha256"], "current": ck})
@@ -317,13 +332,31 @@ def _superseded_merges(conn, run_id: str, iwt: Path, base: str, inputs: dict) ->
 def _merge(root: Path, conn, run_id: str, plan: dict, iwt: Path, inputs: dict, base: str) -> list[str]:
     """Merge each ready commit not yet in the integration worktree (runtime identity). Returns the
     tasks merged now. If an earlier merged input is no longer in its task's ready commit, the
-    integration branch is first rebuilt from base (it is clean here: additions were committed;
-    the old HEAD is in the event and the reflog)."""
+    integration branch is first rebuilt from base (it is clean here: additions were committed), the
+    integrator's additions re-applied first as one commit (integration_rebuild_conflict if they no
+    longer apply: then nothing changes); the old HEAD is in the event."""
     if superseded := _superseded_merges(conn, run_id, iwt, base, inputs):
         old = _head(iwt)
+        added = sorted(c["path"] for c in workspace._diff_changes(iwt, base, old) if _owner_of(plan, c["path"]) == INTEGRATION)
+        patch = subprocess.run(["git", "-C", str(iwt), "--literal-pathspecs", "diff", "--binary", "--full-index",
+                                "--no-ext-diff", "--no-textconv", base, old, "--", *added],
+                               capture_output=True, check=True).stdout if added else b""
         git(iwt, "reset", "-q", "--hard", base)
+        carried = None
+        if patch:  # the integrator's committed additions are carried forward as one runtime commit, never dropped
+            proc = subprocess.run(["git", "-C", str(iwt), "apply", "--whitespace=nowarn", "-"], input=patch,
+                                  capture_output=True)
+            if proc.returncode:
+                git(iwt, "reset", "-q", "--hard", old)  # back to where the integrator left it
+                raise MaestroError("the integration must be rebuilt, but the integrator's additions "
+                                   f"{added} no longer apply; nothing changed", code="integration_rebuild_conflict",
+                                   paths=added, old_head=old, superseded=superseded,
+                                   detail=proc.stderr.decode("utf-8", "replace")[-1000:])
+            carried = reviews.commit_exact(iwt, added, plan["integration"]["owned_paths"],
+                                           "maestro: integration additions (carried over a rebuild)")
         with store.tx(conn):
-            store.append_event(conn, run_id, "integration_rebuilt", {"old_head": old, "superseded": superseded})
+            store.append_event(conn, run_id, "integration_rebuilt", {"old_head": old, "superseded": superseded,
+                                                                     "carried_additions": added, "carried_commit": carried})
     merged = []
     for tid, row in sorted(inputs.items()):
         if _is_ancestor(iwt, row["candidate_sha"], "HEAD"):
@@ -449,7 +482,7 @@ def request_review(root: Path, conn, run_id: str) -> dict:
 
     with store.tx(conn):
         cur = reviews._pinned(conn, run_id, versions, ("implementing", "validating"))
-        store.freeze(conn, run_id, rd, _record_rel(versions[0], cand["candidate_id"]), pretty_json(record))
+        store.freeze(conn, run_id, rd, _record_rel(versions[0], cand["candidate_id"], ck), pretty_json(record))
         reviews.record_candidate(conn, run_id, versions[0], INTEGRATION, run["base_sha"], frozen)
         guard()
         if cur["state"] == "implementing":
@@ -592,6 +625,7 @@ def delegate(root: Path, conn, run_id: str, doc) -> dict:
                             "owned_paths": doc["owned_paths"], "worker_base_sha": base, "path": rel})
     if base:
         workspace.create_worktree(root, run_id, doc["task_id"], base)
+        _record_tips(root, conn, run_id)
     return {**rec, "idempotent": False}
 
 
@@ -607,9 +641,10 @@ def worker_check(root: Path, conn, run_id: str, task_id: str) -> dict:
         raise MaestroError(f"{task_id} was delegated under a superseded plan (v{row['plan_version']})",
                            code="delegation_superseded", plan_version=row["plan_version"])
     owned, wt = json.loads(row["owned_paths"]), Path(row["workspace"])
+    _record_tips(root, conn, run_id)
     nested = []
     try:  # a nested worker merged into this one must have passed its own (narrower) check first
-        check_delegations(root, conn, run_id, task_id, wt)
+        check_delegations(root, conn, run_id, task_id, wt, nested_only=True)
     except MaestroError as e:
         if e.code != "delegation_held":
             raise
@@ -639,25 +674,55 @@ def worker_check(root: Path, conn, run_id: str, task_id: str) -> dict:
     return out
 
 
-def _worker_evidence(root: Path, conn, run_id: str, d) -> set[str]:
-    """Every commit known to have been made in worker `d`'s worktree, whatever its branch points at
-    now: commits any worker_check saw, and everything reachable from any past tip in the worker
-    branch's reflog, minus the parent history it started from."""
-    seen = {c for (r,) in conn.execute("SELECT result FROM worker_checks WHERE run_id=? AND task_id=?",
-                                        (run_id, d["task_id"])) for c in json.loads(r).get("seen", [])}
-    log = subprocess.run(["git", "-C", str(root), "reflog", "show", "--format=%H",
-                          f"refs/heads/maestro/{run_id}/{d['task_id']}", "--"], capture_output=True, text=True)
-    tips = sorted(set(log.stdout.split())) if log.returncode == 0 else []
-    if tips:
-        seen |= set(git(root, "rev-list", *tips, f"^{d['worker_base_sha']}").split())
-    return seen
+def _record_tips(root: Path, conn, run_id: str) -> None:
+    """One observation: the tip of every task and worker branch of the run (not the runtime's
+    integration branch), recorded in the DB at each delegation, worker check and delegation check,
+    so worker evidence never depends on reflogs."""
+    if conn.execute("SELECT 1 FROM delegations WHERE run_id=? AND workspace IS NOT NULL LIMIT 1",
+                    (run_id,)).fetchone() is None:
+        return
+    prefix = f"refs/heads/maestro/{run_id}/"
+    refs = [line.split(" ", 1) for line in git(root, "for-each-ref", "--format=%(objectname) %(refname)", prefix).splitlines()]
+    with store.tx(conn):
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM branch_tips WHERE run_id=?", (run_id,)).fetchone()[0]
+        for tip, ref in refs:
+            if ref[len(prefix):] != INTEGRATION:
+                conn.execute("INSERT OR IGNORE INTO branch_tips VALUES (?,?,?,?)", (run_id, ref[len(prefix):], tip, seq))
 
 
-def check_delegations(root: Path, conn, run_id: str, task_id: str, wt: Path) -> None:
+def _attribution(root: Path, conn, run_id: str) -> dict[str, set[str]]:
+    """{commit: tasks it is attributed to}: the task(s) whose branch held it at its first recorded
+    observation (from that task's own start: the run base, or a worker's base). A commit first seen
+    in a parent and a worker at once is attributed to both: unchecked, the worker's hold wins."""
+    starts = {r["task_id"]: r["worker_base_sha"] for r in conn.execute(
+        "SELECT task_id, worker_base_sha FROM delegations WHERE run_id=? AND workspace IS NOT NULL", (run_id,))}
+    base = store.get_run(conn, run_id)["base_sha"]
+    first: dict[str, tuple[int, set]] = {}
+    for r in conn.execute("SELECT task_id, tip, seq FROM branch_tips WHERE run_id=? ORDER BY seq", (run_id,)).fetchall():
+        for c in git(root, "rev-list", r["tip"], f"^{starts.get(r['task_id'], base)}").split():
+            if c not in first:
+                first[c] = (r["seq"], {r["task_id"]})
+            elif first[c][0] == r["seq"]:
+                first[c][1].add(r["task_id"])
+    return {c: tasks for c, (_, tasks) in first.items()}
+
+
+def _descends(conn, run_id: str, task_id: str, ancestor: str) -> bool:
+    while task_id:
+        row = conn.execute("SELECT parent_task_id FROM delegations WHERE run_id=? AND task_id=?",
+                           (run_id, task_id)).fetchone()
+        task_id = row and row["parent_task_id"]
+        if task_id == ancestor:
+            return True
+    return False
+
+
+def check_delegations(root: Path, conn, run_id: str, task_id: str, wt: Path, nested_only: bool = False) -> None:
     """Every commit in `task_id`'s history since its base (the run base, or the worker base for a
     worker) is checked, independent of any worker branch's current tip:
-    - a commit with evidence of being made in any worker's worktree (_worker_evidence) must be in
-      a passing worker check's commit set (each commit is checked on its own, see worker_check);
+    - a commit attributed to a worker (_attribution: recorded branch tips, never reflogs) must be
+      in a passing worker check's commit set (each commit is checked on its own, see worker_check);
+      with `nested_only` (a worker's own check) only workers delegated below `task_id` count;
     - a commit merged in from off the task's first-parent line must be in such a set too.
     Held commits of delegations from a superseded plan give `delegation_superseded`: their passed
     commits stay valid; the way out is to re-delegate under the current plan (a passing check of
@@ -667,6 +732,8 @@ def check_delegations(root: Path, conn, run_id: str, task_id: str, wt: Path) -> 
     history = git(wt, "rev-list", f"{base}..HEAD").split()
     if not history:
         return
+    _record_tips(root, conn, run_id)
+    attributed = _attribution(root, conn, run_id)
     first_parent = set(git(wt, "rev-list", "--first-parent", f"{base}..HEAD").split())
     pv = store.get_run(conn, run_id)["plan_version"]
     passed = {c for (r,) in conn.execute("SELECT result FROM worker_checks WHERE run_id=? AND ok=1", (run_id,))
@@ -674,7 +741,9 @@ def check_delegations(root: Path, conn, run_id: str, task_id: str, wt: Path) -> 
     held, claimed = [], set()
     for d in conn.execute("SELECT * FROM delegations WHERE run_id=? AND task_id!=? AND workspace IS NOT NULL"
                           " ORDER BY task_id", (run_id, task_id)):
-        evidence = _worker_evidence(root, conn, run_id, d)
+        if nested_only and not _descends(conn, run_id, d["task_id"], task_id):
+            continue  # a worker's own check validates every commit of its range itself
+        evidence = {c for c, tasks in attributed.items() if d["task_id"] in tasks}
         claimed |= evidence
         if bad := [c for c in history if c in evidence and c not in passed]:
             held.append({"task_id": d["task_id"], "commits": bad, "superseded": d["plan_version"] != pv})

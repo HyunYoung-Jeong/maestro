@@ -64,6 +64,6 @@ def make_candidate(tmp_path, *, files=None, secret_env="x"):
     outside.write_text("outside\n")
     os.symlink(outside, root / "src" / "link.py")
     diff = "".join(f"diff --git a/{r} b/{r}\n+++ b/{r}\n+{t}" for r, t in content.items())
-    return {"root": root, "commit": "c" * 40, "diff": diff,
+    return {"root": root, "commit": "c" * 40, "diff": diff, "paths": list(content),
             "files": [*content, ".env", "AGENTS.md", "src/link.py"],
             "claims": "I am confident this is correct.\n", "evidence": {"tests.json": '{"passed": 3}\n'}}

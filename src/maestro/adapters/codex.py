@@ -9,6 +9,8 @@ fresh `exec -s workspace-write` whose prompt carries the packet and the previous
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,10 +38,24 @@ def _auth_json() -> Path:
     return Path.home() / ".codex" / "auth.json"
 
 
+def _home_parent() -> str:
+    """The system temp dir, whatever TMPDIR says (TMPDIR may point into the project)."""
+    try:
+        d = os.confstr("CS_DARWIN_USER_TEMP_DIR") if sys.platform == "darwin" else None
+    except (ValueError, OSError):
+        d = None
+    return d or "/tmp"
+
+
 @contextmanager
-def _isolated_home():
-    """Fresh CODEX_HOME holding only a symlink to auth.json: ~/.codex/AGENTS.md is not loaded."""
-    with tempfile.TemporaryDirectory(prefix="maestro-codexhome-") as home:
+def _isolated_home(deny=()):
+    """Fresh CODEX_HOME holding only a symlink to auth.json: ~/.codex/AGENTS.md is not loaded.
+    It must lie outside every `deny` path (the reviewer sandbox could not write it there)."""
+    parent = os.path.realpath(_home_parent())
+    for d in map(os.path.realpath, deny):
+        if os.path.commonpath([parent, d]) == d:
+            raise sb.Unavailable(f"the temp dir {parent} for CODEX_HOME is inside the denied {d}")
+    with tempfile.TemporaryDirectory(prefix="maestro-codexhome-", dir=parent) as home:
         (Path(home) / "auth.json").symlink_to(_auth_json())
         yield {"CODEX_HOME": home}
 
@@ -59,7 +75,7 @@ def _events(res: InvocationResult, stdout: str) -> str | None:
     """Read the event stream: thread id, usage, and the final answer of the last completed turn
     (an agent_message with phase final_answer; commentary messages never count)."""
     final = turn_final = None
-    completed = errored = False
+    completed = errored = started = False
     for n, line in enumerate(stdout.splitlines(), 1):
         if not line.strip():
             continue
@@ -74,8 +90,8 @@ def _events(res: InvocationResult, stdout: str) -> str | None:
         kind = ev.get("type")
         if kind == "thread.started":
             res.session_id = ev.get("thread_id") or res.session_id
-        elif kind == "turn.started":
-            turn_final, completed = None, False
+        elif kind == "turn.started":  # only the last turn counts: an earlier completed one never does
+            final, turn_final, completed, started = None, None, False, True
         elif kind == "turn.completed":
             completed, final = True, turn_final
             if isinstance(ev.get("usage"), dict):
@@ -92,7 +108,7 @@ def _events(res: InvocationResult, stdout: str) -> str | None:
                 turn_final = item["text"]
     if res.failure:
         return None
-    if errored or (turn_final is not None and not completed):
+    if errored or ((started or turn_final is not None) and not completed):
         res.fail("aborted", f"turn did not complete: {res.extra.get('errors')}")
         return None
     if final is None:
@@ -123,19 +139,19 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
     if sandbox is not None and (why := sb.problem()):
         return res.fail("isolation_unavailable", why)
     iso = REVIEW_ISO if sandbox is None else REVIEW_ISO_OUTER
-    with _isolated_home() as env:
-        schema_arg, wrap = str(Path(schema).resolve()), None
-        if sandbox is not None:  # the package (maybe inside the denied project) is not readable: a copy
-            schema_arg = str(Path(env["CODEX_HOME"]) / "output-schema.json")
-            Path(schema_arg).write_bytes(Path(schema).read_bytes())
-            try:
+    try:
+        with _isolated_home(sandbox.deny if sandbox is not None else ()) as env:
+            schema_arg, wrap = str(Path(schema).resolve()), None
+            if sandbox is not None:  # the package (maybe inside the denied project) is not readable: a copy
+                schema_arg = str(Path(env["CODEX_HOME"]) / "output-schema.json")
+                Path(schema_arg).write_bytes(Path(schema).read_bytes())
                 wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id, write_only=[env["CODEX_HOME"]])
-            except sb.Unavailable as e:
-                return res.fail("isolation_unavailable", str(e))
-            res.extra["sandbox"] = "outer_seatbelt"
-        args = ["exec", "--json", *model, *iso, "--output-schema", schema_arg, safe_positional(prompt)]
-        text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), env,
-                                   budget.timeout_s, out_dir, wrap))
+                res.extra["sandbox"] = "outer_seatbelt"
+            args = ["exec", "--json", *model, *iso, "--output-schema", schema_arg, safe_positional(prompt)]
+            text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), env,
+                                       budget.timeout_s, out_dir, wrap))
+    except sb.Unavailable as e:
+        return res.fail("isolation_unavailable", str(e))
     if text is None:
         return res
     try:
