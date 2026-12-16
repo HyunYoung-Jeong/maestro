@@ -713,7 +713,7 @@ class FileMemoryProvider:
         self._check(grant, request.project_id, "ingest", request.scope)
 
         def precheck():
-            # recorded divergence from the fake (ADR-0004 F6): bytes must come from a Git commit,
+            # ADR-0004 F6 (contract rule): bytes must come from a Git commit,
             # so approved_local_revision alone is not enough
             if request.source_commit is None:
                 return WriteStatus.REJECTED, "source_commit_required"

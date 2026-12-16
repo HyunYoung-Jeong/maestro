@@ -304,7 +304,7 @@ class FakeMemoryProvider:
         replay = self._replay("ingest", request)
         if replay:
             return replay
-        if request.source_commit is None and request.approved_local_revision is None:
+        if not request.source_commit:  # ADR-0004 F6: the source's commit is always required
             return self._write_fail(request, WriteStatus.REJECTED, "source_commit_required")
         rev, state = self._current(request.project_id)
         if request.expected_revision != rev:

@@ -417,6 +417,19 @@ def check_no_trust_promotion(make: Factory) -> None:  # MEM-08
     _expect((h.revision, h.trust) == (2, Trust.HYPOTHESIS), "commit must keep the source's own trust")
 
 
+def check_ingest_requires_source_commit(make: Factory) -> None:  # ADR-0004 F6
+    """Ingest needs the commit that holds the source bytes; an approved revision alone is not enough."""
+    p, stage = make(fixture())
+    g = grant()
+    new = record("K-011", "Note that needs its commit.", scope=("solver",))
+    stage(new)
+    req = replace(_ingest(new, "no-commit-1", 1), source_commit=None, approved_local_revision=1)
+    rc = p.ingest(req, g)
+    _expect(rc.status == WriteStatus.REJECTED and rc.error_code == "source_commit_required",
+            f"ingest without source_commit must be rejected, got {rc.status} {rc.error_code}")
+    _raises(InvalidRequest, lambda: _snap(p, g, rev=2), "a rejected ingest must not add a revision")
+
+
 def check_cannot_overwrite_forbidden_source(make: Factory) -> None:  # MEM-03/05 write side
     """A grant must not publish a new revision of a source whose current revision it may not
     read (e.g. narrowing S-001's scope would declassify it)."""
@@ -491,6 +504,7 @@ CONTRACT_CHECKS = (
     check_idempotent_writes,
     check_no_trust_promotion,
     check_cannot_overwrite_forbidden_source,
+    check_ingest_requires_source_commit,
     check_context_level_and_kinds,
     check_destination_filter,
     check_empty_result_is_not_failure,
