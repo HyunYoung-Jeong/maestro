@@ -19,3 +19,19 @@
 ## Open (for the human)
 - Worker-level task ids (e.g. `W-1`) wait but never park the run, since there's no worker table yet.
 - After a spec/plan change, old-version questions stay `open` (answers are rejected as stale) instead of being marked superseded.
+
+## Amendments after the P6 independent review (same day)
+The Codex review found 30 issues (28 high); all were reproduced and fixed with regression tests. The two open items above are now decided.
+- **Workers:** an open required question on any task id, worker ids included, blocks `done`.
+- **Supersession:** on a spec or plan version change, questions from older versions become `superseded`; they stop blocking and late answers to them are reported as stale.
+- **Resume keys** are `<run_id>:<decision_id>:<task_id>`. Replaying a committed answer still consumes pending resumes, and an applied answer re-evaluates completion in any active state.
+- **Thread identity** = versions, scope, issue, candidate, owning lead and option set. A question never merges into an answered, cancelled or superseded thread. A question asked with no candidate is stale once a candidate exists.
+- **Transactions:** every validity check (run, plan, candidate, cited decisions) re-runs inside the transaction that writes. A change during classification gives `unclassified`.
+- **Citations:** the stored decision content is hashed and must match both the recorded and the cited sha256. The runtime detects conflicts itself (same scope, different decision); the classifier's flag can only add caution. A delegate route needs an existing `delegated_decisions.N`, and delegate answers re-verify their citations.
+- **Options:** any change bumps `option_version`; ids are unique; aliases are a list of strings of at least 2 characters.
+- **Checkpoints:** a question asked with `"checkpoint": true` links to the park (`park_seq`); a park for another reason resolves only through a linked answer. A `responding` run or live review jobs count as runnable work, so the run doesn't park.
+- **Slack inbox:** only `type=message` events with no subtype and no `edited` field are replies. Buttons with `is_bot` or a `bot_id` are rejected. A button must match the ts and `option_version` of a sent question message. Malformed events are marked `invalid` and processing continues.
+- **Slack outbox:** items are claimed (`pending → sending`) before posting. A `sending` item older than a 600 s lease becomes `unknown` and is reconciled by key before any repost, so a second bridge can't take over an item that is still being posted. Cancel removes only pending question and re-ask items; stale/ack replies are still sent.
+- **Redaction:** `SECRET_PATTERNS` removes the whole PEM block (to the end of the text if there's no END line), for packets too.
+- **CLI:** `decide` reads its input once; `watch` prints the terminal event before exiting; `start` accepts only a run id matching `r-[0-9a-f]{12}` and shell-quotes everything it types into panes.
+- **Schema:** these columns and states reach new databases only (no migration in pre-alpha). Recreate any `.maestro/` state made before this change.
