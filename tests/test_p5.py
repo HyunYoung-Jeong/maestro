@@ -95,3 +95,14 @@ def test_real_cap_from_config_and_decisions(repo):
     assert reviews.real_cap(conn, repo.root, run_id) == 4
     with pytest.raises(MaestroError):
         reviews._start_invocation(conn, run_id, "j", "review", "codex_reviewer", "codex", cap=0)
+
+
+def test_lead_that_changes_nothing_stops_before_review(repo):
+    run_id, conn = setup_run(repo, {"claude_lead": {}})  # the lead call writes no files
+    with pytest.raises(MaestroError) as e:
+        implement(repo, conn, run_id)
+    assert e.value.code == "lead_no_changes"
+    assert store.get_run(conn, run_id)["state"] == "needs_decision"
+    reviewer_calls = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND method='review'",
+                                  (run_id,)).fetchone()[0]
+    assert reviewer_calls == 0

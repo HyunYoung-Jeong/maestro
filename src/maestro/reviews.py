@@ -934,11 +934,19 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
         raise MaestroError("the lead changed files outside its owned paths", code="scope_violation",
                            violations=check["violations"])
     git(wt, "add", "-A", "--", ".")
-    if git(wt, "diff", "--cached", "--name-only", "-z"):
-        proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", f"maestro: {task_id} lead changes"],
-                              capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
-        if proc.returncode != 0:
-            raise MaestroError(f"runtime commit failed: {proc.stderr.strip()}", code="git_error")
+    if not git(wt, "diff", "--cached", "--name-only", "-z"):
+        # a lead call that changed nothing must not buy another review of the same code
+        with store.tx(conn):
+            store.append_event(conn, run_id, "lead_no_changes", {"job_id": job_id, "role": st["role"]})
+            if store.get_run(conn, run_id)["state"] == "implementing":
+                store.apply_transition(conn, run_id, "decision_required",
+                                       {"reason": "lead_no_changes", "job_id": job_id})
+        raise MaestroError("the lead call changed no files; nothing new to review", code="lead_no_changes",
+                           job_id=job_id, next_command=next_command(conn, run_id))
+    proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", f"maestro: {task_id} lead changes"],
+                          capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
+    if proc.returncode != 0:
+        raise MaestroError(f"runtime commit failed: {proc.stderr.strip()}", code="git_error")
     check = workspace.scope_check(root, task_id, run["base_sha"], task["owned_paths"], worktree=wt)
     if not check["ok"]:
         raise MaestroError("worktree not clean and in scope after the runtime commit", code="scope_violation",
