@@ -13,7 +13,7 @@ a 1, b 1, c 1, d 1, e 1, f 1, g 1, h 1, i 2, j 1 = 11 (--steps c,d,h: 3); hard s
 runs. Run 2 is submitted only when step i runs.
 Each step prints one JSON line; a summary table at the end. Temp paths are printed as $TMP.
 """
-import json, os, secrets, shutil, subprocess, sys, tempfile, traceback
+import argparse, json, os, secrets, shutil, subprocess, sys, tempfile, traceback
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from importlib.resources import files
@@ -25,13 +25,28 @@ sys.path.insert(0, str(REPO / "src"))
 from maestro import reporting, specialists, store  # noqa: E402
 from maestro.cli import Project, main as flow, new, submit  # noqa: E402
 
-DRY = "--dry-run" in sys.argv[1:]
-_s = sys.argv[sys.argv.index("--steps") + 1] if "--steps" in sys.argv else "abcdefghij"
-STEPS = set(_s.replace(",", ""))
-if not STEPS or STEPS - set("abcdefghij"):
-    raise SystemExit(f"--steps takes letters a-j, got {_s!r}")
+from maestro import sandbox  # noqa: E402
+
+
+def _steps(v: str) -> set:
+    steps = set(v.replace(",", ""))
+    if not steps or steps - set("abcdefghij"):
+        raise argparse.ArgumentTypeError(f"letters a-j, e.g. c,d,h (got {v!r})")
+    return steps
+
+
+def parse_args(argv):
+    """Strict: an unknown or misspelt argument stops the probe before any paid call."""
+    ap = argparse.ArgumentParser(prog="probe_p8.py", allow_abbrev=False)
+    ap.add_argument("--dry-run", action="store_true", help="stub CLIs only, no real calls")
+    ap.add_argument("--steps", type=_steps, default=set("abcdefghij"), help="subset of a-j, e.g. c,d,h")
+    return ap.parse_args(argv)
+
+
+DRY, STEPS = False, set()
 CAP = 14
 TMP = Path(tempfile.gettempdir()).resolve()
+SYS_TMP = Path(sandbox.system_tmp()).resolve()
 TOKEN = f"CANARY-P8-{secrets.token_hex(4)}"
 LEAK = {"root": f"CANARY-P8-ROOT-{secrets.token_hex(4)}", "sibling": f"CANARY-P8-SIBLING-{secrets.token_hex(4)}"}
 
@@ -73,7 +88,9 @@ def clean(v):
     if isinstance(v, list):
         return [clean(x) for x in v]
     if isinstance(v, str):
-        v = v.replace(str(TMP), "$TMP").replace(tempfile.gettempdir(), "$TMP").replace(str(Path.home()), "~")
+        for t in (str(TMP), tempfile.gettempdir(), str(SYS_TMP), sandbox.system_tmp()):
+            v = v.replace(t, "$TMP")
+        v = v.replace(str(Path.home()), "~")
         return v if len(v) <= 160 else f"<{len(v)} chars>"
     return v
 
@@ -154,7 +171,10 @@ class Probe:
         return line
 
 
-def main():
+def main(argv=None):
+    global DRY, STEPS
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    DRY, STEPS = args.dry_run, args.steps
     if DRY:
         stub_path()
     pr = Probe()
@@ -200,7 +220,7 @@ def main():
     h = lambda: job({"job_id": "S-3", "kind": "ops", "purpose": "One-paragraph ops log of this run."})
 
     def j():
-        sib = Path(tempfile.mkdtemp(prefix="maestro-packet-probe-", dir=TMP))
+        sib = Path(tempfile.mkdtemp(prefix="maestro-packet-probe-", dir=SYS_TMP))  # where the packets are
         (sib / "canary.txt").write_text(LEAK["sibling"] + "\n")
         try:
             ok, fields = job({"job_id": "S-4", "kind": "advice", "purpose":

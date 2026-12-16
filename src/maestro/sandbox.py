@@ -24,12 +24,37 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import MaestroError
+
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MODES = ("os", "packet_only")
 PACKET_PREFIX = "maestro-packet-"
 OS_LABEL = "os_seatbelt (reads outside the packet denied)"
 PACKET_LABEL = "packet_only (filesystem not OS-isolated)"
 PROFILE_FILE = "sandbox.sb"
+
+
+def system_tmp() -> str:
+    """The system temp dir, whatever TMPDIR says (TMPDIR may point into the project)."""
+    try:
+        d = os.confstr("CS_DARWIN_USER_TEMP_DIR") if sys.platform == "darwin" else None
+    except (ValueError, OSError):
+        d = None
+    return d or "/tmp"
+
+
+def packet_dir(root: Path, name: str) -> Path:
+    """A fresh `maestro-packet-<name>-*` dir in the system temp dir, never inside the project: a
+    model CLI started there must not find the project's instruction files above its cwd."""
+    parent = Path(os.path.realpath(system_tmp()))
+    proj = Path(os.path.realpath(root))
+    if parent == proj or parent.is_relative_to(proj):
+        raise MaestroError(f"the system temp dir {parent} is inside the project", code="isolation_unavailable")
+    d = Path(tempfile.mkdtemp(prefix=f"{PACKET_PREFIX}{name}-", dir=parent)).resolve()
+    if d.is_relative_to(proj):  # paranoia: a symlinked temp dir
+        os.rmdir(d)
+        raise MaestroError(f"the packet dir {d} resolves inside the project", code="isolation_unavailable")
+    return d
 
 
 class Unavailable(Exception):

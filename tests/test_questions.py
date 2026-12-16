@@ -1,6 +1,7 @@
 """P6 question box: ask/questions/decide --question, routing, per-task waiting, resume keys (fake only)."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -8,26 +9,29 @@ from maestro import decisions, questions, reviews, store
 
 from test_review_loop import FINDING, V1, V2, implement, respond, review, setup_run, wait_done
 
-BUDGET_OPTIONS = [
-    {"id": "A", "label": "이번 run만 리뷰 1회 추가", "aliases": ["이번 run만 한 번 더", "이번만 한 번 더 해"],
-     "effect": {"extra_review_rounds": 1}},
-    {"id": "B", "label": "이 작업 보류", "aliases": ["보류"], "hold": True}]
+BUDGET_OPTIONS = [{"id": "A", "template": "extra_review_round"}, {"id": "B", "template": "hold"}]
 HUMAN = {"route": "human", "options": BUDGET_OPTIONS, "recommendation": "A",
          "reason": "같은 재현 테스트로 수정 여부를 확인할 수 있습니다"}
-DELEGATE = {"route": "delegate", "refs": [{"kind": "brief", "version": 1, "section": "delegated_decisions.0"}]}
+DELEGATE = {"route": "delegate", "answer": "the lead picks the storage format",
+            "refs": [{"kind": "brief", "version": 1, "section": "delegated_decisions.0",
+                      "quote": "storage format and internal function layout"}]}
 
 
-def committed_decision(conn, text="Close the terminal window only after the run is saved.", supersedes=None):
+def committed_decision(conn, text="Close the terminal window only after the run is saved.", supersedes=None,
+                       scope="global"):
+    """A decision committed for real to the repo's main branch (citations check the branch history)."""
     did = decisions.new_decision_id()
-    decisions.record(conn, "main", decisions.render(did, "global", text, "user said so", "chat", supersedes=supersedes),
-                     decision_id=did)
-    decisions.mark(conn, did, {"status": "committed", "commit_sha": "0" * 40})
+    content = decisions.render(did, scope, text, "user said so", "chat", supersedes=supersedes)
+    decisions.record(conn, "main", content, decision_id=did)
+    decisions.mark(conn, did, decisions.commit_decision(Path.cwd(), "main", did, content))
     return decisions.get(conn, did)
 
 
 def document(d, section="Decision"):
+    quote = (questions._decision_section(d["content"], section) or "no such section in this decision")[:80]
     return {"route": "document", "answer": "save first, then close",
-            "refs": [{"kind": "decision", "id": d["decision_id"], "section": section, "sha256": d["content_sha256"]}]}
+            "refs": [{"kind": "decision", "id": d["decision_id"], "section": section, "sha256": d["content_sha256"],
+                      "quote": quote}]}
 
 
 def classify_as(repo, *steps):

@@ -70,12 +70,12 @@ elif name == "agy":  # P8 specialists: answer from the packet in the cwd
         q, brief = read("question.json"), read("brief.json")
         hit = [i for i, c in enumerate(brief["constraints"]) if "Output format" in c]
         out = ({"route": "document", "answer": "JSON", "refs": [{"kind": "brief", "version": brief["brief_version"],
-                                                                "section": f"constraints.{hit[0]}"}]}
+                                                                "section": f"constraints.{hit[0]}",
+                                                                "quote": brief["constraints"][hit[0]]}]}
                if hit and "format" in q["text"] else {"route": "human", "reason": "no basis",
                                                       "options": [{"id": "A", "label": "ask"}]})
-    elif title == "summary-draft-v1":
-        n = read("summary.json")["changes"]
-        out = {"text": f"{n} changes so far", "figures": {"changes": n}}
+    elif title == "summary-draft-v2":
+        out = {"text": "Run {id:" + read("summary.json")["run_id"] + "}: {changes} changes so far."}
     else:
         req = read("request.json")
         quoted = []

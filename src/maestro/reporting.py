@@ -116,23 +116,29 @@ def drafter(root: Path) -> str | None:
 
 
 def draft(root: Path, conn, run_id: str, s: dict) -> dict | None:
-    """Model-drafted text for summary `s`, checked against it: used only if every figure, number
-    and id matches the runtime's values; otherwise the deterministic text is used and the
-    mismatches recorded. Runs outside any transaction (the model call holds no lock)."""
+    """Model-drafted text for summary `s`: the model writes `{path}` / `{id:X}` placeholders and the
+    runtime fills in its own values; any literal digit, unknown placeholder, link or error means the
+    deterministic text is used and the reason recorded. Runs outside any transaction."""
     role = drafter(root)
     if role is None:
         return None
-    from . import specialists  # late: specialists imports this module's callers
-    run = store.get_run(conn, run_id)
-    res, attempts = specialists.call(root, conn, run, role, "report_draft", f"report-{run_id}-{s['to_seq']}",
-                                     {"summary.json": json.dumps(s, indent=1, ensure_ascii=False)},
-                                     specialists.DRAFT_SCHEMA, specialists.PROMPTS["report_draft"])
-    info = {"role": role, "used": False, "attempts": attempts}
+    info = {"role": role, "used": False}
+    try:
+        from . import specialists  # late: specialists imports this module's callers
+        run = store.get_run(conn, run_id)
+        res, attempts = specialists.call(
+            root, conn, run, role, "report_draft", f"report-{run_id}-{s['to_seq']}",
+            {"summary.json": json.dumps(specialists.redact_deep(s), indent=1, ensure_ascii=False)},
+            specialists.DRAFT_SCHEMA, specialists.placeholder_prompt(specialists.PROMPTS["report_draft"], s))
+    except Exception as e:  # noqa: BLE001  optional drafting never stops the report itself
+        return {**info, "failure": f"draft_error: {getattr(e, 'code', type(e).__name__)}: {e}"[:500]}
+    info["attempts"] = attempts
     if res is None or not res.ok:
         return {**info, "failure": res.failure if res is not None else (attempts[-1].get("refused") if attempts else None)}
-    if problems := specialists.check_figures(res.payload, s):
+    text, problems = specialists.render_draft(res.payload["text"], s)
+    if problems:
         return {**info, "mismatches": problems}
-    return {**info, "used": True, "text": res.payload["text"]}
+    return {**info, "used": True, "template": res.payload["text"], "text": text}
 
 
 def _record(root, conn, run_id, key: str, s: dict, drafted: dict | None = None) -> dict:

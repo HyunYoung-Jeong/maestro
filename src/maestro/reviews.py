@@ -245,9 +245,12 @@ def real_cap(conn, root: Path, run_id: str) -> int | None:
     return cap + _extra(conn, run_id, "extra_real_calls")
 
 
-def _start_invocation(conn, run_id, job_id, method, role, adapter, cap: int | None = None) -> tuple[int, str, int]:
+def _start_invocation(conn, run_id, job_id, method, role, adapter, cap: int | None = None,
+                      intent: dict | None = None) -> tuple[int, str, int]:
     """Insert the invocation row and allocate its per-(run, role, method) call number in one tx.
-    With a cap, refuse (`real_call_cap`) instead of inserting once the run's real calls reach it."""
+    With a cap, refuse (`real_call_cap`) instead of inserting once the run's real calls reach it.
+    `intent` (requested model, fallback approval) is the row's result until the call finishes, so
+    an interrupted call keeps its audit trail."""
     attempt_id = f"A-{uuid.uuid4().hex[:12]}"
     with store.tx(conn):
         if cap is not None:
@@ -257,8 +260,10 @@ def _start_invocation(conn, run_id, job_id, method, role, adapter, cap: int | No
                 raise MaestroError(f"real-call cap reached ({used}/{cap})", code="real_call_cap",
                                    used=used, cap=cap)
         inv_id = conn.execute("INSERT INTO invocations (run_id, job_id, attempt_id, method, role, adapter,"
-                              " created_at) VALUES (?,?,?,?,?,?,?)",
-                              (run_id, job_id, attempt_id, method, role, adapter, store.now())).lastrowid
+                              " result, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                              (run_id, job_id, attempt_id, method, role, adapter,
+                               json.dumps({**intent, "attempt_id": attempt_id, "in_flight": True}) if intent else None,
+                               store.now())).lastrowid
         n = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND role=? AND method=? AND id<=?",
                          (run_id, role, method, inv_id)).fetchone()[0]
     return inv_id, attempt_id, n
@@ -410,11 +415,11 @@ def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
 PACKET_PREFIX = "maestro-packet-"
 
 
-def _materialized(pk: dict, j) -> Path:
+def _materialized(root: Path, pk: dict, j) -> Path:
     """A fresh packet dir outside the repository (the reviewer's cwd): nothing above it leads to
     the run dir, the state DB or other reviewers' results. Removed here if materializing fails,
     else by the caller; `resume --restart` sweeps what a killed worker left."""
-    dest = Path(tempfile.mkdtemp(prefix=f"{PACKET_PREFIX}{j['run_id']}-{j['job_id']}-"))
+    dest = sandbox.packet_dir(root, f"{j['run_id']}-{j['job_id']}")
     try:
         packets.materialize(pk, dest)
     except BaseException:
@@ -427,7 +432,7 @@ def _sweep_packets(conn, run_id: str, live=("queued", "running")) -> None:
     """Remove packet dirs left by killed workers of this run's jobs that are not live now."""
     for (job_id,) in conn.execute(f"SELECT job_id FROM review_jobs WHERE run_id=? AND state NOT IN"
                                   f" ({','.join('?' * len(live))})", (run_id, *live)):
-        for d in Path(tempfile.gettempdir()).glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
+        for d in Path(sandbox.system_tmp()).glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
             shutil.rmtree(d, ignore_errors=True)
 
 
@@ -489,7 +494,7 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
         raise MaestroError(f"job {j['job_id']} points at packet {j['packet_id']}, not the packet {bound} it was "
                            "created with", code="artifact_mismatch", job_id=j["job_id"])
     pk = packets.load_packet(conn, root, run_id, j["packet_id"])
-    packet_dir = _materialized(pk, j)
+    packet_dir = _materialized(root, pk, j)
     try:
         return _run_in_packet(root, conn, run_id, j, spec, pk, packet_dir)
     finally:
@@ -1174,6 +1179,20 @@ def _lead_problems(root: Path, run, plan, latest, val) -> list[dict]:
 
 # --- decisions (run scope) and resume -----------------------------------------------------------
 
+def _bind_fallback(conn, root: Path, run, a: dict) -> dict:
+    """Inside tx: an approval names a fallback entry of the run's current routing and is bound to
+    the concrete model that entry resolves to now (spec 2.3)."""
+    if run["plan_version"] is None:
+        raise MaestroError("approve_fallbacks needs a submitted plan", code="invalid_decision")
+    roles = _frozen_json(conn, root, run["run_id"], f"routing-v{run['plan_version']}.json")["roles"]
+    fb = next((f for f in (roles.get(a["role"]) or {}).get("fallback") or []
+               if (f["model_ref"], f["effort"]) == (a["model_ref"], a["effort"])), None)
+    if fb is None:
+        raise MaestroError(f"{a['role']} has no fallback {a['model_ref']}/{a['effort']} in plan v{run['plan_version']}",
+                           code="invalid_decision")
+    return {**a, "plan_version": run["plan_version"], "target": mr.target(fb)}
+
+
 def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) -> dict:
     """Run-scope decision: {"decision": str, "extra_review_rounds"?: int, "extra_real_calls"?: int,
     "approve_fallbacks"?: [{role, model_ref, effort}]}.
@@ -1196,6 +1215,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         run = store.get_run(conn, run_id)
         if store.artifact_sha(conn, run_id, rel):
             return {"run_id": run_id, "state": run["state"], "path": rel, "idempotent": True}
+        approve = [_bind_fallback(conn, root, run, a) for a in approve]
         digest, _ = write_once(_run_dir(root, run_id) / rel, data)
         store.record_artifact(conn, run_id, rel, digest)
         store.append_event(conn, run_id, "run_decision_recorded",

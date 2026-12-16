@@ -1,10 +1,9 @@
 {
-  "title": "summary-draft-v1",
+  "title": "summary-draft-v2",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "text",
-    "figures"
+    "text"
   ],
   "properties": {
     "text": {
@@ -15,9 +14,7 @@
     "figures": {
       "type": "object",
       "maxProperties": 50,
-      "additionalProperties": {
-        "type": "number"
-      }
+      "description": "ignored: values come only from placeholders"
     }
   }
 }

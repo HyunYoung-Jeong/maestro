@@ -43,6 +43,18 @@
           "sha256": {
             "type": "string",
             "maxLength": 64
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 1000
+          },
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500
           }
         }
       }
@@ -75,7 +87,29 @@
       "type": "array",
       "maxItems": 10,
       "items": {
-        "type": "object"
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "template": {
+            "enum": [
+              "extra_review_round",
+              "hold"
+            ]
+          }
+        }
       }
     }
   }

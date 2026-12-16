@@ -325,7 +325,7 @@ def test_f17_restart_sweeps_a_done_jobs_leftover_packet(repo, spawned):
     run_id, conn = ab_run(repo, [], [INDEP])
     reviews.lead_implement(repo.root, conn, run_id, "T-1")
     job_id = reviews.request_review(repo.root, conn, run_id)["job_id"]
-    left = Path(tempfile.mkdtemp(prefix=f"{sandbox.PACKET_PREFIX}{run_id}-{job_id}-"))
+    left = Path(tempfile.mkdtemp(prefix=f"{sandbox.PACKET_PREFIX}{run_id}-{job_id}-", dir=sandbox.system_tmp()))
     reviews.run_job(repo.root, conn_of(repo), run_id, job_id)       # done; the leftover is from a killed attempt
     reviews.resume(repo.root, conn, run_id, restart=True)
     assert not left.exists()

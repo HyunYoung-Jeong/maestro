@@ -80,6 +80,8 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
     if res.failure:
         return res
     if doc.get("status") != "SUCCESS":
+        if (err := _agy_error(res.stderr_path)) and err.get("reason") == "print_timeout":  # whatever the exit code
+            return res.fail("timeout", f"agy print_timeout: {err.get('short_error')}")
         return res.fail("aborted", f"status {doc.get('status')!r}: {doc.get('error')}")
     if "structured_output" not in doc:
         return res.fail("missing_result", "no structured_output in result")

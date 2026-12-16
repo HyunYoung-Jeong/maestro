@@ -55,9 +55,10 @@ def brief_ref(repo, run_id):
     return "run:brief-v1.json", sha(text)
 
 
-def claim(ref, digest, cid="C-1", **kw):
+def claim(ref, digest, cid="C-1", section=None, **kw):
+    section = section or ("L1" if ref.startswith("task:") else "goal")
     return {"claim_id": cid, "location": "§1", "kind": "fact",
-            "evidence": [{"ref": ref, "sha256": digest, "section": "goal"}], "citation_ref": None,
+            "evidence": [{"ref": ref, "sha256": digest, "section": section}], "citation_ref": None,
             "status": "verified", **kw}
 
 
@@ -96,7 +97,7 @@ def test_roles_go_to_neon_carbon_and_hydrogen_and_the_leads_keep_their_jobs(repo
     assert submit(repo, run_id, job_id="S-2", kind="document", purpose="한국어 원고",
                   input_refs=[ref])["state"] == "done"
     s = reporting.summary(repo.root, conn, run_id, after=0)
-    play(repo, operations_assistant={"output": {"text": f"{s['changes']} changes", "figures": {"changes": s["changes"]}}})
+    play(repo, operations_assistant={"output": {"text": "{changes} changes"}})
     out = submit(repo, run_id, job_id="S-3", kind="ops", purpose="ops log")
     assert out["state"] == "done", out["failure_detail"]
     created = datetime.fromisoformat(store.get_run(conn, run_id)["created_at"])
@@ -153,7 +154,7 @@ def test_hydrogen_failure_runs_only_the_operator_approved_fallback_once(repo, mo
     run_id, conn = setup_run(repo, {})                               # pinned at submit
     monkeypatch.setattr(reviews, "preapproved_fallbacks", lambda root: [])   # later config changes don't matter
     s = reporting.summary(repo.root, conn, run_id, after=0)
-    good = {"output": {"text": f"{s['changes']} changes", "figures": {"changes": s["changes"]}}}
+    good = {"output": {"text": "{changes} changes"}}
     play(repo, operations_assistant__1={"failure": "timeout"}, operations_assistant__2=good)
     out = submit(repo, run_id, job_id="S-1", kind="ops", purpose="ops log")
     first, second = invocations(conn)
@@ -206,17 +207,15 @@ def report_run(repo, draft):
 
 
 def test_a_neon_report_with_a_wrong_number_falls_back_to_the_deterministic_text(repo):
-    run_id, conn, s, rep = report_run(repo, lambda s: {"text": f"{s['changes'] + 3} changes, all good",
-                                                       "figures": {"changes": s["changes"] + 3}})
+    run_id, conn, s, rep = report_run(repo, lambda s: {"text": f"{s['changes'] + 3} changes, all good"})
     assert rep["text"] == reporting.render(s) and not rep["draft"]["used"]
-    assert any("changes" in m for m in rep["draft"]["mismatches"])
+    assert any("literal digit" in m for m in rep["draft"]["mismatches"])
     sent = conn.execute("SELECT text FROM slack_outbox WHERE run_id=?", (run_id,)).fetchone()[0]
     assert sent == reporting.render(s)
 
 
 def test_a_matching_neon_report_is_used(repo):
-    run_id, conn, s, rep = report_run(repo, lambda s: {"text": f"{s['run_id']}: {s['changes']} changes so far",
-                                                       "figures": {"changes": s["changes"]}})
+    run_id, conn, s, rep = report_run(repo, lambda s: {"text": "{id:" + s["run_id"] + "}: {changes} changes so far"})
     assert rep["draft"]["used"] and rep["text"] == f"{run_id}: {s['changes']} changes so far", rep["draft"]
 
 
@@ -231,8 +230,8 @@ def test_neon_unavailable_sends_the_template_report(repo):
 
 
 def test_an_unknown_id_in_a_draft_is_a_mismatch(repo):
-    _, _, s, rep = report_run(repo, lambda s: {"text": "Q-99 is waiting", "figures": {}})
-    assert not rep["draft"]["used"] and rep["draft"]["mismatches"] == ["id Q-99 is not in the record"]
+    _, _, s, rep = report_run(repo, lambda s: {"text": "{id:Q-99} is waiting"})
+    assert not rep["draft"]["used"] and rep["draft"]["mismatches"] == ["unknown id placeholder {id:Q-99}"]
 
 
 # --- Carbon: claims and the document gate -----------------------------------------------------------
@@ -297,7 +296,7 @@ def test_a_changed_evidence_hash_invalidates_the_gate(repo):
     r2 = review(repo, run_id)                                                    # a new code candidate
     wait_done(repo, run_id, r2["job_id"])
     st = repo.flow("specialists", run_id, "--job", "S-1")["gate"]
-    assert st["status"] == "stale" and st["changed"] == [ref]
+    assert st["status"] == "stale" and st["reason"] == f"evidence changed: {[ref]}"
     assert respond(repo, run_id, r2["jobs"][0], [])["state"] == "responding"     # stale document: no done
     submit(repo, run_id, job_id="S-1", kind="document", purpose="paper", input_refs=[ref], required=True, rerun=True)
     assert gate(repo, run_id, "S-1")["gate"]["status"] == "passed" and state(conn, run_id) == "done"
@@ -330,8 +329,7 @@ def test_a_secret_input_is_never_sent(repo):
 def test_a_hydrogen_number_mismatch_blocks(repo):
     run_id, conn = setup_run(repo, {})
     s = reporting.summary(repo.root, conn, run_id, after=0)
-    play(repo, operations_assistant={"output": {"text": f"{s['changes'] + 1} changes",
-                                                "figures": {"changes": s["changes"]}}})
+    play(repo, operations_assistant={"output": {"text": f"{s['changes'] + 1} changes"}})
     out = submit(repo, run_id, job_id="S-1", kind="ops", purpose="ops log")
     assert out["state"] == "blocked" and out["failure"] == "numbers_mismatch" and out["result_ref"] is None
 
@@ -441,29 +439,28 @@ LINK = ("([summary.json](file:///private/var/folders/_1/x/T/maestro-packet-r-a0a
         "summary.json))")
 
 
-def test_quoted_figure_keys_are_accepted_and_values_stay_strict():
-    text = "Run `r-a0ac1053cc1e` has `16` changes; `Q-2` is `open`, `0` of `2` review rounds used."
-    assert specialists.check_figures({"text": text, "figures": REAL_FIGURES}, REAL_SUMMARY) == []
-    wrong = {**REAL_FIGURES, '"completed.tasks_resumed"': 2}
-    assert specialists.check_figures({"text": text, "figures": wrong}, REAL_SUMMARY) == [
-        "figure completed.tasks_resumed = 2, recorded 1"]
+def test_quoted_placeholder_keys_are_accepted():
+    """agy 1.5.32 quoted dotted keys ("\"completed.validations\""): the same quoting in a placeholder works."""
+    text, problems = specialists.render_draft('Run {id:r-a0ac1053cc1e}: {"completed.tasks_resumed"} resumed, '
+                                              "{'review_budget.max_review_rounds'} rounds", REAL_SUMMARY)
+    assert problems == [] and text == "Run r-a0ac1053cc1e: 1 resumed, 2 rounds"
 
 
 def test_a_file_link_in_a_draft_is_refused_without_reading_ids_from_the_path():
-    text = f"Run `r-a0ac1053cc1e` has `16` changes {LINK}."
-    problems = specialists.check_figures({"text": text, "figures": REAL_FIGURES}, REAL_SUMMARY)
-    assert len(problems) == 1 and problems[0].startswith("local path in text: file:///private/")
-    for path in ("/tmp/a/b.json", "~/notes/x.md"):
-        assert specialists.check_figures({"text": f"16 changes, see {path}", "figures": {}}, REAL_SUMMARY)[0] \
-            .startswith("local path in text")
-    assert specialists.check_figures({"text": "16 changes in calc/stats.py", "figures": {}}, REAL_SUMMARY) == []
+    text = "Run {id:r-a0ac1053cc1e} has {changes} changes " + LINK + "."
+    rendered, problems = specialists.render_draft(text, REAL_SUMMARY)       # the real S-3 link
+    assert rendered is None and len(problems) == 1 and problems[0].startswith("link or local path in text: file:///")
+    for path in ("/tmp/a/b.json", "~/notes/x.md", "https://example.org/x"):
+        assert specialists.render_draft("{changes} changes, see " + path, REAL_SUMMARY)[1][0] \
+            .startswith("link or local path in text")
+    assert specialists.render_draft("{changes} changes in calc/stats.py", REAL_SUMMARY) == ("16 changes in calc/stats.py", [])
 
 
 def test_a_report_draft_with_a_file_link_sends_the_template(repo):
-    _, _, s, rep = report_run(repo, lambda s: {"text": f"{s['changes']} changes {LINK}",
-                                               "figures": {"changes": s["changes"]}})
+    _, _, s, rep = report_run(repo, lambda s: {"text": "{changes} changes " + LINK})
     assert not rep["draft"]["used"] and "file://" not in rep["text"]
-    assert rep["draft"]["mismatches"][0].startswith("local path in text")
+    assert rep["draft"]["mismatches"] == [rep["draft"]["mismatches"][0]]
+    assert rep["draft"]["mismatches"][0].startswith("link or local path in text")
 
 
 def test_specialist_timeouts_per_kind(repo):

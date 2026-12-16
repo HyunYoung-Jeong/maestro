@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -175,6 +177,36 @@ def _check_options(options) -> None:
         raise bad(f"option ids must be unique: {ids}")
 
 
+# Effects and aliases come only from these runtime-defined templates; an option from a model (the
+# asker or the classifier) is {id, label} or {id, template}, and a template brings its own label.
+OPTION_TEMPLATES = {
+    "extra_review_round": {"label": "이번 run만 리뷰 1회 추가", "aliases": ["이번 run만 한 번 더", "이번만 한 번 더 해"],
+                           "effect": {"extra_review_rounds": 1}},
+    "hold": {"label": "이 작업 보류", "aliases": ["보류"], "hold": True},
+}
+
+
+def expand_options(options) -> list[dict]:
+    """Model-supplied options -> stored options (templates expanded), or invalid_question."""
+    bad = lambda msg: MaestroError(f"options: {msg}", code="invalid_question")
+    if not isinstance(options, list):
+        raise bad("must be a list")
+    out = []
+    for o in options:
+        if not isinstance(o, dict) or set(o) - {"id", "label", "template"} or not isinstance(o.get("id"), str):
+            raise bad("an option is {id, label} or {id, template}; effects and aliases come only from templates "
+                      f"{sorted(OPTION_TEMPLATES)}")
+        if "template" in o:
+            if not isinstance(o["template"], str) or o["template"] not in OPTION_TEMPLATES:
+                raise bad(f"option {o['id']}: unknown template {o['template']!r}")
+            out.append({"id": o["id"], **json.loads(json.dumps(OPTION_TEMPLATES[o["template"]])),
+                        "template": o["template"]})
+        else:
+            out.append({"id": o["id"], "label": o.get("label")})
+    _check_options(out)
+    return out
+
+
 def match_option(options: list[dict], text: str) -> dict | None:
     """An answer that maps exactly onto one option (its id, label or an alias)."""
     t = _norm(text)
@@ -215,7 +247,49 @@ def _decision_section(content: str, section: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
-def _ref_problem(conn, root: Path, run, ref, delegate: bool = False) -> str | None:
+def _ws(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def _section(conn, root: Path, run, ref) -> str | None:
+    """The text of a cited section (after _ref_problem accepted the ref)."""
+    from .specialists import json_path, node_text  # late: specialists imports this module's callers
+    if ref.get("kind") == "brief":
+        brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
+        return node_text(json_path(brief, str(ref.get("section", ""))))
+    row = conn.execute("SELECT content FROM decisions WHERE decision_id=?", (ref.get("id"),)).fetchone()
+    return _decision_section(row["content"], str(ref.get("section")))
+
+
+def _on_branch(root: Path, row) -> bool:
+    """The decision's commit is in its branch's history (not just recorded as committed)."""
+    if not row["commit_sha"]:
+        return False
+    return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", row["commit_sha"],
+                           f"refs/heads/{row['branch']}"], capture_output=True).returncode == 0
+
+
+def eligible_decision(conn, root: Path, run, task_id: str | None, row) -> str | None:
+    """Why a committed decision may not answer a question of this run and task, or None: it must be
+    project- or run-scoped (this run), scoped `global` or to the task, on its branch's history, and
+    not replaced by a committed decision."""
+    if row["status"] != "committed":
+        return f"decision {row['decision_id']} is not a committed decision"
+    if row["run_id"] not in (None, run["run_id"]):
+        return f"decision {row['decision_id']} belongs to another run"
+    scope = re.search(r"^- scope: (.*)$", row["content"], re.M)
+    if not scope or scope.group(1).strip() not in ("global", task_id):
+        return f"decision {row['decision_id']} is scoped to {scope.group(1).strip() if scope else '?'!r}, not {task_id}"
+    if conn.execute("SELECT 1 FROM decisions WHERE supersedes=? AND status='committed'",
+                    (row["decision_id"],)).fetchone() or "- status: active" not in row["content"]:
+        return f"decision {row['decision_id']} is superseded"
+    if not _on_branch(root, row):
+        return f"decision {row['decision_id']} is not on the history of branch {row['branch']}"
+    return None
+
+
+def _ref_problem(conn, root: Path, run, ref, delegate: bool = False, task_id: str | None = None) -> str | None:
+    from .specialists import json_path  # late
     if not isinstance(ref, dict):
         return "malformed ref"
     if ref.get("kind") == "brief":
@@ -228,16 +302,10 @@ def _ref_problem(conn, root: Path, run, ref, delegate: bool = False) -> str | No
             if not m or int(m.group(1)) >= len(brief.get("delegated_decisions") or []):
                 return f"no delegated decision at {section!r}"
             return None
-        node = brief
-        for part in section.split("."):
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-                node = node[int(part)]
-            elif isinstance(node, list) and any(isinstance(x, dict) and x.get("id") == part for x in node):
-                node = next(x for x in node if isinstance(x, dict) and x.get("id") == part)
-            else:
-                return f"brief section {section!r} not found"
+        try:
+            json_path(brief, section)
+        except LookupError:
+            return f"brief section {section!r} not found"
         return None
     if ref.get("kind") == "decision":
         row = conn.execute("SELECT * FROM decisions WHERE decision_id=?", (ref.get("id"),)).fetchone()
@@ -246,13 +314,22 @@ def _ref_problem(conn, root: Path, run, ref, delegate: bool = False) -> str | No
         actual = sha256(row["content"].encode("utf-8"))  # the content itself, not stored metadata
         if not ref.get("sha256") or actual != row["content_sha256"] or actual != ref["sha256"]:
             return f"decision {row['decision_id']} content does not match its recorded/cited sha256"
-        if conn.execute("SELECT 1 FROM decisions WHERE supersedes=?", (row["decision_id"],)).fetchone() \
-                or "- status: active" not in row["content"]:
-            return f"decision {row['decision_id']} is superseded"
+        if problem := eligible_decision(conn, root, run, task_id, row):
+            return problem
         if _decision_section(row["content"], str(ref.get("section"))) is None:
             return f"decision section {ref.get('section')!r} not found"
         return None
     return f"unknown ref kind {ref.get('kind')!r}"
+
+
+def _quote_problem(conn, root: Path, run, ref) -> str | None:
+    """A cited ref carries a verbatim quote (20+ characters) of its section's text."""
+    quote = ref.get("quote")
+    if not isinstance(quote, str) or len(_ws(quote)) < 20:
+        return f"ref {ref.get('section')!r} has no quote of 20+ characters"
+    if _ws(quote) not in _ws(_section(conn, root, run, ref) or ""):
+        return f"the quote is not in {ref.get('kind')} section {ref.get('section')!r}"
+    return None
 
 
 def _conflict(conn, refs) -> str | None:
@@ -269,22 +346,26 @@ def _conflict(conn, refs) -> str | None:
     return f"cited decisions conflict on scope {clash}" if clash else None
 
 
-def _verify(conn, root: Path, run, cls: dict | None) -> tuple[str, str | None]:
-    """Inside tx. The runtime, not the classifier, decides whether a document/delegate route stands."""
+def _verify(conn, root: Path, run, cls: dict | None, q) -> tuple[str, str | None]:
+    """Inside tx. The runtime, not the classifier, decides whether a document/delegate route stands:
+    a conclusion, refs that exist for this run and task, and a verbatim quote of each cited section."""
     if cls is None:
         return "unclassified", "classifier failed"
     route = cls.get("route")
     if route not in ("document", "delegate"):
         return "human", cls.get("reason")
+    if not isinstance(cls.get("answer"), str) or not cls["answer"].strip():
+        return "human", f"{route} route rejected: no conclusion"
     refs = cls.get("refs") or []
     if not isinstance(refs, list) or not refs:
         return "human", f"{route} route rejected: uncited"
     for ref in refs:
-        if problem := _ref_problem(conn, root, run, ref):
+        if problem := _ref_problem(conn, root, run, ref, task_id=q["task_id"]) or _quote_problem(conn, root, run, ref):
             return "human", f"{route} route rejected: {problem}"
     if problem := _conflict(conn, refs):
         return "human", f"{route} route rejected: {problem}"
-    if cls.get("conflict"):  # the classifier may add caution, never remove it
+    stated = {_norm(r["conclusion"]) for r in refs if isinstance(r.get("conclusion"), str) and r["conclusion"].strip()}
+    if cls.get("conflict") or len(stated) > 1:  # the classifier may add caution, never remove it
         return "human", f"{route} route rejected: conflicting documents"
     if route == "delegate" and not any(r.get("kind") == "brief" and not _ref_problem(conn, root, run, r, True)
                                        for r in refs):
@@ -304,7 +385,7 @@ def _validate_ask(doc) -> dict:
     if not isinstance(blocks, list) or not blocks or not all(
             isinstance(b, dict) and isinstance(b.get("task_id"), str) and b["task_id"] for b in blocks):
         raise MaestroError("blocked_tasks must list {task_id, resume_point} objects", code="invalid_question")
-    _check_options(doc.get("options") or [])
+    doc["options"] = expand_options(doc.get("options") or [])
     return doc
 
 
@@ -392,16 +473,18 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
         elif stale := _stale_reason(conn, root, run, q):
             route, detail = "unclassified", f"changed during classification: {stale}"
         else:
-            route, detail = _verify(conn, root, run, cls)
+            route, detail = _verify(conn, root, run, cls, q)
         options, version = json.loads(q["options"]), q["option_version"]
         new = (cls or {}).get("options")
         if new is not None:
             try:
-                _check_options(new)
+                new = expand_options(new)
             except MaestroError as e:
                 route, detail, new = "unclassified", f"classifier options rejected: {e}", None
         if new is not None and canonical_json(new) != canonical_json(options):
             options, version = new, version + 1  # any change to the options is a new version
+        if route in ("document", "delegate") and any(o.get("effect") for o in options):
+            route, detail = "human", "the options change the budget: a person decides"
         conn.execute("UPDATE questions SET route=?, route_detail=?, classification=?, options=?, option_version=?,"
                      " updated_at=? WHERE run_id=? AND question_id=?",
                      (route, detail, json.dumps(cls) if cls is not None else None, json.dumps(options), version,
@@ -409,7 +492,9 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
         store.append_event(conn, run_id, "question_classified", {"question_id": qid, "route": route, "detail": detail})
         if route == "document":
             _record_decision(root, conn, run_id, _q(conn, run_id, qid), "document", None,
-                             {"conclusion": cls.get("answer"), "refs": cls["refs"]})
+                             {"conclusion": cls["answer"], "refs": cls["refs"],
+                              "quotes": [{"kind": r["kind"], "section": r.get("section"), "quote": r["quote"]}
+                                         for r in cls["refs"]]})
         elif route == "delegate":
             store.append_event(conn, run_id, "question_delegated", {"question_id": qid, "owner_lead": q["owner_lead"],
                                                                      "refs": cls.get("refs")})
@@ -422,18 +507,23 @@ def _call_classifier(root: Path, conn, run, q) -> tuple[dict | None, str | None]
     redacted question, the frozen brief and the committed decisions. Returns (classification, None)
     or (None, why). Advisory only: _verify checks every cited ref."""
     from . import specialists  # late: specialists imports reviews, which this module's callers import
-    question = {k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion", "brief_version",
-                                  "plan_version")}
-    brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
-    decided = [{"decision_id": r["decision_id"], "sha256": r["content_sha256"], "content": r["content"]}
-               for r in conn.execute("SELECT * FROM decisions WHERE status='committed' ORDER BY created_at DESC"
-                                     " LIMIT 50")]
-    inputs = {name: redact(json.dumps(doc, ensure_ascii=False, indent=1)) for name, doc in
-              (("question.json", question), ("brief.json", brief), ("decisions.json", decided))}
-    job_id = f"classify-{q['question_id']}-{uuid.uuid4().hex[:6]}"
-    res, attempts = specialists.call(root, conn, run, CLASSIFIER_ROLE, "classify", job_id, inputs,
-                                     specialists.CLASSIFY_SCHEMA, specialists.PROMPTS["classify"],
-                                     default={"route": "human"})
+    try:
+        question = {k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion", "brief_version",
+                                      "plan_version")}
+        brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
+        decided = [{"decision_id": r["decision_id"], "sha256": r["content_sha256"], "content": r["content"]}
+                   for r in conn.execute("SELECT * FROM decisions WHERE status='committed' AND (run_id IS NULL OR"
+                                         " run_id=?) ORDER BY created_at DESC LIMIT 50", (run["run_id"],))
+                   if not eligible_decision(conn, root, run, q["task_id"], r)]
+        inputs = {name: json.dumps(specialists.redact_deep(doc), ensure_ascii=False, indent=1) for name, doc in
+                  (("question.json", question), ("brief.json", brief), ("decisions.json", decided))}
+        job_id = f"classify-{q['question_id']}-{uuid.uuid4().hex[:6]}"
+        res, attempts = specialists.call(root, conn, run, CLASSIFIER_ROLE, "classify", job_id, inputs,
+                                         specialists.CLASSIFY_SCHEMA, specialists.PROMPTS["classify"],
+                                         default={"route": "human"})
+    except Exception as e:  # noqa: BLE001  the question stays unclassified and parks like any other
+        code = getattr(e, "code", type(e).__name__)
+        return None, f"classifier not run ({code}: {e})"[:500]
     if res is not None and res.ok:
         return res.payload, None
     last = attempts[-1] if attempts else {}
@@ -513,7 +603,7 @@ def _apply(root, conn, run, q, answer: dict, source: str) -> dict:
     if reason := _stale_reason(conn, root, run, q, answer.get("option_version")):
         return {**base, "outcome": "stale", "reason": reason}
     if q["route"] == "delegate":  # the delegation basis must still hold when the lead answers
-        route, detail = _verify(conn, root, run, json.loads(q["classification"] or "null"))
+        route, detail = _verify(conn, root, run, json.loads(q["classification"] or "null"), q)
         if route != "delegate":
             return {**base, "outcome": "stale", "reason": f"delegation no longer valid: {detail}"}
     options = json.loads(q["options"])

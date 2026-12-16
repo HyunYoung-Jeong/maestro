@@ -167,10 +167,14 @@ def test_tampered_conflicting_and_container_citations_go_to_a_person(repo):
     d = committed_decision(conn)
     conn.execute("UPDATE decisions SET content=replace(content, 'after the run is saved', 'whenever') WHERE"
                  " decision_id=?", (d["decision_id"],))                  # 11: content changed, digest kept
-    d2, d3 = committed_decision(conn, "Use tabs."), committed_decision(conn, "Use spaces.")   # 12: same scope
-    conflict = {"route": "document", "refs": [document(d2)["refs"][0], document(d3)["refs"][0]]}
-    container = {"route": "delegate", "refs": [{"kind": "brief", "version": 1, "section": "delegated_decisions"}]}
-    missing = {"route": "delegate", "refs": [{"kind": "brief", "version": 1, "section": "delegated_decisions.5"}]}
+    d2, d3 = (committed_decision(conn, "Use tabs for indentation everywhere."),
+              committed_decision(conn, "Use spaces for indentation everywhere."))   # 12: same scope
+    conflict = {"route": "document", "answer": "indent", "refs": [document(d2)["refs"][0], document(d3)["refs"][0]]}
+    quote = "storage format and internal function layout"
+    container = {"route": "delegate", "answer": "lead", "refs": [{"kind": "brief", "version": 1,
+                                                                   "section": "delegated_decisions", "quote": quote}]}
+    missing = {"route": "delegate", "answer": "lead", "refs": [{"kind": "brief", "version": 1,
+                                                                 "section": "delegated_decisions.5", "quote": quote}]}
     classify_as(repo, document(d), conflict, container, missing)
     details = [ask(repo, run_id, issue=f"i{n}", tasks=("W-1",)) for n in range(4)]
     assert [(q["route"], q["state"]) for q in details] == [("human", "open")] * 4, [q["route"] for q in details]
@@ -183,7 +187,7 @@ def test_tampered_conflicting_and_container_citations_go_to_a_person(repo):
 def test_delegate_answer_rechecks_its_citations(repo):
     run_id, conn = setup_run(repo, {})
     d = committed_decision(conn)
-    classify_as(repo, {"route": "delegate", "refs": DELEGATE["refs"] + document(d)["refs"]})
+    classify_as(repo, {"route": "delegate", "answer": "lead", "refs": DELEGATE["refs"] + document(d)["refs"]})
     qid = ask(repo, run_id, issue="storage", tasks=("W-1",))["question_id"]
     assert q_row(conn, run_id, qid)["route"] == "delegate"
     committed_decision(conn, "Newer.", supersedes=d["decision_id"])
@@ -196,7 +200,7 @@ def test_option_changes_bump_the_version_and_bad_options_are_refused(repo):
     run_id, conn = setup_run(repo, {})
     classify_as(repo, HUMAN)
     q = ask(repo, run_id, issue="x", tasks=("W-1",), options=[{"id": "A", "label": "old meaning"}])
-    assert q["option_version"] == 2 and q["options"] == HUMAN["options"]
+    assert q["option_version"] == 2 and q["options"] == questions.expand_options(HUMAN["options"])
     dup = ask(repo, run_id, issue="y", options=[{"id": "A", "label": "Approve"}, {"id": "A", "label": "Decline"}])
     assert dup["error"]["code"] == "invalid_question"
     for aliases in ("approve", ["p"], [""], [1]):

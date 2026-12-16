@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from maestro import MaestroError, integration, packets, review_routing, reviews, store, workspace
+from maestro import MaestroError, integration, packets, review_routing, reviews, sandbox, store, workspace
 from maestro.adapters import FakeAdapter
 from maestro.adapters import base as adapter_base
 from maestro.adapters.base import new_result, run_cli
@@ -35,7 +35,7 @@ def initials_only(repo, run_id, monkeypatch):
 
 
 def tmp_packets():
-    return {p.name for p in Path(tempfile.gettempdir()).glob("maestro-packet-*")}
+    return {p.name for p in Path(sandbox.system_tmp()).glob("maestro-packet-*")}
 
 
 # --- 2: the final reveal transaction re-reads the sealed bytes --------------------------------
@@ -544,7 +544,7 @@ def test_v381_restart_sweeps_packet_dirs_left_by_a_killed_worker(repo, spawned):
     run_id, conn = ab_run(repo, [], [INDEP])
     reviews.lead_implement(repo.root, conn, run_id, "T-1")
     job_id = reviews.request_review(repo.root, conn, run_id)["job_id"]
-    left = Path(tempfile.mkdtemp(prefix=f"maestro-packet-{run_id}-{job_id}-"))
+    left = Path(tempfile.mkdtemp(prefix=f"maestro-packet-{run_id}-{job_id}-", dir=sandbox.system_tmp()))
     (left / "prior.json").write_text("findings")
     conn.execute("UPDATE review_jobs SET state='interrupted' WHERE job_id=?", (job_id,))
     reviews.resume(repo.root, conn, run_id, restart=True)

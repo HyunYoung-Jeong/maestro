@@ -48,6 +48,12 @@ def load_models(root: Path) -> dict:
                 _bad(f"{where}.model_ref must name a registry entry")
             if item.get("effort") not in EFFORTS:
                 _bad(f"{where}.effort must be one of {sorted(EFFORTS)}")
+    policy = doc.get("policy") or {}
+    if not isinstance(policy, dict):
+        _bad("'policy' must be a mapping")
+    m = policy.get("max_attempts_per_job", 2)  # the primary plus at most one fallback, or one retry more
+    if isinstance(m, bool) or not isinstance(m, int) or not 1 <= m <= 3:
+        _bad("policy.max_attempts_per_job must be an integer from 1 to 3")
     return doc
 
 
@@ -71,6 +77,13 @@ def _check_effort_map(key: str, emap) -> None:
             _bad(f"{where}.flags must be a list of [flag, value] string pairs")
         if "model_id" in v and not (isinstance(v["model_id"], str) and v["model_id"]):
             _bad(f"{where}.model_id must be a non-empty string")
+
+
+def target(cfg: dict) -> dict:
+    """The concrete model a role or fallback entry calls: what an approval is bound to (a later
+    remap of the symbolic model_ref gives another target, so the approval no longer applies)."""
+    return {"adapter": cfg.get("adapter"), "model_id": cfg.get("model_id"), "effort": cfg.get("effort"),
+            "effort_entry": (cfg.get("effort_map") or {}).get(cfg.get("effort"))}
 
 
 def real_status(model_id, effort: str, emap, adapter: str) -> str:

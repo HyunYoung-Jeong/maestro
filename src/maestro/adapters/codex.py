@@ -39,12 +39,7 @@ def _auth_json() -> Path:
 
 
 def _home_parent() -> str:
-    """The system temp dir, whatever TMPDIR says (TMPDIR may point into the project)."""
-    try:
-        d = os.confstr("CS_DARWIN_USER_TEMP_DIR") if sys.platform == "darwin" else None
-    except (ValueError, OSError):
-        d = None
-    return d or "/tmp"
+    return sb.system_tmp()
 
 
 @contextmanager

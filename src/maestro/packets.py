@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 import tomllib
 from pathlib import Path
 
@@ -67,6 +68,7 @@ EXCLUDED_DIRS = frozenset({".git", ".maestro", ".orchestra", ".claude", ".codex"
                            ".agents", ".ssh", ".aws", ".gnupg"})
 INSTRUCTION_NAMES = frozenset({"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md",
                                "GEMINI.md", ".mcp.json"})
+_INSTRUCTION_FOLDED = frozenset(n.casefold() for n in INSTRUCTION_NAMES)
 DATA_SUFFIX = ".as-data.txt"
 
 
@@ -92,8 +94,19 @@ def tokens(text: str) -> int:
     return math.ceil(len(text) / 4)
 
 
+_ESCAPES = re.compile(r"\\[nrtbf/\"\\]")
+
+
 def has_secret(text: str, canaries=()) -> bool:
-    return any(p.search(text) for p in SECRET_PATTERNS) or any(c in text for c in canaries)
+    """Also sees through JSON/string escapes: in `"a\\nxoxb-..."` the `n` before the token would hide
+    it from a word-boundary pattern."""
+    plain = _ESCAPES.sub(" ", text)
+    return any(p.search(t) for p in SECRET_PATTERNS for t in (text, plain)) or any(c in text for c in canaries)
+
+
+def instruction_name(name: str) -> bool:
+    """An instruction file name in any case or Unicode form (case-insensitive file systems)."""
+    return unicodedata.normalize("NFC", name).casefold() in _INSTRUCTION_FOLDED
 
 
 def path_problem(rel: str) -> str | None:
@@ -105,7 +118,7 @@ def path_problem(rel: str) -> str | None:
         return "excluded_dir"
     if SECRET_NAME.search(parts[-1]):
         return "secret_file_name"
-    if parts[-1] in INSTRUCTION_NAMES:
+    if instruction_name(parts[-1]):
         return "instruction_file"
     return None
 
@@ -451,7 +464,7 @@ def materialize(packet: dict, dest_dir: Path) -> dict:
         rel = it["path"]
         parts = rel.split("/")
         if rel.startswith("/") or "\\" in rel or any(p in ("", ".", "..") for p in parts) \
-                or parts[-1] in INSTRUCTION_NAMES or EXCLUDED_DIRS & set(parts):
+                or instruction_name(parts[-1]) or EXCLUDED_DIRS & set(parts):
             raise MaestroError(f"packet item path {rel!r} is not allowed", code="materialize_bad_path")
         data = it["content"].encode("utf-8")
         if sha256(data) != it["sha256"]:
@@ -474,7 +487,7 @@ def verify_materialized(packet: dict, dest: Path) -> dict:
             if p.is_symlink():
                 raise MaestroError(f"symlink in materialized dir: {p.relative_to(dest)}",
                                    code="materialize_symlink")
-            if name in INSTRUCTION_NAMES:
+            if instruction_name(name):
                 raise MaestroError(f"instruction file in materialized dir: {p.relative_to(dest)}",
                                    code="materialize_instruction_file")
         for name in filenames:
