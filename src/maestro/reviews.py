@@ -77,6 +77,15 @@ def adapter_mode(root: Path) -> str:
     return mode
 
 
+def preapproved_fallbacks(root: Path) -> list[str]:
+    """`[routing] preapproved_fallbacks`: roles whose `preapproved_low_risk` fallback the operator
+    approved (spec 2.3: never applied automatically before that). Pinned at submit."""
+    v = config(root).get("routing", {}).get("preapproved_fallbacks", [])
+    if not isinstance(v, list) or not all(isinstance(r, str) for r in v):
+        raise MaestroError("[routing] preapproved_fallbacks must be a list of role names", code="invalid_config")
+    return sorted(set(v))
+
+
 def review_isolation(root: Path) -> str:
     """`[review] isolation` (read at submit, pinned in routing-vN.json): "os" (default) or "packet_only"."""
     v = config(root).get("review", {}).get("isolation", "os")
@@ -1134,8 +1143,10 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
         blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
+        from . import specialists  # late: it imports this module
         if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
-                and not questions.open_blockers(conn, run_id):  # every open question first
+                and not questions.open_blockers(conn, run_id) \
+                and not specialists.required_pending(root, conn, run):  # every open question and required document
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
@@ -1164,7 +1175,8 @@ def _lead_problems(root: Path, run, plan, latest, val) -> list[dict]:
 # --- decisions (run scope) and resume -----------------------------------------------------------
 
 def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) -> dict:
-    """Run-scope decision: {"decision": str, "extra_review_rounds"?: int, "extra_real_calls"?: int}.
+    """Run-scope decision: {"decision": str, "extra_review_rounds"?: int, "extra_real_calls"?: int,
+    "approve_fallbacks"?: [{role, model_ref, effort}]}.
     Resolves needs_decision."""
     if not isinstance(doc, dict) or not isinstance(doc.get("decision"), str) or not doc["decision"].strip():
         raise MaestroError("decision file needs a non-empty 'decision' string", code="invalid_decision")
@@ -1172,6 +1184,11 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         v = doc.get(key, 0)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise MaestroError(f"{key} must be a non-negative integer", code="invalid_decision")
+    approve = doc.get("approve_fallbacks", [])  # spec 2.3: a fallback needs a recorded, specific approval
+    if not isinstance(approve, list) or not all(
+            isinstance(a, dict) and set(a) == {"role", "model_ref", "effort"} and all(isinstance(v, str) for v in a.values())
+            for a in approve):
+        raise MaestroError("approve_fallbacks must list {role, model_ref, effort} objects", code="invalid_decision")
     extra = doc.get("extra_review_rounds", 0)
     data = pretty_json({"schema_version": 1, "question": question, **doc})
     rel = f"decisions/run-{sha256(data)[:16]}.json"
@@ -1183,7 +1200,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         store.record_artifact(conn, run_id, rel, digest)
         store.append_event(conn, run_id, "run_decision_recorded",
                            {"path": rel, "sha256": digest, "question": question, "extra_review_rounds": extra,
-                            "extra_real_calls": doc.get("extra_real_calls", 0)})
+                            "extra_real_calls": doc.get("extra_real_calls", 0), "approve_fallbacks": approve})
         if run["state"] == "needs_decision":
             store.apply_transition(conn, run_id, "decision_resolved", {"path": rel})
             _evaluate(conn, root, run_id, decided=True)

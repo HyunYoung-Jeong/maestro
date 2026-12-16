@@ -20,7 +20,7 @@ from . import context as ctx
 from . import decisions
 from . import memory_bridge
 from . import model_registry as mr
-from . import integration, questions, reporting, review_routing, reviews, slack_bridge, store, workspace
+from . import integration, questions, reporting, review_routing, reviews, slack_bridge, specialists, store, workspace
 from . import context_routing
 from .artifacts import pretty_json, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
@@ -170,6 +170,7 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     routing["adapters_mode"] = (reviews.run_mode(p.conn, p.root, run) if run["plan_version"]
                                 else reviews.adapter_mode(p.root))
     routing["review_isolation"] = reviews.review_isolation(p.root)  # "packet_only" only if set explicitly
+    routing["preapproved_fallbacks"] = reviews.preapproved_fallbacks(p.root)
     routing_bytes = pretty_json(routing)
     review_policy = review_routing.snapshot(p.root, plan)  # refuses a plan weaker than the policy
     review_policy_bytes = pretty_json(review_policy)
@@ -532,6 +533,12 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--file", required=True)
     for name in ("questions", "report", "cancel"):
         sub.add_parser(name).add_argument("run_id")
+    s = sub.add_parser("specialists")
+    s.add_argument("run_id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--job")
+    g.add_argument("--submit", metavar="FILE")
+    g.add_argument("--gate", metavar="JOB")
     s = sub.add_parser("watch")
     s.add_argument("run_id")
     s.add_argument("--once", action="store_true")
@@ -630,6 +637,13 @@ def _dispatch(p: Project, args) -> dict:
         return {**s, "text": reporting.render(s)}
     if c == "cancel":
         return cancel(p, args.run_id)
+    if c == "specialists":
+        p.run(args.run_id)
+        if args.submit:
+            return specialists.submit(p.root, p.conn, args.run_id, _json_input(args.submit, "specialist job"))
+        if args.gate:
+            return specialists.gate(p.root, p.conn, args.run_id, args.gate)
+        return specialists.listing(p.root, p.conn, args.run_id, args.job)
     if c == "resume":
         p.run(args.run_id)
         return reviews.resume(p.root, p.conn, args.run_id, restart=args.restart, check=args.check)

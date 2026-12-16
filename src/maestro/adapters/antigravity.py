@@ -1,7 +1,8 @@
 """Antigravity (`agy`) adapter: structured, read-only calls only (ADR-0002 rule 6).
 
 Effort is encoded in the model ID (effort_map[effort].model_id); `--effort` is never passed.
-No `implement`: leads are Claude/Codex, and agy write mode is unverified.
+No `implement`: leads are Claude/Codex, and agy write mode is unverified. `review` is the one
+structured call (any schema): reviewers and the Neon/Carbon/Hydrogen specialist jobs use it.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import json
 import math
 from pathlib import Path
 
+from .. import sandbox as sb
 from .base import EFFORT_FLAGS, Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
 
 NAME = "agy"
@@ -23,9 +25,6 @@ READ_ONLY = ["--mode", "plan", "--sandbox", "--settings", json.dumps(
 def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
            out_dir: Path, job_id: str, attempt_id: str | None = None, sandbox=None) -> InvocationResult:
     res = new_result(ADAPTER, role_cfg, job_id, attempt_id, packet_dir)
-    if sandbox is not None:  # never probed under sandbox-exec: no OS isolation claim for agy
-        return res.fail("isolation_unavailable", "OS isolation is not verified for agy; set "
-                        '[review] isolation = "packet_only" to run it without')
     try:
         model, _ = resolve_model(role_cfg, ADAPTER, EFFORT_FLAGS[ADAPTER])  # {}: no flags, so no --effort
         if not role_cfg["effort_map"][role_cfg["effort"]].get("model_id"):
@@ -33,11 +32,18 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
     except Refusal as r:
         return res.fail(r.kind, r.detail)
     res.requested_model = model
+    wrap = None
+    if sandbox is not None:  # like Claude: reads outside the packet denied, writes default (agy 1.5.32 probes)
+        try:
+            wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id)
+        except sb.Unavailable as e:
+            return res.fail("isolation_unavailable", str(e))
+        res.extra["sandbox"] = "outer_seatbelt"
     args = ["--output-format", "json", "--print-timeout", f"{math.ceil(budget.timeout_s)}s",
             "--model", model, *READ_ONLY, "--json-schema", Path(schema).read_text("utf-8"),
             "-p=" + prompt]
     stdout = run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), {},
-                     budget.timeout_s + KILL_GRACE_S, out_dir)
+                     budget.timeout_s + KILL_GRACE_S, out_dir, wrap)
     if stdout is None:
         return res
     try:

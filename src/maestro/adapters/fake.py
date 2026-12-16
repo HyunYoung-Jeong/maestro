@@ -7,8 +7,9 @@ Scenario: {(role, n): step, role: step} where n is the 1-based call number for t
     {"failure": "<kind>"}           any of base.FAILURES
     {"delay": seconds}              sleeps; >= budget.timeout_s yields "timeout"
     {"write": {"rel/path": "text"}} implement: files written into the worktree
-    {"classification": {...}}       classify (question routing, P6): returned as the payload
-Missing step -> review returns {"findings": []}, implement writes nothing, classify routes to "human".
+    {"classification": {...}}       classify (question routing): the payload
+    {"output": {...}}               any specialist call (structured): the payload
+Missing step -> review returns {"findings": []}, implement writes nothing, structured returns its default.
 """
 
 from __future__ import annotations
@@ -75,7 +76,8 @@ class FakeAdapter:
         role = role_cfg.get("role", "?")
         self.calls.append((method, role, job_id))
         self._n[(method, role)] += 1
-        step = self.scenario.get((role, self._n[(method, role)]), self.scenario.get(role, {}))
+        n, sc = self._n[(method, role)], self.scenario  # "method:role#n" / "method:role" win over "role#n" / "role"
+        step = sc.get((f"{method}:{role}", n), sc.get(f"{method}:{role}", sc.get((role, n), sc.get(role, {}))))
         res = new_result(self.name, role_cfg, job_id, attempt_id, cwd,
                          requested_model=f"fake:{role_cfg.get('model_ref')}")
         res.observed_model = res.requested_model
@@ -118,11 +120,18 @@ class FakeAdapter:
         res.payload = {"result": step.get("result", "fake implementation done")}
         return res
 
-    def classify(self, cwd: Path, role_cfg: dict, *, prompt: str, job_id: str,
-                 attempt_id: str | None = None) -> InvocationResult:
-        """Question classification (Neon, spec 4.7). Real Neon calls are P8; only fake exists."""
-        res, step = self._step("classify", role_cfg, job_id, None, attempt_id, cwd)
-        res.extra["prompt"] = prompt
-        if not res.failure:
-            res.payload = step.get("classification") or {"route": "human"}
-        return res
+    def structured(self, packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
+                   out_dir: Path, job_id: str, attempt_id: str | None = None, method: str = "structured",
+                   default: dict | None = None) -> InvocationResult:
+        """Specialist calls (classification, drafts, advice, documents, document reviews), counted
+        per `method`. Payload: step "output", else "classification", else {"findings": ...}, else
+        `default`; validated against `schema` like a real result."""
+        res, step = self._step(method, role_cfg, job_id, budget, attempt_id, packet_dir)
+        res.extra["prompt"] = prompt  # fake only: what a model would have received, for tests
+        res.extra["packet"] = {str(p.relative_to(packet_dir)): p.read_text("utf-8")
+                               for p in sorted(Path(packet_dir).rglob("*")) if p.is_file()}
+        if res.failure:
+            return res
+        payload = step["output"] if "output" in step else step["classification"] if "classification" in step \
+            else {"findings": step["findings"]} if "findings" in step else default
+        return check_payload(res, payload, schema)

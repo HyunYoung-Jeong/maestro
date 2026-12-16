@@ -1,10 +1,23 @@
 # Mirrors the spec's models.yaml example. null model_id = unconfigured (real calls blocked).
-# Only astra is configured (ADR-0001 D2).
+# Only astra is configured (ADR-0001 D2). The agy effort_maps follow `agy models` (1.5.32).
 schema_version: 1
 registry:
-  neon: {adapter: antigravity, model_id: null}
-  carbon: {adapter: antigravity, model_id: null}
-  hydrogen: {adapter: antigravity, model_id: null}
+  # agy effort = model-ID suffix (ADR-0002 rule 6); Carbon has no xhigh, so `extra` is unsupported.
+  neon:
+    adapter: antigravity
+    model_id: null
+    effort_map: {low: {model_id: gemini-4-neon-low}, medium: {model_id: gemini-4-neon-medium},
+                 high: {model_id: gemini-4-neon-high}, extra: {model_id: gemini-4-neon-xhigh}}
+  carbon:
+    adapter: antigravity
+    model_id: null
+    effort_map: {low: {model_id: gemini-4-carbon-low}, medium: {model_id: gemini-4-carbon-medium},
+                 high: {model_id: gemini-4-carbon-high}, extra: unsupported}
+  hydrogen:
+    adapter: antigravity
+    model_id: null
+    effort_map: {low: {model_id: gemini-4-hydrogen-low}, medium: {model_id: gemini-4-hydrogen-medium},
+                 high: {model_id: gemini-4-hydrogen-high}, extra: {model_id: gemini-4-hydrogen-xhigh}}
   opus: {adapter: claude, model_id: null}
   sonnet: {adapter: claude, model_id: null}
   haiku: {adapter: claude, model_id: null}

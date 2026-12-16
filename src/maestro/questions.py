@@ -8,8 +8,9 @@ apply path (`apply_answer`). Every check that decides whether something is writt
 versions, candidate, lead, options, citations) runs inside the BEGIN IMMEDIATE transaction that
 writes it. `consume_resumes` turns resume rows into `task_resumed` events exactly once per key.
 
-Routing (`route`): document | delegate | human | unclassified. The classifier is Neon through the
-adapter layer: fake scenario only; a real-mode run records `unclassified` (real Neon is P8).
+Routing (`route`): document | delegate | human | unclassified. The classifier is Neon
+(chief_orchestrator) through specialists.call (fake or agy, in a packet dir); a failed or
+unconfigured call records `unclassified`. The runtime verifies every cited ref either way.
 The runtime verifies citations itself (content hashes, supersession, conflicts, delegation index)
 and never trusts the classifier's own judgement of them.
 """
@@ -381,14 +382,13 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
 def _classify(root: Path, conn, run_id: str, qid: str) -> None:
     run = store.get_run(conn, run_id)
     q = _q(conn, run_id, qid)
-    real = reviews.run_mode(conn, root, run) == "real"
-    cls = None if real else _call_classifier(root, conn, run, q)  # the model call holds no lock
+    cls, why = _call_classifier(root, conn, run, q)  # the model call holds no lock
     with store.tx(conn):  # re-read and re-check everything against what this tx commits
         run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
         if q["state"] != "open":
             return
-        if real:
-            route, detail = "unclassified", "unconfigured: real Neon classification is not implemented (P8)"
+        if cls is None:
+            route, detail = "unclassified", why
         elif stale := _stale_reason(conn, root, run, q):
             route, detail = "unclassified", f"changed during classification: {stale}"
         else:
@@ -417,19 +417,29 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
             store.append_event(conn, run_id, "decision_requested", {"question_id": qid, "route": route})
 
 
-def _call_classifier(root: Path, conn, run, q) -> dict | None:
-    """Neon through the adapter layer (fake only). The prompt is redacted model input."""
-    prompt = redact(json.dumps({k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion",
-                                                  "brief_version", "plan_version")}, ensure_ascii=False))
-    cfg = reviews.role_cfg(conn, root, run, CLASSIFIER_ROLE)
+def _call_classifier(root: Path, conn, run, q) -> tuple[dict | None, str | None]:
+    """Neon (chief_orchestrator) through specialists.call: a packet dir outside the repo holding the
+    redacted question, the frozen brief and the committed decisions. Returns (classification, None)
+    or (None, why). Advisory only: _verify checks every cited ref."""
+    from . import specialists  # late: specialists imports reviews, which this module's callers import
+    question = {k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion", "brief_version",
+                                  "plan_version")}
+    brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
+    decided = [{"decision_id": r["decision_id"], "sha256": r["content_sha256"], "content": r["content"]}
+               for r in conn.execute("SELECT * FROM decisions WHERE status='committed' ORDER BY created_at DESC"
+                                     " LIMIT 50")]
+    inputs = {name: redact(json.dumps(doc, ensure_ascii=False, indent=1)) for name, doc in
+              (("question.json", question), ("brief.json", brief), ("decisions.json", decided))}
     job_id = f"classify-{q['question_id']}-{uuid.uuid4().hex[:6]}"
-    inv_id, attempt_id, n = reviews._start_invocation(conn, run["run_id"], job_id, "classify", CLASSIFIER_ROLE, "fake")
-    cwd = reviews._run_dir(root, run["run_id"])
-    res = reviews._invoke(root, "fake", cfg, "classify", n, job_id, attempt_id, cwd,
-                          lambda a: a.classify(cwd, cfg, prompt=prompt, job_id=job_id, attempt_id=attempt_id))
-    with store.tx(conn):
-        reviews._finish_invocation(conn, inv_id, res)
-    return res.payload if res.ok and isinstance(res.payload, dict) else None
+    res, attempts = specialists.call(root, conn, run, CLASSIFIER_ROLE, "classify", job_id, inputs,
+                                     specialists.CLASSIFY_SCHEMA, specialists.PROMPTS["classify"],
+                                     default={"route": "human"})
+    if res is not None and res.ok:
+        return res.payload, None
+    last = attempts[-1] if attempts else {}
+    why = (f"{res.failure}: {res.failure_detail}" if res is not None
+           else f"{last.get('refused')}: {last.get('detail')}")
+    return None, f"classifier failed ({why})"[:500]
 
 
 # --- the shared apply path --------------------------------------------------------------------------

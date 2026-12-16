@@ -99,7 +99,7 @@ def resolve_roles(doc: dict) -> dict:
             "adapter": entry["adapter"],
             "model_id": entry["model_id"],
             "effort": spec["effort"],
-            "fallback": spec.get("fallback") or [],
+            "fallback": [_resolve_fallback(doc, fb) for fb in spec.get("fallback") or []],
             "effort_map": entry.get("effort_map"),
             # null model_id = configuration incomplete: real calls for this role are blocked.
             "status": "configured" if entry["model_id"] else "unconfigured",
@@ -108,6 +108,14 @@ def resolve_roles(doc: dict) -> dict:
                                        entry["adapter"]),
         }
     return out
+
+
+def _resolve_fallback(doc: dict, fb: dict) -> dict:
+    """A fallback entry with its registry data, so the snapshot alone can run it (spec 2.3)."""
+    entry = doc["registry"][fb["model_ref"]]
+    return {"model_ref": fb["model_ref"], "effort": fb["effort"], "approval": fb.get("approval"),
+            "adapter": entry["adapter"], "model_id": entry["model_id"], "effort_map": entry.get("effort_map"),
+            "real_status": real_status(entry["model_id"], fb["effort"], entry.get("effort_map"), entry["adapter"])}
 
 
 def snapshot(doc: dict, run_id: str, plan: dict | None = None) -> dict:

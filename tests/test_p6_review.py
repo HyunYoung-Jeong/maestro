@@ -212,7 +212,7 @@ def test_the_whole_private_key_block_is_redacted(repo):
     assert questions.redact(text) == "log:\n[REDACTED]\nafter"
     assert packets.has_secret(text) and packets.has_secret(pem_header() + "\nMIIE")   # packets still block
     ask(repo, run_id, text=text, tasks=("W-1",))
-    prompt = json.loads(conn.execute("SELECT result FROM invocations WHERE method='classify'").fetchone()[0])["extra"]["prompt"]
+    prompt = json.loads(conn.execute("SELECT result FROM invocations WHERE method='classify'").fetchone()[0])["extra"]["packet"]["question.json"]
     assert "MIIEsecretbody" not in prompt and "moresecret" not in prompt
 
 

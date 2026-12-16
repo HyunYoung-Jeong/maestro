@@ -1,0 +1,54 @@
+{
+  "title": "question-classification-v1",
+  "type": "object",
+  "required": [
+    "route"
+  ],
+  "properties": {
+    "route": {
+      "enum": [
+        "document",
+        "delegate",
+        "human"
+      ]
+    },
+    "refs": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object"
+      }
+    },
+    "answer": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 2000
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 2000
+    },
+    "recommendation": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 200
+    },
+    "conflict": {
+      "type": "boolean"
+    },
+    "options": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object"
+      }
+    }
+  }
+}

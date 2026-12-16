@@ -237,10 +237,10 @@ def test_required_question_blocks_completion(repo):
     assert respond(repo, run_id, r["jobs"][0], [])["state"] == "responding"      # not done while it waits
 
 
-def test_real_mode_question_is_unclassified_and_makes_no_model_call(repo):
-    run_id, conn = setup_run(repo, {}, adapters="real")
+def test_real_mode_unconfigured_neon_is_unclassified_and_makes_no_model_call(repo):
+    run_id, conn = setup_run(repo, {}, adapters="real")                  # fixture: neon model_id is null
     q = ask(repo, run_id)
-    assert q["route"] == "unclassified" and "P8" in q["route_detail"]
+    assert q["route"] == "unclassified" and "unconfigured" in q["route_detail"]
     assert count(conn, "SELECT COUNT(*) FROM invocations") == 0
     assert q["run_state"] == "needs_decision"
 
@@ -250,4 +250,5 @@ def test_classifier_input_is_redacted(repo):
     token = "xoxb-" + "1234567890-FAKEFAKEFAKE"
     ask(repo, run_id, text=f"the log says token {token}; is that a problem?")
     res = json.loads(conn.execute("SELECT result FROM invocations WHERE method='classify'").fetchone()[0])
-    assert token not in res["extra"]["prompt"] and "[REDACTED]" in res["extra"]["prompt"]
+    sent = res["extra"]["packet"]["question.json"]                       # the model's input file
+    assert token not in json.dumps(res["extra"]) and "[REDACTED]" in sent

@@ -1,0 +1,23 @@
+{
+  "title": "summary-draft-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "text",
+    "figures"
+  ],
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "figures": {
+      "type": "object",
+      "maxProperties": 50,
+      "additionalProperties": {
+        "type": "number"
+      }
+    }
+  }
+}
