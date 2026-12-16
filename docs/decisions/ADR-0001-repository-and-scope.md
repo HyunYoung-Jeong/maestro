@@ -26,3 +26,6 @@ A change that touches both the template and the runtime takes two steps: a `maes
 
 ## Counter-review
 A separate-context agent reviewed these decisions. It agreed with C3 (narrowed as above), C4 and the headless-first default. It proposed the two-repo option the human chose for D1. It added three risks that the plan now covers: supervisor process ownership with SQLite WAL, a staged state machine, and dependency choices (`fastjsonschema` over `jsonschema`).
+
+## Amendment (2026-12-16): D4 budget latitude
+The human relaxed D4: when more real calls would raise quality (independent reviews, real re-runs after fixes, extra probes), the agent may use them without asking per call. The other D4 limits are unchanged: canary fixtures only, effort `low` by default, Claude `--max-budget-usd` per call, no secrets or private specs sent. Every real call is still recorded in `docs/TEST_RESULTS.md`. Creating outside resources (a Slack app, new repositories) and permission changes still need explicit approval.
