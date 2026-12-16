@@ -1,10 +1,10 @@
-# Handoff — bootstrap (P4 done → re-plan P5–P9)
+# Handoff — bootstrap (P5 done → P6)
 
-- Task: Maestro first delivery (P0–P4), **complete with fake adapters**.
-- Done: P0, P1 (ADR-0002), P2 (ADR-0003), P3 (ADR-0004), P4 (ADR-0005): context packets, memory bridge, workspace and decision commits, adapters, review loop, CLI and `flow demo --fake` for modes A and B.
-- Verified: see `docs/TEST_RESULTS.md`. 244 tests on Python 3.12 and 3.14; both demos pass from a fresh clone. Independent Codex reviews were run after P3 and P4, and all accepted findings were fixed with regression tests.
-- Not verified: real adapter calls (no `effort_map` configured; five option combinations untested), mode C, Slack, iTerm2, Gemini roles.
-- Open: provisional items in ADR-0003, 0004 and 0005 await human confirmation. ADR-0004 F6 is decided: ingest always requires `source_commit` (contract rule).
-- Lesson: in this shell `grep` is a wrapper function. Use `/usr/bin/grep`, or run long jobs as tracked background tasks.
+- Task: Maestro MVP after the approved P5–P9 re-plan (IMPLEMENTATION_PLAN §7).
+- Done: P0–P4 (fake), P5 (real): `effort_map`, real-call cap, runtime commit with scope check, `flow doctor`, `flow demo --real`. Modes A and B completed on real CLIs (ADR-0006).
+- Verified: `docs/TEST_RESULTS.md` — 285 tests on Python 3.12 and 3.14; real A/B runs `done`; Codex reviews after P3, P4 and P5, all accepted findings fixed with regression tests.
+- Not verified: Gemini roles (agy is now 1.5.32, measured on 1.5.31), mode C, Slack, iTerm2. Codex never reports cost or the model actually used.
+- Open: provisional items in ADR-0003/0004/0005 await confirmation. The P5 real-call budget (~20) is used up; P8/P9 need their own approval. Maestro working dirs must not be under `~/.claude/` when Claude leads.
+- Lessons: `grep` in this shell is a wrapper (use `/usr/bin/grep`); run long jobs as tracked background tasks; zsh aborts a `&&` chain on an unmatched glob.
 
-**Next action:** Re-plan P5–P9 from the P1 measurements and the ADR-0005 deferrals, and get the plan re-approved before implementing anything further.
+**Next action:** Start P6 (question box, fake Slack bridge, reporting, `watch`, `dev/start`, `cancel`) with 0 real calls, per IMPLEMENTATION_PLAN §7.2.

@@ -2,7 +2,7 @@
 
 Maestro is a model-agnostic **multi-LLM orchestration runtime**. A chief orchestrator (Gemini via Antigravity CLI) turns a human request into a fixed brief and plan. Two equal execution leads, Claude Code and Codex, implement and review each other's work. Specialist roles help: a strategic advisor/academic writer and an operations assistant. A separate memory engine supplies project context through a common provider interface.
 
-> **Status: pre-alpha (phases P0–P4 done).** The run/review loop works end to end with **fake** model adapters. Real Claude/Codex/Gemini calls are not enabled yet. See [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) and [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md). Every capability is labelled **real** (verified against an installed CLI), **fake** (verified with a fake adapter), or **unverified**.
+> **Status: pre-alpha (phases P0–P5 done).** The run/review loop works end to end with fake adapters, and modes A and B have also completed on the **real** Claude Code and Codex CLIs (`maestro demo --real`, which makes paid calls). Gemini roles, mode C and Slack are not done yet. See [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md) and [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md). Every capability is labelled **real** (verified against an installed CLI), **fake** (verified with a fake adapter), or **unverified**.
 
 ## Try it (fake adapters, no accounts needed)
 
