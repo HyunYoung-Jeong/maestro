@@ -36,3 +36,9 @@ Each entry lists date, commit, command, and the result labelled **real** (instal
 | 2026-12-16 | P5 | `pytest tests packages` on Python 3.12.13 and 3.14.8 | fake (stub CLIs; real git/SQLite) | 285 passed on both |
 | 2026-12-16 | P5 | Independent Codex review of the P5 build | real (1 call) | 11 findings (7 high), all reproduced and fixed with regression tests; spot check: Claude envelope tests fail on the old rule |
 | 2026-12-16 | P5 | Real-call budget | — | 20 of ~20 approved used (7 probes, 12 demo calls, 1 review). Reported Claude cost ≈ $0.26 total; Codex unreported |
+| 2026-12-16 | P6 | Question box, routing checks, shared apply path, resume-once, waiting per task (spec §7 rows: 질문 세 건 / 되묻기·결정·재개 / 작업별 대기 / 중복·오래된 답·권한) | fake | pass (`tests/test_questions.py`, `tests/test_slack_bridge.py`); spot check: removing the answered-question guard fails 2 tests |
+| 2026-12-16 | P6 | Slack bridge: dedup, approver allowlist, redaction, outbox reconcile, disconnect/recover | fake (event fixtures, no token) | pass; real Socket Mode / Web API **unverified** (stub) |
+| 2026-12-16 | P6 | Periodic/final reports with a fake clock; `watch --once`; `cancel` | fake | pass (`test_reporting.py`, `test_watch_cancel.py`) |
+| 2026-12-16 | P6 | `maestro start` tmux layout | real tmux 3.8a on a private `-L` socket (killed after) + `--dry-run` | pass; iTerm2 `-CC` GUI **unverified** |
+| 2026-12-16 | P6 | `pytest tests packages` on Python 3.12 and 3.14 | fake (stub CLIs) | 333 passed on both; fake demos A/B `done` |
+| 2026-12-16 | P6 | Independent Codex review | — | **not run**: the approved real-call budget is used up; waiting for approval |
