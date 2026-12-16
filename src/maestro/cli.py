@@ -1,8 +1,9 @@
 """`maestro` CLI (`./dev/flow`): new, attach-request, attach-answer, submit, status, plan, models,
-context, memory, ready, review, reviews, respond, decide, resume, demo, and the hidden `_run-job`.
+context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
+cancel, start, doctor, demo, and the hidden `_run-job`.
 
-Every command prints one JSON object on stdout. Failures print {"ok": false, "error": ...}
-and exit 1.
+Every command prints one JSON object on stdout, except `watch` (one line per event). Failures
+print {"ok": false, "error": ...} and exit 1.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from . import context as ctx
 from . import decisions
 from . import memory_bridge
 from . import model_registry as mr
-from . import reviews, store, workspace
+from . import questions, reporting, reviews, slack_bridge, store, workspace
 from . import context_routing
 from .artifacts import pretty_json, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
@@ -208,6 +209,10 @@ def status(p: Project, run_id: str) -> dict:
             "last_event_seq": store.last_seq(p.conn, run_id), "next_command": next_command,
             "review_jobs": [{k: j[k] for k in ("job_id", "round", "state", "review_slot_id", "result_ref")}
                             for j in jobs],
+            "open_questions": [{k: q[k] for k in ("question_id", "state", "route", "slack_ts")} for q in
+                               p.conn.execute("SELECT * FROM questions WHERE run_id=? AND state IN ('open','held')"
+                                              " ORDER BY n", (run_id,))],
+            "waiting_tasks": questions.blocked_tasks(p.conn, run_id),
             "artifacts": artifacts}
 
 
@@ -379,6 +384,14 @@ def decide(p: Project, args) -> dict:
     if not args.file:
         raise MaestroError("decide needs --file (or --retry-commit)", code="invalid_input")
     doc = _json_input(args.file, "decision")
+    if args.question and args.scope == "run":  # the question box: same apply path as Slack answers
+        if not Q_ID_RE.match(args.question):
+            raise MaestroError(f"invalid question id {args.question!r}", code="invalid_question")
+        raw = _read_input(args.file)
+        return questions.apply_answer(p.root, p.conn, run_id, args.question, doc, source="terminal",
+                                      answer_key=f"terminal:{args.question}:{sha256(raw)}",
+                                      evidence={"source": "terminal", "verbatim": raw.decode("utf-8", "replace"),
+                                                "sha256": sha256(raw)})
     if args.scope == "run":
         return reviews.decide_run(p.root, p.conn, run_id, doc, args.question)
     # project scope: the user confirmed the target branch by naming it (§3.1)
@@ -415,6 +428,34 @@ def _commit(p: Project, run_id: str, did: str, branch: str, content: str, questi
     if result["status"] == "decision_pending":
         out["next_command"] = f"{FLOW} decide {run_id} --retry-commit --decision {did}"
     return out
+
+
+def cancel(p: Project, run_id: str) -> dict:
+    """Any non-terminal state -> cancelled; open questions, pending resumes and unsent Slack items end."""
+    with store.tx(p.conn):
+        run = p.run(run_id)
+        if run["state"] in TERMINAL:
+            raise MaestroError(f"run is already {run['state']}", code="run_closed")
+        store.apply_transition(p.conn, run_id, "cancel", {"by": "user"})
+        out = questions.cancel_open(p.conn, run_id)
+        out["outbox_cancelled"] = slack_bridge.cancel_run(p.conn, run_id)
+    return {"run_id": run_id, "state": "cancelled", **out}
+
+
+def watch(p: Project, run_id: str, once: bool, after: int, poll_s: float = 1.0) -> int:
+    """Print one line per event (append-only seq). Read-only: reconnecting changes no state."""
+    import time
+    p.run(run_id)
+    while True:
+        for e in p.conn.execute("SELECT * FROM events WHERE run_id=? AND seq>? ORDER BY seq", (run_id, after)):
+            after = e["seq"]
+            move = f" {e['from_state']}->{e['to_state']}" if e["to_state"] else ""
+            payload = {k: v for k, v in json.loads(e["payload"]).items() if k != "runtime"}
+            print(f"{e['seq']} {e['ts']} {e['type']}{move} {questions.redact(json.dumps(payload, ensure_ascii=False))}",
+                  flush=True)
+        if once or p.run(run_id)["state"] in TERMINAL:
+            return 0
+        time.sleep(poll_s)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -469,6 +510,20 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--restart", action="store_true")
     g.add_argument("--check", action="store_true")
     sub.add_parser("doctor")
+    s = sub.add_parser("ask")
+    s.add_argument("run_id")
+    s.add_argument("--file", required=True)
+    for name in ("questions", "report", "cancel"):
+        sub.add_parser(name).add_argument("run_id")
+    s = sub.add_parser("watch")
+    s.add_argument("run_id")
+    s.add_argument("--once", action="store_true")
+    s.add_argument("--from-seq", type=int, default=0)
+    s = sub.add_parser("start")
+    s.add_argument("--run")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--socket", help="tmux -L socket name (tests)")
+    s.add_argument("--no-attach", action="store_true")
     s = sub.add_parser("demo")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--fake", action="store_true")
@@ -489,6 +544,12 @@ def main(argv: list[str] | None = None) -> int:
             if not (args.fake or args.real):
                 raise MaestroError("choose `demo --fake` or `demo --real`", code="fake_required")
             out = demo(args.execution, args.dir, real=args.real)
+        elif args.cmd == "watch":
+            return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
+        elif args.cmd == "start":
+            from .terminal import start
+            out = start(ctx.project_root(Path.cwd()), args.run, args.socket, args.dry_run,
+                        False if args.no_attach else None)
         elif args.cmd == "doctor":
             from .doctor import report
             out = report(Path.cwd())
@@ -540,6 +601,18 @@ def _dispatch(p: Project, args) -> dict:
         return reviews.respond(p.root, p.conn, args.run_id, _json_input(args.file, "response"))
     if c == "decide":
         return decide(p, args)
+    if c == "ask":
+        p.run(args.run_id)
+        return questions.ask(p.root, p.conn, args.run_id, _json_input(args.file, "question"))
+    if c == "questions":
+        p.run(args.run_id)
+        return questions.listing(p.conn, args.run_id)
+    if c == "report":  # on demand: never moves the periodic cursor
+        p.run(args.run_id)
+        s = reporting.summary(p.root, p.conn, args.run_id)
+        return {**s, "text": reporting.render(s)}
+    if c == "cancel":
+        return cancel(p, args.run_id)
     if c == "resume":
         p.run(args.run_id)
         return reviews.resume(p.root, p.conn, args.run_id, restart=args.restart, check=args.check)

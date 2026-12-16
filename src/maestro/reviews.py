@@ -778,7 +778,9 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         val = conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? ORDER BY id DESC LIMIT 1",
                            (run_id, latest["candidate_id"])).fetchone()
         blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
-        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking:
+        from . import questions  # late: questions imports this module
+        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
+                and not questions.plan_tasks_blocked(conn, root, run):  # required questions answered first
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
@@ -819,13 +821,16 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
     """`flow resume ID [--restart | --check]`: recover interrupted/failed jobs of the current round.
     Selection and requeue happen under one write lock, and each requeue is conditional on the job
     row as observed, so concurrent resumes restart a job exactly once."""
+    from . import questions  # late: questions imports this module
     reconcile(conn, run_id)
+    resumed_tasks = questions.consume_resumes(root, conn, run_id)  # answers committed before a restart
     requeued = []
     with store.tx(conn):
         run = store.get_run(conn, run_id)
         jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
         stuck = [j for j in jobs if j["state"] in ("interrupted", "failed")]
-        out = {"run_id": run_id, "state": run["state"], "jobs": [job_view(j) for j in stuck]}
+        out = {"run_id": run_id, "state": run["state"], "jobs": [job_view(j) for j in stuck],
+               "resumed_tasks": resumed_tasks}
         if run["state"] not in ("interrupted", "reviewing") or not stuck:
             return {**out, "resumed": [], "next_command": next_command(conn, run_id)}
         if not (restart or check):
@@ -873,7 +878,9 @@ def next_command(conn, run_id: str) -> str | None:
     if s == "responding":
         return f"{FLOW} respond {run_id} --file FILE"
     if s == "needs_decision":
-        return f"{FLOW} decide {run_id} --file FILE"
+        q = conn.execute("SELECT question_id FROM questions WHERE run_id=? AND state IN ('open','held') ORDER BY n"
+                         " LIMIT 1", (run_id,)).fetchone()
+        return f"{FLOW} decide {run_id} --question {q[0]} --file FILE" if q else f"{FLOW} decide {run_id} --file FILE"
     if s == "interrupted":
         return f"{FLOW} resume {run_id} --restart"
     return None

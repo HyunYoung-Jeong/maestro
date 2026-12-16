@@ -150,8 +150,9 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
-    from . import decisions, memory_bridge  # late: both import this module
-    conn.executescript(memory_bridge.SCHEMA + decisions.SCHEMA)
+    from . import decisions, memory_bridge, questions, reporting, slack_bridge  # late: they import this module
+    conn.executescript(memory_bridge.SCHEMA + decisions.SCHEMA + questions.SCHEMA + slack_bridge.SCHEMA
+                       + reporting.SCHEMA)
     return conn
 
 

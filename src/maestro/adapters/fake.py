@@ -6,7 +6,8 @@ Scenario: {(role, n): step, role: step} where n is the 1-based call number for t
     {"failure": "<kind>"}           any of base.FAILURES
     {"delay": seconds}              sleeps; >= budget.timeout_s yields "timeout"
     {"write": {"rel/path": "text"}} implement: files written into the worktree
-Missing step -> review returns {"findings": []}, implement writes nothing.
+    {"classification": {...}}       classify (question routing, P6): returned as the payload
+Missing step -> review returns {"findings": []}, implement writes nothing, classify routes to "human".
 """
 
 from __future__ import annotations
@@ -68,4 +69,13 @@ class FakeAdapter:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, "utf-8")
         res.payload = {"result": step.get("result", "fake implementation done")}
+        return res
+
+    def classify(self, cwd: Path, role_cfg: dict, *, prompt: str, job_id: str,
+                 attempt_id: str | None = None) -> InvocationResult:
+        """Question classification (Neon, spec 4.7). Real Neon calls are P8; only fake exists."""
+        res, step = self._step("classify", role_cfg, job_id, None, attempt_id, cwd)
+        res.extra["prompt"] = prompt
+        if not res.failure:
+            res.payload = step.get("classification") or {"route": "human"}
         return res

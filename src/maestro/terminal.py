@@ -1,0 +1,78 @@
+"""`maestro start` (spec 5): one tmux session per repository with four areas
+(lead A, lead B, watch, status/questions). Re-running only attaches; opening or re-attaching
+never starts a model or worker. iTerm2 enters it with `tmux -CC attach -t <name>`.
+
+Only tmux options checked against `man tmux` of the installed 3.8a are used: -L, has-session -t,
+new-session -d -s -P -F, split-window -h -v -t -P -F, select-layout -t tiled, send-keys -t,
+attach -t. Every command is an argument array.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from . import MaestroError
+from .artifacts import sha256
+from .context import git
+
+FLOW = "./dev/flow"
+
+
+def session_name(root: Path) -> str:
+    """Unique per repository: the git common dir (shared by its worktrees) hashed, plus its name."""
+    common = Path(git(root, "rev-parse", "--git-common-dir").strip())
+    common = (common if common.is_absolute() else root / common).resolve()
+    base = common.parent.name if common.name == ".git" else common.name
+    base = re.sub(r"[^A-Za-z0-9_-]+", "-", base).strip("-")[:32] or "repo"
+    return f"maestro-{base}-{sha256(str(common).encode())[:10]}"
+
+
+def _panes(run_id: str | None) -> list[str]:
+    watch = f"{FLOW} watch {run_id}" if run_id else f"echo 'watch: {FLOW} watch RUN_ID'"
+    status = f"{FLOW} status {run_id} && {FLOW} questions {run_id}" if run_id else \
+        f"echo 'status: {FLOW} status RUN_ID; {FLOW} questions RUN_ID'"
+    return ["echo 'lead A: start the lead session here'", "echo 'lead B: start the lead session here'",
+            watch, status]
+
+
+def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_run: bool = False,
+          attach: bool | None = None) -> dict:
+    tm = ["tmux", *(["-L", socket] if socket else [])]
+    name = session_name(root)
+    target = f"={name}"
+    hint = [*tm, "-CC", "attach", "-t", name]
+    out = {"session": name, "socket": socket, "iterm2_hint": " ".join(hint), "attach": [*tm, "attach", "-t", target]}
+    if not dry_run and shutil.which("tmux") is None:
+        raise MaestroError("tmux is not installed", code="tmux_missing", **out)
+    exists = not dry_run and subprocess.run([*tm, "has-session", "-t", target], cwd=root,
+                                            capture_output=True).returncode == 0
+    planned, panes = [], ["{pane_A}", "{pane_B}", "{pane_watch}", "{pane_status}"]
+
+    def run(argv: list[str]) -> str:
+        planned.append(argv)
+        if dry_run:
+            return ""
+        p = subprocess.run(argv, cwd=root, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise MaestroError(f"tmux {argv[len(tm)]} failed: {p.stderr.strip()}", code="tmux_error")
+        return p.stdout.strip()
+
+    if not exists:
+        fmt = ["-P", "-F", "#{pane_id}"]
+        a = run([*tm, "new-session", "-d", "-s", name, *fmt]) or panes[0]
+        b = run([*tm, "split-window", "-h", "-t", a, *fmt]) or panes[1]
+        w = run([*tm, "split-window", "-v", "-t", a, *fmt]) or panes[2]
+        s = run([*tm, "split-window", "-v", "-t", b, *fmt]) or panes[3]
+        run([*tm, "select-layout", "-t", a, "tiled"])
+        for pane, cmd in zip((a, b, w, s), _panes(run_id)):
+            run([*tm, "send-keys", "-t", pane, cmd, "Enter"])
+    out.update(created=not exists and not dry_run, existed=exists, commands=planned, dry_run=dry_run)
+    if attach is None:
+        attach = sys.stdin.isatty() and sys.stdout.isatty()
+    if attach and not dry_run:
+        subprocess.run(out["attach"], cwd=root)
+    return out

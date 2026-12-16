@@ -1,0 +1,138 @@
+"""Periodic and on-demand run reports (spec 4.7 "정기 보고"), built deterministically by the runtime
+(Hydrogen/Neon drafting is P8).
+
+`[reporting] interval_minutes` (default 60). Interval k = floor((now - run created_at) / interval).
+`tick(now)` writes at most one periodic report per (run, k), only when work/decision events
+happened since the last periodic report; several missed intervals merge into one; a restart
+finds the same key and schedules nothing new. Done/cancelled runs stop periodic reports; a done
+run gets one immediate final report. `summary()` (used by `flow report` and Slack status
+queries) never moves the periodic cursor. Reports go to the Slack outbox.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import MaestroError
+from . import reviews, store
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS reports (
+  run_id TEXT NOT NULL,
+  report_key TEXT NOT NULL,          -- periodic:<k> | final
+  from_seq INTEGER NOT NULL,         -- exclusive
+  to_seq INTEGER NOT NULL,           -- inclusive: the periodic cursor
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, report_key)
+);
+"""
+
+DEFAULT_INTERVAL = 60
+# Polls and message traffic are not progress.
+NOISE = ("review_polled", "report_recorded", "question_merged")
+NOISE_PREFIX = ("slack_",)
+
+
+def interval_minutes(root: Path) -> float:
+    v = reviews.config(root).get("reporting", {}).get("interval_minutes", DEFAULT_INTERVAL)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+        raise MaestroError("[reporting] interval_minutes must be a positive number", code="invalid_config")
+    return v
+
+
+def _cursor(conn, run_id: str) -> int:
+    row = conn.execute("SELECT MAX(to_seq) FROM reports WHERE run_id=? AND report_key LIKE 'periodic:%'",
+                       (run_id,)).fetchone()
+    return row[0] or 0
+
+
+def _progress(conn, run_id: str, after: int) -> list:
+    rows = conn.execute("SELECT * FROM events WHERE run_id=? AND seq>? ORDER BY seq", (run_id, after)).fetchall()
+    return [r for r in rows if r["type"] not in NOISE and not r["type"].startswith(NOISE_PREFIX)]
+
+
+def summary(root: Path, conn, run_id: str, after: int | None = None) -> dict:
+    """Allowlisted fields only (ids, counts, states); no diffs, logs or free text from models."""
+    from . import questions
+    run = store.get_run(conn, run_id)
+    after = _cursor(conn, run_id) if after is None else after
+    events = _progress(conn, run_id, after)
+    types = [e["type"] for e in events]
+    plan = reviews.plan_of(conn, root, run) if run["plan_version"] else None
+    resolved = []
+    for e in events:
+        if e["type"] == "question_answered":
+            p = json.loads(e["payload"])
+            resolved.append({"question_id": p["question_id"], "source": p["source"], "choice": p.get("choice")})
+    open_qs = [{"question_id": q["question_id"], "route": q["route"], "state": q["state"], "slack_ts": q["slack_ts"]}
+               for q in conn.execute("SELECT * FROM questions WHERE run_id=? AND state IN ('open','held') ORDER BY n",
+                                     (run_id,))]
+    budget = None
+    if plan:
+        max_rounds, _ = reviews._limits(conn, run_id, plan)
+        used = conn.execute("SELECT COALESCE(MAX(round), 0) FROM review_jobs WHERE run_id=? AND plan_version=?",
+                            (run_id, run["plan_version"])).fetchone()[0]
+        budget = {"review_rounds_used": used, "max_review_rounds": max_rounds}
+    return {"run_id": run_id, "state": run["state"], "mode": plan["mode"] if plan else None,
+            "since_seq": after, "to_seq": events[-1]["seq"] if events else after, "changes": len(events),
+            "completed": {"review_jobs_done": types.count("review_job_done"),
+                          "validations": types.count("validation_recorded"),
+                          "tasks_resumed": types.count("task_resumed"),
+                          "run_done": "completion_verified" in types},
+            "resolved_questions": resolved,
+            "in_progress": {"state": run["state"], "waiting_tasks": questions.blocked_tasks(conn, run_id)},
+            "decisions_needed": [q for q in open_qs if q["route"] in questions.PERSON],
+            "review_budget": budget}
+
+
+def render(s: dict) -> str:
+    from .questions import redact
+    lines = [f"[{s['run_id']}] {s['state']} · mode {s['mode']} · {s['changes']} changes"]
+    c = s["completed"]
+    lines.append(f"done: reviews {c['review_jobs_done']}, validations {c['validations']}, "
+                 f"resumed {c['tasks_resumed']}" + (" · run complete" if c["run_done"] else ""))
+    if s["resolved_questions"]:
+        lines.append("resolved: " + ", ".join(f"{q['question_id']} ({q['source']})" for q in s["resolved_questions"]))
+    if s["in_progress"]["waiting_tasks"]:
+        lines.append("waiting: " + ", ".join(f"{t} on {'/'.join(q)}" for t, q in s["in_progress"]["waiting_tasks"].items()))
+    if s["decisions_needed"]:
+        lines.append("needs your decision: " + ", ".join(q["question_id"] for q in s["decisions_needed"]))
+    if s["review_budget"]:
+        b = s["review_budget"]
+        lines.append(f"review rounds {b['review_rounds_used']}/{b['max_review_rounds']}")
+    return redact("\n".join(lines))
+
+
+def _record(root, conn, run_id, key: str, s: dict) -> dict:
+    """Inside tx: report row + outbox item (one per key, so a restart never sends it twice)."""
+    from .slack_bridge import enqueue
+    conn.execute("INSERT INTO reports VALUES (?,?,?,?,?,?)",
+                 (run_id, key, s["since_seq"], s["to_seq"], json.dumps(s), store.now()))
+    enqueue(conn, f"report:{run_id}:{key}", run_id, None, "report", render(s))
+    store.append_event(conn, run_id, "report_recorded", {"report_key": key, "to_seq": s["to_seq"]})
+    return {"report_key": key, **s}
+
+
+def tick(root: Path, conn, run_id: str, now: datetime | None = None) -> dict | None:
+    """Called by the scheduler loop (and tests, with a fake clock). Returns the report written, if any."""
+    now = now or datetime.now(timezone.utc)
+    with store.tx(conn):
+        run = store.get_run(conn, run_id)
+        exists = lambda key: conn.execute("SELECT 1 FROM reports WHERE run_id=? AND report_key=?",
+                                          (run_id, key)).fetchone()
+        if run["state"] in ("done", "cancelled"):
+            if run["state"] == "done" and not exists("final"):  # final result: immediately
+                return _record(root, conn, run_id, "final", summary(root, conn, run_id))
+            return None
+        k = int((now - datetime.fromisoformat(run["created_at"])).total_seconds() // (interval_minutes(root) * 60))
+        last = conn.execute("SELECT MAX(CAST(substr(report_key, 10) AS INTEGER)) FROM reports WHERE run_id=? AND"
+                            " report_key LIKE 'periodic:%'", (run_id,)).fetchone()[0] or 0
+        if k < 1 or k <= last:
+            return None
+        s = summary(root, conn, run_id)
+        if not s["changes"]:  # nothing changed: skip this interval
+            return None
+        return _record(root, conn, run_id, f"periodic:{k}", s)  # missed intervals merge into this one
