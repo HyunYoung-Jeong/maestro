@@ -39,3 +39,15 @@
 | R6 | The respond author is the plan's task owner (the calling session isn't authenticated yet). A response for an old plan version, candidate or round is history only |
 | R7 | `flow context ID --task` moves `specified → implementing` (the lead has received its packet) |
 | R8 | Deferred commands: `doctor`, `start`, `watch`, `ask`, `questions`, `report`, `specialists`, `cancel`, and all of mode C (refused with `mode_not_implemented`) |
+
+## Amendments after the P4 independent review (same day)
+| # | Change |
+|---|---|
+| R1′ | Checks run in a run-owned detached checkout of `candidate_sha` (removed afterwards), and the reviewer packet is built from that same checkout, never from the lead's worktree. A check that changes the checkout records `tree_modified` (failed). A plan with no checks is `not_run` and blocks review |
+| R5′ | A required slot with more than one phase is refused at review request (`phase_not_implemented`) instead of silently running only its first phase. Completion needs a done job and a response for every planned required (slot, phase) |
+| R9 | Candidates are recorded once and never replaced; "latest" is the highest per-run `seq`. `ready` is only allowed in `implementing` |
+| R10 | A review request pins the plan and brief versions it started with and fails with `version_conflict` if they change before its jobs are inserted |
+| R11 | Restart, liveness reconciliation and the worker's failure update are conditional on the observed state, pid, attempt and heartbeat, so a replacement worker is never interrupted or duplicated. The fake call number is allocated in the same transaction as the invocation row |
+| R12 | Run artifacts (findings included) go through `store.freeze`: the DB record is authoritative and unrecorded leftovers may be replaced (generalizes ADR-0003 R11) |
+| R13 | A project decision resolves the run's `needs_decision` once committed, including via `--retry-commit` |
+| R14 | Schema change (`candidates.seq`) without a migration: state from earlier dev builds must be deleted. Migrations start with the first tagged release (ADR-0001 C3) |
