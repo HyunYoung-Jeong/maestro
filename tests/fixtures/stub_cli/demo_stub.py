@@ -47,7 +47,7 @@ elif name == "codex":
         lead()
     text = json.dumps({"findings": findings()}) if review else "edited calc/stats.py"
     for ev in ({"type": "thread.started", "thread_id": "thr-1"}, {"type": "turn.started"},
-               {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+               {"type": "item.completed", "item": {"type": "agent_message", "text": text, "phase": "final_answer"}},
                {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 3}}):
         print(json.dumps(ev))
 else:

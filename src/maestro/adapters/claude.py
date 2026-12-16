@@ -6,10 +6,11 @@ import json
 import uuid
 from pathlib import Path
 
+from . import base
 from .base import Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
 
 NAME = "claude"
-EFFORT_FLAGS = {"--effort": ""}
+EFFORT_FLAGS = base.EFFORT_FLAGS[NAME]
 BASE = ["-p", "--output-format", "json"]
 # Reviewer isolation (ADR-0002 matrix rows "Global user instructions blocked", "Read-only reviewer").
 REVIEW_ISO = ["--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
@@ -35,9 +36,19 @@ def _prepare(role_cfg, budget: Budget, res: InvocationResult) -> list[str] | Non
 
 
 def _parse(res: InvocationResult, stdout: str | None):
-    """Harvest session/model/usage from the result object; return it (or None if unusable)."""
+    """Harvest session/model/usage from the result object; return it (or None if unusable).
+    Success is only `type: result, subtype: success, is_error: false` (Step 0 / P5 outputs)."""
     if stdout is None:
         return None
+    try:
+        return _envelope(res, stdout)
+    except Exception as e:  # noqa: BLE001 - odd nesting (modelUsage: [1], ...) is malformed output
+        if not res.failure:
+            res.fail("malformed_json", f"unparseable result envelope: {type(e).__name__}: {e}")
+        return None
+
+
+def _envelope(res: InvocationResult, stdout: str):
     try:
         doc = json.loads(stdout) if stdout.strip() else None
     except json.JSONDecodeError as e:
@@ -48,8 +59,10 @@ def _parse(res: InvocationResult, stdout: str | None):
                        else ("malformed_json", f"stdout is not a JSON object: {doc}")))
         return None
     res.session_id = doc.get("session_id") or res.session_id
-    models = sorted({m.get("canonicalModel") or k for k, m in (doc.get("modelUsage") or {}).items()
-                     if isinstance(m, dict)})
+    usage_by_model = doc.get("modelUsage") or {}
+    if not isinstance(usage_by_model, dict):
+        raise TypeError(f"modelUsage is {type(usage_by_model).__name__}, not an object")
+    models = sorted({m.get("canonicalModel") or k for k, m in usage_by_model.items() if isinstance(m, dict)})
     if models:
         res.observed_model = ",".join(models)
     if "usage" in doc or "total_cost_usd" in doc:
@@ -59,8 +72,10 @@ def _parse(res: InvocationResult, stdout: str | None):
     res.extra["subtype"] = doc.get("subtype")
     if res.failure:
         return None
-    if doc.get("is_error"):  # rule 2: never success, never "no changes"
-        res.fail("aborted", f"is_error: {doc.get('subtype')} {doc.get('errors')}")
+    # rule 2: never success, never "no changes" (e.g. exit 0 with subtype error_max_budget_usd)
+    if doc.get("type") != "result" or doc.get("subtype") != "success" or doc.get("is_error") is not False:
+        res.fail("aborted", f"not a successful result: type={doc.get('type')!r} subtype={doc.get('subtype')!r} "
+                 f"is_error={doc.get('is_error')!r} {doc.get('errors') or ''}")
         return None
     return doc
 

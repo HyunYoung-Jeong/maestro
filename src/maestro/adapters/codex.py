@@ -13,11 +13,12 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import base
 from .base import (Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model,
                    run_cli, safe_positional)
 
 NAME = "codex"
-EFFORT_FLAGS = {"-c": "model_reasoning_effort="}
+EFFORT_FLAGS = base.EFFORT_FLAGS[NAME]
 # Rule 4 + baseline.py reviewer argv.
 REVIEW_ISO = ["-s", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules",
               "--skip-git-repo-check"]
@@ -39,10 +40,20 @@ def _isolated_home():
 
 
 def _parse(res: InvocationResult, stdout: str | None) -> str | None:
-    """Read the event stream: thread id, usage, and the final agent_message text."""
     if stdout is None:
         return None
-    final = None
+    try:
+        return _events(res, stdout)
+    except Exception as e:  # noqa: BLE001 - odd nesting (item: [1], ...) is malformed output
+        if not res.failure:
+            res.fail("malformed_json", f"unparseable event stream: {type(e).__name__}: {e}")
+        return None
+
+
+def _events(res: InvocationResult, stdout: str) -> str | None:
+    """Read the event stream: thread id, usage, and the final answer of the last completed turn
+    (an agent_message with phase final_answer; commentary messages never count)."""
+    final = turn_final = None
     completed = errored = False
     for n, line in enumerate(stdout.splitlines(), 1):
         if not line.strip():
@@ -54,28 +65,33 @@ def _parse(res: InvocationResult, stdout: str | None) -> str | None:
                 res.fail("malformed_json", f"event line {n} is not JSON")
             return None
         if not isinstance(ev, dict):
-            continue
+            raise TypeError(f"event line {n} is {type(ev).__name__}, not an object")
         kind = ev.get("type")
         if kind == "thread.started":
             res.session_id = ev.get("thread_id") or res.session_id
+        elif kind == "turn.started":
+            turn_final, completed = None, False
         elif kind == "turn.completed":
-            completed = True
+            completed, final = True, turn_final
             if isinstance(ev.get("usage"), dict):
                 res.usage, res.usage_reason = {"tokens": ev["usage"]}, None
         elif kind in ("turn.failed", "error"):
             errored = True
             res.extra.setdefault("errors", []).append(ev)
         elif kind == "item.completed":
-            item = ev.get("item") or {}
-            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                final = item["text"]
+            item = ev.get("item")
+            if not isinstance(item, dict):
+                raise TypeError(f"event line {n}: item is {type(item).__name__}, not an object")
+            if (item.get("type") == "agent_message" and item.get("phase") == "final_answer"
+                    and isinstance(item.get("text"), str)):
+                turn_final = item["text"]
     if res.failure:
         return None
-    if errored or (final is not None and not completed):
+    if errored or (turn_final is not None and not completed):
         res.fail("aborted", f"turn did not complete: {res.extra.get('errors')}")
         return None
     if final is None:
-        res.fail("missing_result", "no agent_message in event stream")
+        res.fail("missing_result", "no final_answer agent_message in a completed turn")
         return None
     return final
 

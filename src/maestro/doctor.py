@@ -1,5 +1,5 @@
-"""`flow doctor`: an offline environment report. It never calls a model: the only processes it
-starts are `git --version` and `<cli> --version` for CLIs found on PATH."""
+"""`flow doctor`: an offline environment report. Only version checks (`git --version`,
+`<cli> --version` for CLIs found on PATH) and read-only local git queries; no model calls."""
 
 from __future__ import annotations
 

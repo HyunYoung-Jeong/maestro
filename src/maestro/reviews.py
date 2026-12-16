@@ -7,7 +7,9 @@ Single-lead modes only (claude_lead / codex_lead). Mode C (parallel) is not impl
 Config (`orchestration/config.toml`):
     [checks.<id>]  command = ["argv", ...]   # absent command -> recorded as "not_run" (never "passed")
                    timeout_seconds = 600
-    [adapters]     mode = "fake" | "real"     # env MAESTRO_ADAPTERS overrides; default "real"
+    [adapters]     mode = "fake" | "real"     # env MAESTRO_ADAPTERS overrides; default "real".
+                                              # Read once, at the run's first submit, and pinned in
+                                              # its routing snapshot (run_mode); never re-read mid-run.
                    scenario = "path.json"     # fake scenario, repo-relative; env MAESTRO_FAKE_SCENARIO
     [review]       wait_seconds = 60, timeout_seconds = 1800, max_usd = <float, claude only>
 
@@ -31,6 +33,7 @@ from pathlib import Path
 from . import MaestroError
 from . import memory_bridge, packets, prompts, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
+from .adapters.base import new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
 from . import model_registry as mr
 from .context import git
@@ -110,14 +113,25 @@ def role_cfg(conn, root: Path, run, role: str) -> dict:
     return {**routing["roles"][role], "role": role}
 
 
+def run_mode(conn, root: Path, run) -> str:
+    """The adapters mode pinned in the run's routing snapshot at its first submit. Config and env
+    changes after that never switch a run between fake and real."""
+    if run["plan_version"] is None:
+        raise MaestroError("the run has no submitted plan", code="no_plan")
+    mode = _frozen_json(conn, root, run["run_id"], f"routing-v{run['plan_version']}.json").get("adapters_mode")
+    if mode not in ("fake", "real"):
+        raise MaestroError("the routing snapshot has no pinned adapters mode", code="invalid_models")
+    return mode
+
+
 def _check_roles(conn, root: Path, run, roles) -> None:
     """Real mode refuses before any state change or job when a role is unconfigured."""
-    if adapter_mode(root) == "fake":
+    if run_mode(conn, root, run) == "fake":
         return
     status = {}
-    for r in roles:
+    for r in roles:  # recomputed from the frozen role config with the current validation rules
         cfg = role_cfg(conn, root, run, r)
-        status[r] = cfg.get("real_status") or mr.real_status(cfg["model_id"], cfg["effort"], cfg.get("effort_map"))
+        status[r] = mr.real_status(cfg["model_id"], cfg["effort"], cfg.get("effort_map"), cfg["adapter"])
     bad = {r: v for r, v in status.items() if v != "configured"}
     if bad:
         raise MaestroError(f"roles not configured for real calls: {sorted(bad)} (set model_id and an "
@@ -140,24 +154,35 @@ def _scenario(root: Path) -> dict:
     return out
 
 
-def _adapter_name(conn, root: Path, run_id: str, role: str) -> str:
-    if adapter_mode(root) == "fake":
+def _adapter_name(conn, root: Path, run, role: str) -> str:
+    """Resolved once per invocation and stored on its row; the call uses only that name."""
+    if run_mode(conn, root, run) == "fake":
         return FakeAdapter.name
-    return role_cfg(conn, root, store.get_run(conn, run_id), role)["adapter"]
+    return role_cfg(conn, root, run, role)["adapter"]
 
 
-def _adapter(conn, root: Path, run_id: str, role: str, method: str, call_no: int):
-    """call_no comes from _start_invocation (allocated with the invocation row)."""
-    if adapter_mode(root) == "fake":
+def _adapter(root: Path, name: str, role: str, method: str, call_no: int):
+    """`name` is the invocation row's adapter; call_no comes from _start_invocation."""
+    if name == FakeAdapter.name:
         fake = FakeAdapter(_scenario(root))
         fake._n[(method, role)] = call_no - 1  # the adapter adds 1 for this call
         return fake
-    return ADAPTERS[_adapter_name(conn, root, run_id, role)]
+    return ADAPTERS[name]
+
+
+def _invoke(root: Path, name: str, cfg: dict, method: str, call_no: int, job_id: str, attempt_id: str,
+            cwd: Path, call):
+    """Run `call(adapter)`. Any exception becomes a failed result, so the invocation row is
+    always finished (never left in flight by an adapter bug)."""
+    try:
+        return call(_adapter(root, name, cfg["role"], method, call_no))
+    except Exception as e:  # noqa: BLE001
+        return new_result(name, cfg, job_id, attempt_id, cwd).fail("adapter_error", f"{type(e).__name__}: {e}")
 
 
 def real_cap(conn, root: Path, run_id: str) -> int | None:
     """Per-run cap on real invocations (None in fake mode). Decisions may add `extra_real_calls`."""
-    if adapter_mode(root) == "fake":
+    if run_mode(conn, root, store.get_run(conn, run_id)) == "fake":
         return None
     cap = config(root).get("review", {}).get("max_real_calls", DEFAULT_MAX_REAL_CALLS)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
@@ -358,8 +383,8 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
     packet_dir = _materialized(conn, root, j)
     prompt = prompts.reviewer(packets.load_packet(conn, root, run_id, j["packet_id"]))
     try:
-        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", j["role"],
-                                                  _adapter_name(conn, root, run_id, j["role"]),
+        name = _adapter_name(conn, root, run, j["role"])
+        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", j["role"], name,
                                                   real_cap(conn, root, run_id))
     except MaestroError as e:
         if e.code != "real_call_cap":
@@ -372,9 +397,10 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
                 store.apply_transition(conn, run_id, "decision_required",
                                        {"reason": "real_call_cap", **e.details})
         return {"job_id": job_id, "state": "failed", "failure": "real_call_cap"}
-    adapter = _adapter(conn, root, run_id, j["role"], "review", n)
-    res = adapter.review(packet_dir, FINDINGS_SCHEMA, cfg, _budget(root), prompt=prompt,
-                         out_dir=_job_dir(root, j) / "attempts", job_id=job_id, attempt_id=attempt_id)
+    res = _invoke(root, name, cfg, "review", n, job_id, attempt_id, packet_dir,
+                  lambda a: a.review(packet_dir, FINDINGS_SCHEMA, cfg, _budget(root), prompt=prompt,
+                                     out_dir=_job_dir(root, j) / "attempts", job_id=job_id,
+                                     attempt_id=attempt_id))
     if res.ok:
         ids = [f["id"] for f in res.payload["findings"]]
         if len(ids) != len(set(ids)):
@@ -816,6 +842,7 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
             missing = [j["job_id"] for j in stuck if j["job_id"] not in found]
             return {**out, "state": store.get_run(conn, run_id)["state"], "resumed": found, "no_result": missing,
                     "next_command": f"{FLOW} resume {run_id} --restart" if missing else next_command(conn, run_id)}
+        _check_roles(conn, root, run, sorted({j["role"] for j in stuck}))  # under the pinned mode
         for j in stuck:
             cur = conn.execute("UPDATE review_jobs SET state='queued', pid=NULL, failure=NULL, failure_detail=NULL,"
                                " created_ts=?, updated_at=? WHERE job_id=? AND state=? AND attempts=? AND pid IS ?",
@@ -888,23 +915,41 @@ def _previous_findings(conn, root: Path, run, task_id: str) -> list[dict]:
     return [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _findings(conn, root, j)]
 
 
+def _stage(wt: Path, paths: list[str]) -> None:
+    git(wt, "add", "-A", "--", *(f":(literal){p}" for p in paths))
+
+
+def _staged_paths(wt: Path) -> set[str]:
+    """Both sides of every staged change (renames included), from `git diff --cached -z -M`."""
+    fields = git(wt, "diff", "--cached", "--name-status", "-z", "-M", "--no-ext-diff").split("\0")
+    out, i = set(), 0
+    while i < len(fields) and fields[i]:
+        n = 2 if fields[i][0] in "RC" else 1
+        out.update(fields[i + 1:i + 1 + n])
+        i += 1 + n
+    return out
+
+
 def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
     """Headless lead step: the role's adapter edits the worktree (real leads never commit), then the
     runtime checks the scope of the actual Git changes and commits them under its own identity."""
+    run = store.get_run(conn, run_id)
+    plan = plan_of(conn, root, run)
+    task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
+    if task is not None:  # before the worktree, packet or any transition (unknown task: start_task says so)
+        _check_roles(conn, root, run, [f"{task['owner']}_lead"])
     st = start_task(root, conn, run_id, task_id)
     if st["state"] != "implementing":
         raise MaestroError(f"lead can implement only while implementing (state {st['state']})",
                            code="invalid_state")
     run = store.get_run(conn, run_id)
-    _check_roles(conn, root, run, [st["role"]])
-    plan = plan_of(conn, root, run)
-    task = next(t for t in plan["tasks"] if t["task_id"] == task_id)
     prompt = prompts.lead(packets.load_packet(conn, root, run_id, st["packet_id"]), task,
                           _previous_findings(conn, root, run, task_id))
     job_id = f"lead-{task_id}-{uuid.uuid4().hex[:8]}"
+    cfg, wt = role_cfg(conn, root, run, st["role"]), Path(st["worktree"])
+    name = _adapter_name(conn, root, run, st["role"])
     try:
-        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"],
-                                                  _adapter_name(conn, root, run_id, st["role"]),
+        inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"], name,
                                                   real_cap(conn, root, run_id))
     except MaestroError as e:
         if e.code != "real_call_cap":
@@ -914,10 +959,10 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
                 store.apply_transition(conn, run_id, "decision_required", {"reason": "real_call_cap", **e.details})
         raise MaestroError(str(e), code="real_call_cap", next_command=next_command(conn, run_id),
                            **e.details) from None
-    adapter = _adapter(conn, root, run_id, st["role"], "implement", n)
-    res = adapter.implement(Path(st["worktree"]), Path(st["packet_dir"]), role_cfg(conn, root, run, st["role"]),
-                            prompt=prompt, out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
-                            job_id=job_id, budget=_budget(root), attempt_id=attempt_id)
+    res = _invoke(root, name, cfg, "implement", n, job_id, attempt_id, wt,
+                  lambda a: a.implement(wt, Path(st["packet_dir"]), cfg, prompt=prompt,
+                                        out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
+                                        job_id=job_id, budget=_budget(root), attempt_id=attempt_id))
     with store.tx(conn):
         _finish_invocation(conn, inv_id, res)
         store.append_event(conn, run_id, "lead_invocation", {"job_id": job_id, "role": st["role"], "ok": res.ok,
@@ -925,7 +970,6 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
     if not res.ok:
         raise MaestroError(f"lead implementation failed: {res.failure}", code="implement_failed",
                            failure=res.failure, detail=res.failure_detail)
-    wt = Path(st["worktree"])
     check = workspace.scope_check(root, task_id, run["base_sha"], task["owned_paths"], worktree=wt)
     if check["violations"]:  # nothing is committed; the worktree is left for the lead to fix
         with store.tx(conn):
@@ -933,8 +977,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
                                {"job_id": job_id, "paths": sorted({v["path"] for v in check["violations"]})})
         raise MaestroError("the lead changed files outside its owned paths", code="scope_violation",
                            violations=check["violations"])
-    git(wt, "add", "-A", "--", ".")
-    if not git(wt, "diff", "--cached", "--name-only", "-z"):
+    approved = sorted({c["path"] for c in check["uncommitted"]})
+    if not approved:
         # a lead call that changed nothing must not buy another review of the same code
         with store.tx(conn):
             store.append_event(conn, run_id, "lead_no_changes", {"job_id": job_id, "role": st["role"]})
@@ -943,6 +987,16 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
                                        {"reason": "lead_no_changes", "job_id": job_id})
         raise MaestroError("the lead call changed no files; nothing new to review", code="lead_no_changes",
                            job_id=job_id, next_command=next_command(conn, run_id))
+    _stage(wt, approved)  # exactly the paths the scope check saw, never `add -A .`
+    staged = _staged_paths(wt)
+    stray = sorted(p for p in staged if p not in approved or not workspace.in_scope(p, task["owned_paths"]))
+    if stray or not staged:
+        git(wt, "reset", "-q")  # unstage; the worktree files are left as they are
+        with store.tx(conn):
+            store.append_event(conn, run_id, "lead_scope_violation", {"job_id": job_id, "paths": stray,
+                                                                      "reason": "staged index mismatch"})
+        raise MaestroError("staged changes differ from the scope-checked changes; nothing committed",
+                           code="scope_violation", staged=sorted(staged), approved=approved, stray=stray)
     proc = subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", f"maestro: {task_id} lead changes"],
                           capture_output=True, text=True, env={**os.environ, **RUNTIME_AUTHOR})
     if proc.returncode != 0:

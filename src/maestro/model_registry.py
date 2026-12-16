@@ -73,14 +73,17 @@ def _check_effort_map(key: str, emap) -> None:
             _bad(f"{where}.model_id must be a non-empty string")
 
 
-def real_status(model_id, effort: str, emap) -> str:
-    """Whether a role may make a real call: configured | unconfigured: <why> | unsupported."""
+def real_status(model_id, effort: str, emap, adapter: str) -> str:
+    """Whether a role may make a real call: configured | unconfigured: <why> | unsupported.
+    Uses the same effort_map check (adapter flag allowlist) as the adapters at call time."""
+    from .adapters.base import effort_problem
     if not model_id:
         return "unconfigured: model_id is null"
     entry = (emap or {}).get(effort)
-    if entry is None:
-        return f"unconfigured: no effort_map entry for effort {effort!r}"
-    return "unsupported" if entry == "unsupported" else "configured"
+    if entry == "unsupported":
+        return "unsupported"
+    problem = effort_problem(adapter, effort, entry)
+    return f"unconfigured: {problem}" if problem else "configured"
 
 
 def policy_hash(doc: dict) -> str:
@@ -101,7 +104,8 @@ def resolve_roles(doc: dict) -> dict:
             # null model_id = configuration incomplete: real calls for this role are blocked.
             "status": "configured" if entry["model_id"] else "unconfigured",
             # a real call also needs an effort_map entry for this effort (ADR-0001 C8, ADR-0006)
-            "real_status": real_status(entry["model_id"], spec["effort"], entry.get("effort_map")),
+            "real_status": real_status(entry["model_id"], spec["effort"], entry.get("effort_map"),
+                                       entry["adapter"]),
         }
     return out
 

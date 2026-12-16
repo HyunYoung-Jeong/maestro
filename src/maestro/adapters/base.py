@@ -24,8 +24,12 @@ from pathlib import Path
 import fastjsonschema
 
 FAILURES = ("timeout", "nonzero_exit", "malformed_json", "schema_violation", "missing_result",
-            "aborted", "missing_executable", "unconfigured", "unsupported_effort")
+            "aborted", "missing_executable", "launch_failed", "adapter_error", "unconfigured",
+            "unsupported_effort")
 UNREPORTED = "unreported"
+# Effort flags each adapter accepts from config: flag name -> required value prefix. Shared by
+# config validation (model_registry.real_status) and call time (resolve_model). agy: none.
+EFFORT_FLAGS = {"claude": {"--effort": ""}, "codex": {"-c": "model_reasoning_effort="}, "antigravity": {}}
 FINDINGS_SCHEMA = Path(__file__).resolve().parent.parent / "schemas" / "review-findings-v1.schema.json"
 
 
@@ -103,14 +107,29 @@ def resolve_model(role_cfg: dict, adapter: str, allowed_flags: dict[str, str]) -
         raise Refusal("unconfigured", f"no effort_map entry for effort {effort!r}")
     if entry == "unsupported":
         raise Refusal("unsupported_effort", f"effort {effort!r} is unsupported for {role_cfg['model_ref']!r}")
+    problem = effort_problem(adapter, effort, entry, allowed_flags)
+    if problem:
+        raise Refusal("unconfigured", problem)
+    return entry.get("model_id") or role_cfg["model_id"], entry.get("flags") or []
+
+
+def effort_problem(adapter: str, effort, entry, allowed_flags: dict[str, str] | None = None) -> str | None:
+    """Why effort_map[effort] (not "unsupported") cannot drive a real call; None if it can."""
+    allowed = EFFORT_FLAGS.get(adapter) if allowed_flags is None else allowed_flags
+    if allowed is None:
+        return f"unknown adapter {adapter!r}"
+    if entry is None:
+        return f"no effort_map entry for effort {effort!r}"
     if not isinstance(entry, dict):
-        raise Refusal("unconfigured", f"effort_map[{effort!r}] must be a mapping or 'unsupported'")
+        return f"effort_map[{effort!r}] must be a mapping or 'unsupported'"
     flags = entry.get("flags") or []
+    if not flags and not entry.get("model_id"):
+        return f"effort_map[{effort!r}] needs non-empty flags or a model_id"
     if (not isinstance(flags, list) or len(flags) % 2 or not all(isinstance(f, str) for f in flags)
-            or any(flags[i] not in allowed_flags or not flags[i + 1].startswith(allowed_flags[flags[i]])
+            or any(flags[i] not in allowed or not flags[i + 1].startswith(allowed[flags[i]])
                    for i in range(0, len(flags), 2))):
-        raise Refusal("unconfigured", f"effort_map[{effort!r}].flags {flags!r} not allowed for {adapter}")
-    return entry.get("model_id") or role_cfg["model_id"], flags
+        return f"effort_map[{effort!r}].flags {flags!r} not allowed for {adapter}"
+    return None
 
 
 @cache
@@ -156,8 +175,13 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
     res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.monotonic()
     with open(res.stdout_path, "wb") as so, open(res.stderr_path, "wb") as se:
-        proc = subprocess.Popen(argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
-                                stdout=so, stderr=se, start_new_session=True)
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                    stdout=so, stderr=se, start_new_session=True)
+        except OSError as e:  # bad shebang, no exec permission, vanished binary...
+            res.duration_s = round(time.monotonic() - t0, 3)
+            res.fail("launch_failed", f"{type(e).__name__}: {e}")
+            return None
         try:
             res.exit_code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:

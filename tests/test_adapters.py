@@ -316,3 +316,69 @@ def test_fake_adapter_scenario_and_counting(tmp_path):
     assert fake.count("review", "claude_reviewer") == 4 and fake.count("implement") == 1 and fake.count() == 5
     bad = FakeAdapter({"claude_reviewer": {"findings": [{"id": "F-1"}]}})
     assert bad.review(tmp_path, FINDINGS_SCHEMA, rev, Budget(1), **kw).failure == "schema_violation"
+
+
+# --- Codex review of P5: envelope/event-stream strictness, malformed nesting, launch failure ------
+
+@pytest.mark.parametrize("extra", [{"subtype": "error_max_budget_usd"}, {"is_error": None},
+                                   {"type": "assistant"}, {"subtype": "error_during_execution"}])
+def test_claude_exit0_non_success_envelope_is_a_failure(stub, extra):
+    """Item 6: success is only type=result, subtype=success, is_error=false (Step 0 / P5 outputs)."""
+    out = json.loads(claude_out({"findings": []}, **extra))
+    if extra.get("is_error", False) is None:
+        del out["is_error"]                                   # is_error missing
+    stub.play(json.dumps(out), rc=0)
+    res = stub.review("claude")
+    assert res.failure == "aborted" and res.payload is None
+    assert f"subtype={out['subtype']!r}" in res.failure_detail
+
+
+def _events(*evs):
+    return "\n".join(json.dumps(e) for e in evs) + "\n"
+
+
+MSG = lambda text, phase: {"type": "item.completed", "item": {"type": "agent_message", "text": text, "phase": phase}}
+OK_JSON = json.dumps({"findings": []})
+
+
+@pytest.mark.parametrize("stream, kind", [
+    (_events({"type": "turn.started"}, MSG(OK_JSON, "commentary"), {"type": "turn.completed"}), "missing_result"),
+    (_events({"type": "turn.started"}, {"type": "item.completed", "item": {"type": "agent_message", "text": OK_JSON}},
+             {"type": "turn.completed"}), "missing_result"),
+    # a final answer of an earlier turn does not count for a later turn without one
+    (_events({"type": "turn.started"}, MSG(OK_JSON, "final_answer"), {"type": "turn.completed"},
+             {"type": "turn.started"}, MSG("thinking", "commentary"), {"type": "turn.completed"}), "missing_result"),
+    (_events({"type": "turn.started"}, MSG(OK_JSON, "final_answer")), "aborted"),   # no turn.completed
+])
+def test_codex_accepts_only_the_final_answer_of_the_last_completed_turn(stub, stream, kind):
+    """Item 7: commentary never counts; the answer must follow from a completed last turn."""
+    stub.play(stream)
+    res = stub.review("codex")
+    assert res.failure == kind and res.payload is None
+
+
+def test_codex_final_answer_after_commentary_is_used(stub):
+    stub.play(_events({"type": "turn.started"}, MSG("looking around", "commentary"),
+                      MSG(json.dumps({"findings": [FINDING]}), "final_answer"), {"type": "turn.completed"}))
+    res = stub.review("codex")
+    assert res.ok and res.payload == {"findings": [FINDING]}
+
+
+@pytest.mark.parametrize("which, stdout", [
+    ("claude", json.dumps({"type": "result", "subtype": "success", "is_error": False, "modelUsage": [1],
+                           "structured_output": {"findings": []}})),
+    ("codex", _events({"type": "turn.started"}, {"type": "item.completed", "item": [1]}, {"type": "turn.completed"})),
+    ("codex", _events([1, 2])),
+])
+def test_malformed_nested_output_is_malformed_json(stub, which, stdout):
+    """Item 8: odd nesting never raises out of the adapter."""
+    stub.play(stdout)
+    res = stub.review(which)
+    assert res.failure == "malformed_json" and "Error" in res.failure_detail
+
+
+def test_launch_failure_after_which_is_a_failure(stub):
+    """Item 9: Popen can fail (bad interpreter) after shutil.which found the file."""
+    (stub.bin / "claude").write_text("#!/nonexistent/interpreter\n")
+    res = stub.review("claude")
+    assert res.failure == "launch_failed" and res.payload is None and "FileNotFoundError" in res.failure_detail

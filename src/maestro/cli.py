@@ -164,7 +164,11 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     transition(run["state"], event, run["resume_state"])  # reject before writing anything
 
     models = mr.load_models(p.root)
-    routing_bytes = pretty_json(mr.snapshot(models, run_id, plan))
+    routing = mr.snapshot(models, run_id, plan)
+    # The adapters mode is pinned once per run (first submit); a later plan keeps it (ADR-0006).
+    routing["adapters_mode"] = (reviews.run_mode(p.conn, p.root, run) if run["plan_version"]
+                                else reviews.adapter_mode(p.root))
+    routing_bytes = pretty_json(routing)
     policy = mr.policy_hash(models)
     with store.tx(p.conn):
         if store.get_run(p.conn, run_id)["plan_version"] != run["plan_version"]:
@@ -254,7 +258,7 @@ def models_cmd(p: Project, run_id: str | None) -> dict:
            for r in p.conn.execute("SELECT * FROM invocations WHERE run_id=? ORDER BY id", (run_id,))]
     return {"run_id": run_id, "routing_ref": f"routing-v{run['plan_version']}.json",
             "policy_hash": routing["policy_hash"], "roles": routing["roles"],
-            "plan_roles": routing.get("plan_roles"), "adapters_mode": reviews.adapter_mode(p.root),
+            "plan_roles": routing.get("plan_roles"), "adapters_mode": routing.get("adapters_mode"),
             "invocations": inv}
 
 
@@ -494,8 +498,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": {"code": e.code, "message": str(e), **e.details}},
                          ensure_ascii=False, default=str))
         return 1
-    print(json.dumps({"ok": True, **out}, ensure_ascii=False, default=str))
-    return 0
+    # a demo that stops anywhere but `done` (needs_decision, an error) is not a success
+    ok = args.cmd != "demo" or out.get("final_state") == "done"
+    print(json.dumps({"ok": ok, **out}, ensure_ascii=False, default=str))
+    return 0 if ok else 2
 
 
 def _dispatch(p: Project, args) -> dict:

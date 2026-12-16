@@ -4,8 +4,10 @@ import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -19,13 +21,14 @@ V1 = "def resume():\n    return 'restart'\n"
 V2 = "def resume():\n    return 'continue'\n"
 
 
-def setup_run(repo, scenario, *, mode="claude_lead", wait=0.3, check=None, slots=None, budget=None):
-    """Fake adapters, one registered check, a submitted run. Returns (run_id, conn)."""
+def setup_run(repo, scenario, *, mode="claude_lead", wait=0.3, check=None, slots=None, budget=None,
+              adapters="fake"):
+    """Fake adapters (pinned at submit), one registered check, a submitted run. Returns (run_id, conn)."""
     lead, rev = LEADS[mode]
     cmd = check if check is not None else [sys.executable, "-c", "pass"]
     repo.write("orchestration/config.toml",
                "[checks.resume_same_job]\n" + (f"command = {json.dumps(cmd)}\n" if cmd else "") +
-               '\n[adapters]\nmode = "fake"\nscenario = "orchestration/scenario.json"\n'
+               f'\n[adapters]\nmode = "{adapters}"\nscenario = "orchestration/scenario.json"\n'
                f"\n[review]\nwait_seconds = {wait}\n")
     repo.write("orchestration/scenario.json", json.dumps(scenario))
     repo.commit("orchestration/config.toml", "orchestration/scenario.json", msg="fake config")
@@ -327,10 +330,21 @@ def test_checks_gate_review(repo, check, status):
     assert njobs(conn, run_id) == 0 and state(conn, run_id) == "implementing"
 
 
-def test_real_mode_refuses_unconfigured_roles(repo, monkeypatch):
-    run_id, conn = setup_run(repo, {"codex_lead": {"write": {"src/resume.py": V1}}}, mode="codex_lead")
-    implement(repo, conn, run_id)
-    monkeypatch.setenv("MAESTRO_ADAPTERS", "real")
+def manual_lead(repo, conn, run_id, files):
+    """A human/interactive lead: `flow context`, edit, commit (no adapter call)."""
+    wt = Path(reviews.start_task(repo.root, conn, run_id, "T-1")["worktree"])
+    for rel, text in files.items():
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text(text)
+    subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "lead"],
+                   check=True)
+    return wt
+
+
+def test_real_mode_refuses_unconfigured_roles(repo):
+    run_id, conn = setup_run(repo, {}, mode="codex_lead", adapters="real")
+    manual_lead(repo, conn, run_id, {"src/resume.py": V1})
     out = review(repo, run_id)
     assert out["error"]["code"] == "role_unconfigured" and out["error"]["roles"] == ["claude_reviewer"]
     assert state(conn, run_id) == "implementing" and njobs(conn, run_id) == 0

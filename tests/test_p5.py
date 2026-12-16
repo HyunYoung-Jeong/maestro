@@ -39,13 +39,15 @@ def test_real_status_needs_model_id_and_effort_entry(repo):
     assert roles["codex_lead"]["status"] == "configured"            # P2 field unchanged
 
 
-def test_real_lead_without_effort_entry_is_refused_before_any_call(repo, monkeypatch):
-    run_id, conn = setup_run(repo, {}, mode="codex_lead")            # astra: model_id set, no effort_map
-    monkeypatch.setenv("MAESTRO_ADAPTERS", "real")
+def test_real_lead_without_effort_entry_is_refused_before_any_call(repo):
+    run_id, conn = setup_run(repo, {}, mode="codex_lead", adapters="real")  # astra: model_id, no effort_map
     with pytest.raises(MaestroError) as e:
         reviews.lead_implement(repo.root, conn, run_id, "T-1")
     assert e.value.code == "role_unconfigured" and "effort_map" in e.value.details["reasons"]["codex_lead"]
     assert conn.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 0
+    # refused before the worktree, the packet or any transition
+    assert store.get_run(conn, run_id)["state"] == "specified"
+    assert not (repo.root / ".maestro" / "worktrees" / run_id).exists()
 
 
 def test_lead_out_of_scope_change_blocks_and_is_not_committed(repo):
@@ -87,9 +89,10 @@ def test_prompts_carry_task_request_criteria_and_previous_findings(repo):
 
 def test_real_cap_from_config_and_decisions(repo):
     run_id, conn = setup_run(repo, {})
-    assert reviews.real_cap(conn, repo.root, run_id) is None          # fake mode: no real calls at all
+    assert reviews.real_cap(conn, repo.root, run_id) is None          # fake run: no real calls at all
+    run_id, conn = setup_run(repo, {}, adapters="real")
     cfg = repo.root / "orchestration" / "config.toml"
-    cfg.write_text(cfg.read_text().replace('mode = "fake"', 'mode = "real"') + "max_real_calls = 2\n")
+    cfg.write_text(cfg.read_text() + "max_real_calls = 2\n")
     assert reviews.real_cap(conn, repo.root, run_id) == 2
     repo.flow("decide", run_id, "--file", repo.save("d.json", {"decision": "two more", "extra_real_calls": 2}))
     assert reviews.real_cap(conn, repo.root, run_id) == 4
@@ -106,3 +109,131 @@ def test_lead_that_changes_nothing_stops_before_review(repo):
     reviewer_calls = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND method='review'",
                                   (run_id,)).fetchone()[0]
     assert reviewer_calls == 0
+
+
+# --- Codex review of P5 (11 items): regression tests ---------------------------------------------
+
+def _inv(conn, run_id):
+    return [dict(r) for r in conn.execute("SELECT adapter, method, ok, result FROM invocations WHERE run_id=?"
+                                          " ORDER BY id", (run_id,))]
+
+
+def test_adapter_mode_is_pinned_at_submit(repo, monkeypatch):
+    """Item 1: switching config/env to real mid-run never runs a real CLI under a fake row."""
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}, "codex_reviewer": {"findings": []}})
+    cfg = repo.root / "orchestration" / "config.toml"
+    cfg.write_text(cfg.read_text().replace('mode = "fake"', 'mode = "real"'))
+    monkeypatch.setenv("MAESTRO_ADAPTERS", "real")                  # inherited by the detached worker too
+    implement(repo, conn, run_id)
+    r = review(repo, run_id)
+    wait_done(repo, run_id, r["job_id"])
+    assert [(i["adapter"], i["method"], i["ok"]) for i in _inv(conn, run_id)] == \
+        [("fake", "implement", 1), ("fake", "review", 1)]
+    assert repo.flow("models", run_id)["adapters_mode"] == "fake"
+    # and the other way round: a real run stays real when the env says fake
+    run2, conn2 = setup_run(repo, {}, mode="codex_lead", adapters="real")
+    monkeypatch.setenv("MAESTRO_ADAPTERS", "fake")
+    with pytest.raises(MaestroError) as e:
+        reviews.lead_implement(repo.root, conn2, run2, "T-1")
+    assert e.value.code == "role_unconfigured" and _inv(conn2, run2) == []
+
+
+def test_resume_restart_checks_roles_under_the_pinned_mode(repo, monkeypatch):
+    """Item 3: --restart never requeues/spawns a job whose role cannot make a real call."""
+    run_id, conn = setup_run(repo, {}, mode="codex_lead", adapters="real")   # claude_reviewer unconfigured
+    run = store.get_run(conn, run_id)
+    with store.tx(conn):
+        conn.execute("INSERT INTO review_jobs (job_id, run_id, brief_version, plan_version, candidate_id, round,"
+                     " scope_id, reviewer, review_slot_id, phase, role, level, packet_id, state, created_ts,"
+                     " created_at, updated_at) VALUES ('j-x',?,?,?,'c',1,'T-1','claude','S-1','initial',"
+                     " 'claude_reviewer','L1','p','interrupted',0,'t','t')",
+                     (run_id, run["brief_version"], run["plan_version"]))
+        conn.execute("UPDATE runs SET state='interrupted', resume_state='reviewing' WHERE run_id=?", (run_id,))
+    spawned = []
+    monkeypatch.setattr(reviews, "spawn", lambda *a: spawned.append(a))
+    with pytest.raises(MaestroError) as e:
+        reviews.resume(repo.root, conn, run_id, restart=True)
+    assert e.value.code == "role_unconfigured" and spawned == []
+    assert conn.execute("SELECT state FROM review_jobs WHERE job_id='j-x'").fetchone()[0] == "interrupted"
+
+
+def test_effort_entry_needs_flags_or_model_id_from_the_adapter_allowlist(repo):
+    """Item 4: empty flags, or flags the adapter does not accept, are `unconfigured` before any call."""
+    models(repo, astra={"effort_map": {"high": {"flags": ["--effort", "high"]}}},     # a claude flag on codex
+           opus={"model_id": "opus-x", "effort_map": {"high": {"flags": []}}},
+           sonnet={"model_id": "sonnet-x", "effort_map": {"medium": {"flags": ["--effort", "medium"]}}})
+    roles = mr.resolve_roles(mr.load_models(repo.root))
+    assert roles["claude_lead"]["real_status"] == "unconfigured: effort_map['high'] needs non-empty flags or a model_id"
+    assert roles["codex_lead"]["real_status"].startswith("unconfigured: effort_map['high'].flags")
+    assert roles["claude_worker"]["real_status"] == "configured"
+    repo.commit("orchestration/models.yaml", msg="models")
+    run_id, conn = setup_run(repo, {}, mode="codex_lead", adapters="real")
+    with pytest.raises(MaestroError) as e:
+        reviews.lead_implement(repo.root, conn, run_id, "T-1")
+    assert e.value.code == "role_unconfigured" and store.get_run(conn, run_id)["state"] == "specified"
+
+
+def _committed_files(wt):
+    return set(git(wt, "diff", "--name-only", "main..HEAD").split())
+
+
+def test_runtime_commits_only_the_scope_checked_paths(repo, monkeypatch):
+    """Item 5: a file that appears after the scope check is never swept into the runtime commit."""
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
+    real_check, seen = reviews.workspace.scope_check, []
+
+    def late_write(*a, **kw):
+        out = real_check(*a, **kw)
+        if not seen:
+            seen.append(1)
+            (kw["worktree"] / "docs").mkdir(exist_ok=True)
+            (kw["worktree"] / "docs" / "late.md").write_text("late\n")   # out of scope, after the check
+        return out
+    monkeypatch.setattr(reviews.workspace, "scope_check", late_write)
+    with pytest.raises(MaestroError) as e:
+        implement(repo, conn, run_id)
+    assert e.value.code == "scope_violation"                             # reported, never committed
+    wt = repo.root / ".maestro" / "worktrees" / run_id / "T-1"
+    assert _committed_files(wt) == {"src/resume.py"}
+
+
+def test_runtime_aborts_and_unstages_when_the_index_differs(repo, monkeypatch):
+    """Item 5: the staged index is verified against the approved paths before committing."""
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
+    wt = repo.root / ".maestro" / "worktrees" / run_id / "T-1"
+    real_stage = reviews._stage
+
+    def stage_extra(w, paths):
+        real_stage(w, paths)
+        (w / "docs").mkdir(exist_ok=True)
+        (w / "docs" / "x.md").write_text("x\n")
+        git(w, "add", "--", "docs/x.md")
+    monkeypatch.setattr(reviews, "_stage", stage_extra)
+    with pytest.raises(MaestroError) as e:
+        implement(repo, conn, run_id)
+    assert e.value.code == "scope_violation" and e.value.details["stray"] == ["docs/x.md"]
+    assert git(wt, "rev-list", "--count", "main..HEAD").strip() == "0"
+    assert git(wt, "diff", "--cached", "--name-only").strip() == ""      # unstaged again
+
+
+def test_adapter_exception_still_finishes_the_invocation_row(repo, monkeypatch):
+    """Item 9: any adapter exception ends as a failed invocation row (lead and review worker)."""
+    from maestro.adapters import FakeAdapter
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
+
+    def boom(*a, **kw):
+        raise RuntimeError("adapter bug")
+    real_implement = FakeAdapter.implement
+    monkeypatch.setattr(FakeAdapter, "implement", boom)
+    with pytest.raises(MaestroError) as e:
+        implement(repo, conn, run_id)
+    assert e.value.code == "implement_failed" and e.value.details["failure"] == "adapter_error"
+    monkeypatch.setattr(FakeAdapter, "implement", real_implement)
+    implement(repo, conn, run_id)
+    monkeypatch.setattr(reviews, "spawn", lambda *a: 0)               # run the worker in-process below
+    monkeypatch.setattr(FakeAdapter, "review", boom)
+    job_id = review(repo, run_id)["job_id"]
+    assert reviews.run_job(repo.root, conn, run_id, job_id)["failure"] == "adapter_error"
+    rows = _inv(conn, run_id)
+    assert [(r["method"], r["ok"]) for r in rows] == [("implement", 0), ("implement", 1), ("review", 0)]
+    assert all(r["result"] for r in rows)

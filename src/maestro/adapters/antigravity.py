@@ -10,7 +10,7 @@ import json
 import math
 from pathlib import Path
 
-from .base import Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
+from .base import EFFORT_FLAGS, Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
 
 NAME = "agy"
 ADAPTER = "antigravity"
@@ -24,7 +24,7 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
            out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
     res = new_result(ADAPTER, role_cfg, job_id, attempt_id, packet_dir)
     try:
-        model, _ = resolve_model(role_cfg, ADAPTER, {})  # {}: no flags allowed, so no --effort
+        model, _ = resolve_model(role_cfg, ADAPTER, EFFORT_FLAGS[ADAPTER])  # {}: no flags, so no --effort
         if not role_cfg["effort_map"][role_cfg["effort"]].get("model_id"):
             raise Refusal("unconfigured", "agy effort must map to a model ID suffix (effort_map.model_id)")
     except Refusal as r:
