@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import MaestroError
 from . import context as ctx
-from . import memory_bridge, reviews, spec, store
+from . import memory_bridge, reviews, sandbox, spec, store
 from . import model_registry as mr
 from .adapters import FINDINGS_SCHEMA
 from .adapters.base import _validator
@@ -24,7 +24,10 @@ CAPABILITIES = (
     ("claude lead: edits under --safe-mode + acceptEdits", "enforced", "ADR-0006"),
     ("claude lead: run tests with Bash", "unavailable", "ADR-0006: denied in -p mode; runtime runs checks"),
     ("claude: --max-budget-usd as a hard cap", "unavailable", "ADR-0002 rule 2: soft; runtime caps real calls"),
-    ("codex reviewer: read-only sandbox (-s read-only)", "enforced", "ADR-0002"),
+    ("codex reviewer: read-only sandbox (-s read-only)", "enforced",
+     "ADR-0002; but it reads outside its cwd: under OS isolation the outer seatbelt is the boundary"),
+    ("reviewer OS isolation: reads outside the packet denied (sandbox-exec seatbelt)", "unverified",
+     "ADR-0008 probes (claude 2.1.348, codex-cli 0.177.4); runtime wiring not yet run against the real CLIs"),
     ("codex: ~/.codex/AGENTS.md blocked by a temp CODEX_HOME", "enforced", "ADR-0002 rule 4"),
     ("codex: project AGENTS.md blocked", "unavailable", "ADR-0002/0006: always loaded; reviewers run in packet dirs"),
     ("codex lead resume (exec resume) for writing", "unavailable", "ADR-0006: resumed threads run read-only"),
@@ -86,6 +89,7 @@ def report(cwd: Path) -> dict:
         path = shutil.which(name)
         out["clis"][adapter] = {"path": path, **(_run([path, "--version"]) if path else {"ok": False})}
     out["schemas"] = _check(_schemas)
+    out["sandbox_exec"] = sandbox.doctor()  # reviewer OS isolation (ADR-0008); runs /usr/bin/true only
     try:
         root = ctx.project_root(cwd)
     except MaestroError as e:

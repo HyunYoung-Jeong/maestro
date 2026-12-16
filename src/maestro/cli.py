@@ -169,6 +169,7 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     # The adapters mode is pinned once per run (first submit); a later plan keeps it (ADR-0006).
     routing["adapters_mode"] = (reviews.run_mode(p.conn, p.root, run) if run["plan_version"]
                                 else reviews.adapter_mode(p.root))
+    routing["review_isolation"] = reviews.review_isolation(p.root)  # "packet_only" only if set explicitly
     routing_bytes = pretty_json(routing)
     review_policy = review_routing.snapshot(p.root, plan)  # refuses a plan weaker than the policy
     review_policy_bytes = pretty_json(review_policy)
@@ -370,7 +371,7 @@ def reviews_cmd(p: Project, run_id: str) -> dict:
                                (j["job_id"],)).fetchone()
         resp = p.conn.execute("SELECT author, stale FROM responses WHERE job_id=?", (j["job_id"],)).fetchall()
         out.append({**reviews.job_view(j), "required": True,
-                    "isolation": reviews.ISOLATION_LEVEL,
+                    "isolation": reviews.isolation_label(p.conn, p.root, run_id, j["plan_version"]),
                     "stale": j["plan_version"] != run["plan_version"] or latest is None
                     or latest["candidate_id"] != j["candidate_id"],
                     "invocations": calls[0], "unfinished_invocations": calls[1] or 0,

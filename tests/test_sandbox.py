@@ -1,0 +1,188 @@
+"""OS reviewer isolation (ADR-0008): profile text, adapter wiring (stub CLIs, a stand-in for
+sandbox-exec), and the real seatbelt with /bin/cat and /bin/sh only. No CLI or model is called."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from maestro import MaestroError, reviews, sandbox
+from maestro.adapters import antigravity
+
+from test_adapters import CFG, FINDING, claude_out, codex_out, stub  # noqa: F401  (fixture)
+
+
+@pytest.fixture
+def packets():
+    """An own packet dir and a sibling, where the runtime makes them (the temp dir)."""
+    own = Path(tempfile.mkdtemp(prefix=f"{sandbox.PACKET_PREFIX}r-test-j-own-"))
+    sib = Path(tempfile.mkdtemp(prefix=f"{sandbox.PACKET_PREFIX}r-test-j-sib-"))
+    (own / "task.md").write_text("OWN-PACKET\n")
+    (sib / "findings.json").write_text("CANARY-SIBLING\n")
+    yield own, sib
+    shutil.rmtree(own, ignore_errors=True)
+    shutil.rmtree(sib, ignore_errors=True)
+
+
+# --- profile text -------------------------------------------------------------------------------
+
+def test_profile_denies_project_run_dir_and_packets_but_reads_its_own(tmp_path, packets):
+    own, _ = packets
+    proj = tmp_path / "proj"
+    text = sandbox.profile(sandbox.Spec(deny=(str(proj), str(proj / ".maestro" / "runs" / "r")), packet=str(own)))
+    lines = text.splitlines()
+    real_proj, real_own = os.path.realpath(proj), os.path.realpath(own)
+    assert real_proj.startswith("/private/") or not str(proj).startswith("/var/")     # /var -> /private/var
+    assert lines[:2] == ["(version 1)", "(allow default)"]
+    assert f'(deny file-read* file-write* (subpath "{real_proj}"))' in lines
+    assert f'(deny file-read* file-write* (subpath "{real_proj}/.maestro/runs/r"))' in lines
+    packet_rule = next(line for line in lines if "regex" in line)
+    assert packet_rule.startswith("(deny file-read* file-write* (regex #\"^") and sandbox.PACKET_PREFIX in packet_rule
+    assert lines.index(packet_rule) < len(lines) - 1                                  # before the own-packet allow
+    assert lines[-1] == f'(allow file-read* (subpath "{real_own}"))'                 # later rules win
+    assert "(deny file-write*)" not in lines                                          # claude: writes default
+
+
+def test_codex_profile_denies_every_write_but_its_home(tmp_path, packets):
+    own, _ = packets
+    text = sandbox.profile(sandbox.Spec(deny=(str(tmp_path / "p"),), packet=str(own)), write_only=[tmp_path / "home"])
+    assert "(deny file-write*)" in text
+    assert (f'(allow file-write* (subpath "{os.path.realpath(tmp_path / "home")}") (literal "/dev/null") '
+            '(literal "/dev/tty") (regex #"^/dev/fd/"))') in text
+
+
+def test_packet_dir_regex_is_escaped():
+    text = sandbox.profile(sandbox.Spec(deny=(), packet="/tmp/a.b+c/maestro-packet-x"))
+    assert '(regex #"^/private/tmp/a\\.b\\+c/maestro-packet-")' in text
+
+
+@pytest.mark.parametrize("bad", ['/tmp/a"b', "/tmp/a\\b", "/tmp/a\nb"])
+def test_paths_that_are_not_safe_sbpl_literals_are_refused(bad):
+    with pytest.raises(sandbox.Unavailable):
+        sandbox.profile(sandbox.Spec(deny=(bad,), packet="/tmp/maestro-packet-x"))
+
+
+# --- adapter wiring (stub CLIs; a stand-in for sandbox-exec that drops `-f <profile>`) ------------
+
+@pytest.fixture
+def shim(tmp_path, monkeypatch):
+    exe = tmp_path / "sandbox-exec-shim"
+    exe.write_text('#!/bin/sh\n[ "$1" = "-f" ] && [ -f "$2" ] || exit 97\nshift 2\nexec "$@"\n')
+    exe.chmod(0o755)
+    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", str(exe))
+    monkeypatch.setattr(sandbox, "problem", lambda: None)
+    return str(exe)
+
+
+def spec_for(stub):
+    return sandbox.Spec(deny=(str(stub.tmp / "proj"),), packet=str(stub.packet))
+
+
+def test_claude_reviewer_runs_under_the_wrapper(stub, shim):
+    stub.play(claude_out({"findings": [FINDING]}))
+    res = claude_review(stub, spec_for(stub))
+    assert res.ok and res.argv[:2] == [shim, "-f"] and res.argv[3].endswith("/claude")
+    assert res.extra["sandbox"] == "outer_seatbelt"
+    prof = Path(res.argv[2])
+    assert prof.name == sandbox.PROFILE_FILE and prof.parent.name == res.attempt_id
+    assert os.path.realpath(stub.packet) in prof.read_text()
+    assert stub.record["argv"][0] == "-p"                                  # the CLI's own argv is unchanged
+
+
+def claude_review(stub, spec):
+    from maestro.adapters import Budget, FINDINGS_SCHEMA, claude
+    return claude.review(stub.packet, FINDINGS_SCHEMA, CFG["claude"], Budget(30, 0.5), prompt="P",
+                         out_dir=stub.out, job_id="J-1", sandbox=spec)
+
+
+def codex_review(stub, spec):
+    from maestro.adapters import Budget, FINDINGS_SCHEMA, codex
+    return codex.review(stub.packet, FINDINGS_SCHEMA, CFG["codex"], Budget(30), prompt="P",
+                        out_dir=stub.out, job_id="J-1", sandbox=spec)
+
+
+def test_codex_swaps_its_own_sandbox_only_under_the_wrapper(stub, shim):
+    stub.play(codex_out('{"findings": []}'))
+    res = codex_review(stub, spec_for(stub))
+    argv = stub.record["argv"]
+    assert res.ok and res.argv[0] == shim and res.extra["sandbox"] == "outer_seatbelt"
+    assert argv[argv.index("-s") + 1] == "danger-full-access"
+    home = stub.record["env"]["CODEX_HOME"]
+    assert f'(allow file-write* (subpath "{os.path.realpath(home)}")' in Path(res.argv[2]).read_text()
+    res = codex_review(stub, None)                                          # no wrapper: its own read-only sandbox
+    argv = stub.record["argv"]
+    assert res.ok and res.argv[0] != shim and "sandbox" not in res.extra
+    assert argv[argv.index("-s") + 1] == "read-only"
+
+
+@pytest.mark.parametrize("which", ["claude", "codex", "agy"])
+def test_no_sandbox_exec_refuses_the_reviewer_call(stub, monkeypatch, which):
+    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", str(stub.tmp / "missing-sandbox-exec"))
+    from maestro.adapters import Budget, FINDINGS_SCHEMA, claude, codex
+    mod = {"claude": claude, "codex": codex, "agy": antigravity}[which]
+    res = mod.review(stub.packet, FINDINGS_SCHEMA, CFG[which], Budget(30, 0.5), prompt="P", out_dir=stub.out,
+                     job_id="J-1", sandbox=spec_for(stub))
+    assert res.failure == "isolation_unavailable" and not stub.record_path.exists()   # nothing ran
+
+
+def test_isolation_config_default_explicit_and_invalid(repo):
+    assert reviews.review_isolation(repo.root) == "os"
+    repo.write("orchestration/config.toml", '[review]\nisolation = "packet_only"\n')
+    assert reviews.review_isolation(repo.root) == "packet_only"
+    repo.write("orchestration/config.toml", '[review]\nisolation = "none"\n')
+    with pytest.raises(MaestroError) as e:
+        reviews.review_isolation(repo.root)
+    assert e.value.code == "invalid_config"
+
+
+# --- the real seatbelt: local only, no CLI, no model ------------------------------------------------
+
+seatbelt = pytest.mark.skipif(sandbox.problem() is not None, reason=str(sandbox.problem()))
+
+
+def run(wrap, *argv, **kw):
+    return subprocess.run([*wrap, *argv], capture_output=True, text=True, **kw)
+
+
+@seatbelt
+def test_real_seatbelt_denies_siblings_and_the_project_but_not_its_own_packet(tmp_path, packets):
+    own, sib = packets
+    proj = tmp_path / "proj"
+    (proj / ".maestro").mkdir(parents=True)
+    (proj / "secret.txt").write_text("CANARY-PROJECT\n")
+    wrap = sandbox.wrapper(sandbox.Spec(deny=(str(proj),), packet=str(own)), tmp_path / "attempt")
+    assert run(wrap, "/bin/cat", str(own / "task.md")).stdout == "OWN-PACKET\n"
+    for denied in (sib / "findings.json", proj / "secret.txt"):
+        out = run(wrap, "/bin/cat", str(denied))
+        assert out.returncode != 0 and "CANARY" not in out.stdout and "Operation not permitted" in out.stderr
+    # the attempt's stdout file (opened by the runtime; in the real layout inside the denied run dir) works,
+    # any other file there does not, even as an inherited fd (`cat` checks its stdout)
+    attempt = proj / ".maestro" / "attempt"
+    wrap = sandbox.wrapper(sandbox.Spec(deny=(str(proj),), packet=str(own)), attempt)
+    with open(attempt / "stdout", "w") as so:
+        assert subprocess.run([*wrap, "/bin/cat", str(own / "task.md")], stdout=so).returncode == 0
+    assert (attempt / "stdout").read_text() == "OWN-PACKET\n"
+    with open(attempt / "other", "w") as so:
+        assert subprocess.run([*wrap, "/bin/cat", str(own / "task.md")], stdout=so, stderr=subprocess.DEVNULL
+                              ).returncode != 0
+
+
+@seatbelt
+def test_real_seatbelt_codex_profile_denies_writes_outside_its_home(tmp_path, packets):
+    own, _ = packets
+    home = tmp_path / "codexhome"
+    home.mkdir()
+    wrap = sandbox.wrapper(sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own)), tmp_path / "attempt",
+                           write_only=[home])
+    assert run(wrap, "/bin/sh", "-c", f"echo x > {home}/ok").returncode == 0 and (home / "ok").exists()
+    for target in (tmp_path / "outside", own / "written"):
+        assert run(wrap, "/bin/sh", "-c", f"echo x > {target}").returncode != 0 and not target.exists()
+    assert run(wrap, "/bin/cat", str(own / "task.md")).stdout == "OWN-PACKET\n"
+
+
+@seatbelt
+def test_doctor_runs_only_true_under_a_trivial_profile():
+    assert sandbox.doctor() == {"available": True, "path": sandbox.SANDBOX_EXEC}

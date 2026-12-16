@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from . import base
+from .. import sandbox as sb
 from .base import Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model, run_cli
 
 NAME = "claude"
@@ -81,14 +82,22 @@ def _envelope(res: InvocationResult, stdout: str):
 
 
 def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
-           out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
+           out_dir: Path, job_id: str, attempt_id: str | None = None,
+           sandbox: sb.Spec | None = None) -> InvocationResult:
     res = new_result(NAME, role_cfg, job_id, attempt_id, packet_dir)
     head = _prepare(role_cfg, budget, res)
     if head is None:
         return res
+    wrap = None
+    if sandbox is not None:  # reads outside the packet denied by the OS (writes stay default: ~/.claude)
+        try:
+            wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id)
+        except sb.Unavailable as e:
+            return res.fail("isolation_unavailable", str(e))
+        res.extra["sandbox"] = "outer_seatbelt"
     args = [*head, *REVIEW_ISO, "--json-schema", Path(schema).read_text("utf-8"), "--", prompt]
     doc = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), REVIEW_ENV,
-                              budget.timeout_s, out_dir))
+                              budget.timeout_s, out_dir, wrap))
     if doc is None:
         return res
     if "structured_output" not in doc:

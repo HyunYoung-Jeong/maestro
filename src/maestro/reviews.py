@@ -33,7 +33,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import MaestroError
-from . import memory_bridge, packets, prompts, review_routing, store, workspace
+from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
 from .adapters.base import kill_attempt_groups, new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
@@ -47,10 +47,10 @@ RETRY_AFTER = (0, 30, 60, 120)   # proposed extra wait after repeated short runn
 SPAWN_GRACE_S = 30               # a queued job without a pid is presumed starting this long
 STATUSES = ("fixed", "disputed", "needs_user")
 DEFAULT_MAX_REAL_CALLS = 6          # per run; `[review] max_real_calls` (spec §4.3, ADR-0002 rule 2)
-# What the runtime can enforce for reviewer isolation (ADR-0008): a fresh packet dir outside the
-# repo as cwd, no runtime paths in argv/env/packet, no other slot's output before reveal. The CLIs
-# run as the same OS user, so the filesystem itself is not isolated.
-ISOLATION_LEVEL = "packet_only (filesystem not OS-isolated)"
+# Reviewer isolation (ADR-0008): always a fresh packet dir outside the repo as cwd, no runtime paths
+# in argv/env/packet, no other slot's output before reveal. With `[review] isolation = "os"` (the
+# default) real reviewers also run under a seatbelt profile that denies reads outside the packet
+# (sandbox.py); "packet_only" must be chosen explicitly and is pinned in the routing snapshot.
 RUNTIME_AUTHOR = {"GIT_AUTHOR_NAME": "maestro-runtime", "GIT_AUTHOR_EMAIL": "maestro@localhost.invalid",
                   "GIT_COMMITTER_NAME": "maestro-runtime", "GIT_COMMITTER_EMAIL": "maestro@localhost.invalid"}
 
@@ -72,6 +72,26 @@ def adapter_mode(root: Path) -> str:
     if mode not in ("fake", "real"):
         raise MaestroError(f"adapters mode must be fake or real, not {mode!r}", code="invalid_config")
     return mode
+
+
+def review_isolation(root: Path) -> str:
+    """`[review] isolation` (read at submit, pinned in routing-vN.json): "os" (default) or "packet_only"."""
+    v = config(root).get("review", {}).get("isolation", "os")
+    if v not in sandbox.MODES:
+        raise MaestroError(f"[review] isolation must be one of {list(sandbox.MODES)}, not {v!r}", code="invalid_config")
+    return v
+
+
+def _isolation(conn, root: Path, run_id: str, plan_version: int) -> str:
+    """The pinned isolation mode of a plan version; real adapters only (fake calls run nothing)."""
+    routing = _frozen_json(conn, root, run_id, f"routing-v{plan_version}.json")
+    if routing.get("adapters_mode") != "real":
+        return "packet_only"
+    return routing.get("review_isolation", "os")  # pre-alpha routing without the key: the strict mode
+
+
+def isolation_label(conn, root: Path, run_id: str, plan_version: int) -> str:
+    return sandbox.OS_LABEL if _isolation(conn, root, run_id, plan_version) == "os" else sandbox.PACKET_LABEL
 
 
 def wait_seconds(root: Path) -> float:
@@ -468,10 +488,13 @@ def _run_in_packet(root: Path, conn, run_id: str, j, pk: dict, packet_dir: Path)
                 store.apply_transition(conn, run_id, "decision_required",
                                        {"reason": "real_call_cap", **e.details})
         return {"job_id": job_id, "state": "failed", "failure": "real_call_cap"}
+    # OS isolation: the CLI may not read the project (worktrees, .maestro), the run dir or any other packet
+    iso = {"sandbox": sandbox.Spec(deny=(str(root), str(_run_dir(root, run_id))), packet=str(packet_dir))} \
+        if name != FakeAdapter.name and _isolation(conn, root, run_id, j["plan_version"]) == "os" else {}
     res = _invoke(root, name, cfg, "review", n, job_id, attempt_id, packet_dir,
                   lambda a: a.review(packet_dir, schema, cfg, _budget(root), prompt=prompt,
                                      out_dir=_job_dir(root, j) / "attempts", job_id=job_id,
-                                     attempt_id=attempt_id))
+                                     attempt_id=attempt_id, **iso))
     if res.ok:
         ids = [f["id"] for f in res.payload["findings"]]
         if len(ids) != len(set(ids)):
@@ -603,7 +626,7 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
         if inserted:
             store.append_event(conn, run_id, "review_phase_started",
                                {"round": round_, "phase": phase, "sealed": sealed, "jobs": inserted,
-                                "isolation_level": ISOLATION_LEVEL})
+                                "isolation_level": isolation_label(conn, root, run_id, versions[0])})
     for jid in [x["job_id"] for x in inserted]:
         spawn(root, conn, run_id, jid)
     return [x["job_id"] for x in inserted]
@@ -867,7 +890,8 @@ def _validate_and_schedule(root, conn, run, versions, plan, slots, cand, tree, g
         store.apply_transition(conn, run_id, "validation_passed",
                                {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
                                 "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs],
-                                "isolation": inserted, "isolation_level": ISOLATION_LEVEL})
+                                "isolation": inserted,
+                                "isolation_level": isolation_label(conn, root, run_id, versions[0])})
     for j in jobs:
         spawn(root, conn, run_id, j["job_id"])
     return _jobs_out(run_id, "reviewing", round_jobs(conn, run_id, versions[0]), existing=False,

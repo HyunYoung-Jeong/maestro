@@ -25,7 +25,7 @@ import fastjsonschema
 
 FAILURES = ("timeout", "nonzero_exit", "malformed_json", "schema_violation", "missing_result",
             "aborted", "missing_executable", "launch_failed", "adapter_error", "unconfigured",
-            "unsupported_effort")
+            "unsupported_effort", "isolation_unavailable")
 UNREPORTED = "unreported"
 PGID_FILE = "pgid"   # in the attempt dir while the CLI may be running
 # Effort flags each adapter accepts from config: flag name -> required value prefix. Shared by
@@ -157,20 +157,21 @@ def new_result(adapter: str, role_cfg: dict, job_id: str, attempt_id: str | None
 
 
 def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prompt_index: int,
-            cwd: Path, env: dict[str, str], timeout_s: float, out_dir: Path) -> str | None:
+            cwd: Path, env: dict[str, str], timeout_s: float, out_dir: Path,
+            wrap: list[str] | None = None) -> str | None:
     """Spawn `name` (resolved on PATH now) with an argv array, stdin closed, in its own process
-    group. Fills argv/exit/timing/output paths on `res`. Returns stdout text, or None after
-    recording a failure (missing_executable / timeout / nonzero_exit)."""
+    group; `wrap` is an argv prefix (the reviewer sandbox, sandbox.wrapper). Fills argv/exit/
+    timing/output paths on `res`. Returns stdout text, or None after recording a failure (missing_executable / timeout / nonzero_exit)."""
     exe = shutil.which(name)
     if exe is None:
         res.fail("missing_executable", f"{name!r} not found on PATH")
         return None
     out = Path(out_dir) / res.attempt_id
     out.mkdir(parents=True, exist_ok=True)
-    argv = [exe, *args]
+    argv = [*(wrap or []), exe, *args]
     res.argv = list(argv)
     (out / "prompt.txt").write_text(prompt, "utf-8")
-    res.argv[prompt_index + 1] = f"<prompt: {out / 'prompt.txt'}>"
+    res.argv[prompt_index + 1 + len(wrap or [])] = f"<prompt: {out / 'prompt.txt'}>"
     res.env_keys = sorted(env)
     res.stdout_path, res.stderr_path = str(out / "stdout"), str(out / "stderr")
     res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")

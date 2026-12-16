@@ -21,8 +21,11 @@ READ_ONLY = ["--mode", "plan", "--sandbox", "--settings", json.dumps(
 
 
 def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
-           out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
+           out_dir: Path, job_id: str, attempt_id: str | None = None, sandbox=None) -> InvocationResult:
     res = new_result(ADAPTER, role_cfg, job_id, attempt_id, packet_dir)
+    if sandbox is not None:  # never probed under sandbox-exec: no OS isolation claim for agy
+        return res.fail("isolation_unavailable", "OS isolation is not verified for agy; set "
+                        '[review] isolation = "packet_only" to run it without')
     try:
         model, _ = resolve_model(role_cfg, ADAPTER, EFFORT_FLAGS[ADAPTER])  # {}: no flags, so no --effort
         if not role_cfg["effort_map"][role_cfg["effort"]].get("model_id"):

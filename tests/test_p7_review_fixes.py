@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from maestro import MaestroError, integration, review_routing, reviews, store, workspace
+from maestro import MaestroError, integration, review_routing, reviews, sandbox, store, workspace
 from maestro.adapters import FakeAdapter
 from maestro.adapters import base as adapter_base
 from maestro.adapters.base import FINDINGS_SCHEMA, PGID_FILE, check_payload, new_result, run_cli
@@ -90,7 +90,7 @@ def test_01_reviewers_run_in_a_packet_dir_outside_the_project(repo, spawned, mon
     ev = [json.loads(r[0]) for r in conn.execute("SELECT payload FROM events WHERE type IN "
                                                  "('validation_passed','review_phase_started')")]
     assert {e["isolation_level"] for e in ev} == {"packet_only (filesystem not OS-isolated)"}
-    assert {j["isolation"] for j in repo.flow("reviews", run_id)["jobs"]} == {reviews.ISOLATION_LEVEL}
+    assert {j["isolation"] for j in repo.flow("reviews", run_id)["jobs"]} == {sandbox.PACKET_LABEL}   # fake adapters: nothing is sandboxed
 
 
 def test_01_reviewer_cli_env_has_no_runtime_paths(tmp_path, monkeypatch):

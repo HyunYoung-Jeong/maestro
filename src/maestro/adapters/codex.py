@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import base
+from .. import sandbox as sb
 from .base import (Budget, InvocationResult, Refusal, check_payload, new_result, resolve_model,
                    run_cli, safe_positional)
 
@@ -22,6 +23,10 @@ EFFORT_FLAGS = base.EFFORT_FLAGS[NAME]
 # Rule 4 + baseline.py reviewer argv.
 REVIEW_ISO = ["-s", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules",
               "--skip-git-repo-check"]
+# Under the outer seatbelt profile Codex's own sandbox cannot start (sandbox_apply: Operation not
+# permitted), so it runs unsandboxed inside the outer one, which denies reads outside the packet
+# and every write but its CODEX_HOME (ADR-0008 probes).
+REVIEW_ISO_OUTER = ["-s", "danger-full-access", *REVIEW_ISO[2:]]
 
 
 LEAD_ISO = ["-s", "workspace-write", "--ignore-user-config", "--ignore-rules"]
@@ -107,18 +112,30 @@ def _model(role_cfg, res) -> list[str] | None:
 
 
 def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
-           out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
+           out_dir: Path, job_id: str, attempt_id: str | None = None,
+           sandbox: sb.Spec | None = None) -> InvocationResult:
     res = new_result(NAME, role_cfg, job_id, attempt_id, packet_dir)
     model = _model(role_cfg, res)
     if model is None:
         return res
     if not _auth_json().is_file():
         return res.fail("unconfigured", "codex auth.json not found")
-    args = ["exec", "--json", *model, *REVIEW_ISO, "--output-schema", str(Path(schema).resolve()),
-            safe_positional(prompt)]
+    if sandbox is not None and (why := sb.problem()):
+        return res.fail("isolation_unavailable", why)
+    iso = REVIEW_ISO if sandbox is None else REVIEW_ISO_OUTER
     with _isolated_home() as env:
+        schema_arg, wrap = str(Path(schema).resolve()), None
+        if sandbox is not None:  # the package (maybe inside the denied project) is not readable: a copy
+            schema_arg = str(Path(env["CODEX_HOME"]) / "output-schema.json")
+            Path(schema_arg).write_bytes(Path(schema).read_bytes())
+            try:
+                wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id, write_only=[env["CODEX_HOME"]])
+            except sb.Unavailable as e:
+                return res.fail("isolation_unavailable", str(e))
+            res.extra["sandbox"] = "outer_seatbelt"
+        args = ["exec", "--json", *model, *iso, "--output-schema", schema_arg, safe_positional(prompt)]
         text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), env,
-                                   budget.timeout_s, out_dir))
+                                   budget.timeout_s, out_dir, wrap))
     if text is None:
         return res
     try:

@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from maestro import reviews, store
+from maestro import reviews, sandbox, store
 from maestro.cli import main
 
 STUB = Path(__file__).parent / "fixtures" / "stub_cli" / "demo_stub.py"
+# real-mode reviewers run under the OS sandbox by default (ADR-0008): macOS sandbox-exec only
+needs_seatbelt = pytest.mark.skipif(sandbox.problem() is not None, reason=f"{sandbox.problem()}")
 
 
 @pytest.fixture
@@ -34,7 +36,13 @@ def stub_clis(tmp_path, monkeypatch):
     monkeypatch.delenv("MAESTRO_ADAPTERS", raising=False)
     log = tmp_path / "calls.jsonl"
     monkeypatch.setenv("STUB_LOG", str(log))
-    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def calls():  # the log, plus records a sandboxed stub could only print (see demo_stub.py)
+        out = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        for f in tmp_path.glob("d/.maestro/runs/*/reviews/**/attempts/*/stdout"):
+            out += [json.loads(line)["record"] for line in f.read_text().splitlines() if '"stub.log"' in line]
+        return sorted(out, key=lambda c: c["t"])
+    return calls
 
 
 @pytest.mark.parametrize("execution,lead,reviewer", [("claude_lead", "claude", "codex"),
@@ -61,6 +69,7 @@ def test_demo_needs_fake_and_empty_dir(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "demo_dir_not_empty"
 
 
+@needs_seatbelt
 @pytest.mark.parametrize("execution,lead,reviewer", [("claude_lead", "claude", "codex"),
                                                      ("codex_lead", "codex", "claude")])
 def test_demo_real_against_stub_clis(tmp_path, capsys, stub_clis, execution, lead, reviewer):
@@ -89,6 +98,19 @@ def test_demo_real_against_stub_clis(tmp_path, capsys, stub_clis, execution, lea
         else:
             assert "resume" not in c["argv"] and c["env"]["CODEX_HOME"]
             assert c["argv"][c["argv"].index("-m") + 1] == "gpt-6.3-astra"
+            # reviewer: its own sandbox swapped for the outer one, which really denied the log write
+            assert c["argv"][c["argv"].index("-s") + 1] == ("workspace-write" if is_lead else "danger-full-access")
+            assert c.get("log_write_denied", False) is not is_lead
+    rows = [json.loads(r[0]) for r in store.connect(Path(out["demo_dir"]) / ".maestro").execute(
+        "SELECT result FROM invocations")]
+    for r in rows:  # only reviewers are wrapped, and the row says so
+        wrapped = r["argv"][:2] == [sandbox.SANDBOX_EXEC, "-f"]
+        assert wrapped == r["role"].endswith("_reviewer") == (r["extra"].get("sandbox") == "outer_seatbelt")
+    db = store.connect(Path(out["demo_dir"]) / ".maestro")
+    labels = {json.loads(r[0])["isolation_level"] for r in db.execute(
+        "SELECT payload FROM events WHERE type IN ('validation_passed','review_phase_started')")}
+    routing = json.loads((Path(out["demo_dir"]) / ".maestro" / "runs" / out["run_id"] / "routing-v1.json").read_text())
+    assert labels == {sandbox.OS_LABEL} and routing["review_isolation"] == "os"        # pinned at submit
     log = store.connect(Path(out["demo_dir"]) / ".maestro").execute(
         "SELECT DISTINCT 1 FROM events WHERE type='run_created'").fetchall()
     assert log
@@ -98,6 +120,7 @@ def test_demo_real_against_stub_clis(tmp_path, capsys, stub_clis, execution, lea
     assert authors == {"maestro-runtime <maestro@localhost.invalid>"}
 
 
+@needs_seatbelt
 def test_demo_real_rounds_run_out_needs_decision(tmp_path, capsys, stub_clis, monkeypatch):
     monkeypatch.setenv("STUB_MODE", "always_find")
     assert main(["demo", "--real", "--dir", str(tmp_path / "d")]) == 2      # a stop is not a success

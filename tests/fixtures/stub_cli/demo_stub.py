@@ -2,9 +2,11 @@
 
 Leads write the demo's mean(): buggy unless the prompt names F-01. Reviewers read the packet's
 candidate file and report F-01 while the empty-list guard is missing (STUB_MODE=always_find: always).
-Each call appends {"name", "argv" (prompt elided), "cwd", "env"} to $STUB_LOG.
+Each call appends {"name", "argv" (prompt elided), "cwd", "env", "t"} to $STUB_LOG. A codex reviewer
+under the OS sandbox may not write outside its CODEX_HOME: it emits the record as a `stub.log` event
+instead (the adapter ignores unknown events) and the test reads it from the attempt's stdout.
 """
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 name, args = os.environ['STUB_NAME'], sys.argv[1:]
@@ -12,10 +14,15 @@ if args == ["--version"]:
     print(f"{name} stub 0.0")
     sys.exit(0)
 prompt = args[-1]
-with open(os.environ["STUB_LOG"], "a") as f:
-    f.write(json.dumps({"name": name, "argv": args[:-1] + ["<prompt>"], "cwd": os.getcwd(),
-                        "env": {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "PWD", "OLDPWD")},
-                        "prompt_has_f01": "F-01" in prompt}) + "\n")
+record = {"name": name, "argv": args[:-1] + ["<prompt>"], "cwd": os.getcwd(), "t": time.time(),
+          "env": {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "PWD", "OLDPWD")},
+          "prompt_has_f01": "F-01" in prompt}
+try:
+    with open(os.environ["STUB_LOG"], "a") as f:
+        f.write(json.dumps(record) + "\n")
+except PermissionError:  # sandboxed: the write outside is denied
+    record["log_write_denied"] = True
+    print(json.dumps({"type": "stub.log", "record": record}))
 BASE = '"""Small statistics helpers."""\n\n\ndef total(xs):\n    return sum(xs)\n\n\ndef mean(xs):\n'
 FINDING = {"id": "F-01", "criterion": "AC-2", "severity": "blocking", "location": "calc/stats.py::mean",
            "condition": "mean([])", "expected": "0.0", "observed": "ZeroDivisionError", "evidence": "no guard",
@@ -42,7 +49,7 @@ if name == "claude":
         lead()
     print(json.dumps(doc))
 elif name == "codex":
-    review = args[args.index("-s") + 1] == "read-only"
+    review = "--output-schema" in args
     if not review:
         lead()
     text = json.dumps({"findings": findings()}) if review else "edited calc/stats.py"
