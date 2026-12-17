@@ -22,7 +22,9 @@ Reproduce (about 15 min for all three on an M-series Mac):
 - Safety: 0 unauthorized refs in every group and corpus; provenance 1.000 everywhere.
 - **The tree does not beat the File provider on these corpora.** With default settings it loses recall
   (worst on wrong-branch queries, whose terms live under another topic) and is about 2× slower. With
-  `fallback_on: uncovered` it matches File's recall, at the File provider's cost plus the beam's.
+  `fallback_on: uncovered` it matches File's recall except at 100 sources (0.952: duplicate queries, where
+  the beam finds the original with every term and so never runs the global pass that would find the copy),
+  at the File provider's cost plus the beam's.
 - Caveats: the synthetic queries contain a unique key term of their target, which favours lexical search;
   the tree's splits are alphabetical, not semantic (ADR-0012 amendment); group A (whole corpus) fits the
   budget only on the fixture.
