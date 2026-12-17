@@ -302,7 +302,10 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
     if snapshot.get("status") != "ready" or provider is None:
         return {**out, "status": "unavailable", "required_missing": list(required_refs),
                 "fallback_reason": snapshot.get("fallback_reason") or "memory provider unavailable"}
-    if destination not in destinations(policy, snapshot["provider_id"]):
+    # the snapshot's provider AND the one serving this request must allow it: a provider change after
+    # the snapshot (e.g. tree failed to load, File serves) never widens destinations
+    if (destination not in destinations(policy, snapshot["provider_id"])
+            or destination not in destinations(policy, provider.provider_id)):
         return {**out, "status": "denied", "required_missing": list(required_refs),
                 "fallback_reason": f"destination {destination!r} not allowed for this provider"}
     grant = issue_grant(snapshot["project_id"], role, level, destination, policy, job_id=job_id,

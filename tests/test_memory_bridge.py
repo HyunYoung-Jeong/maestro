@@ -266,3 +266,20 @@ def test_tree_values_are_typed(repo, value):
     repo.write("orchestration/memory-policy.yaml", "schema_version: 1\nprovider: tree\ntree: {fallback: 1}\n")
     with pytest.raises(MaestroError):
         mb.load_policy(repo.root)
+
+
+def test_provider_change_after_the_snapshot_never_widens_destinations(repo):
+    """A snapshot taken by the tree provider, served later by File (e.g. the tree failed to load):
+    the destination must be allowed for the snapshot's provider AND the serving one, also for
+    required-only (L0/L1) retrieval that needs no ranking."""
+    policy_yaml = ("schema_version: 1\nprovider: tree\n"
+                   "scopes: {default: [project], claude_lead: [project, research]}\n"
+                   "destinations: {tree: [codex], file: []}\nseed: {scope: [project]}\n")
+    run_id, conn, snap = make_run(repo, policy=False, extra_docs={"orchestration/memory-policy.yaml": policy_yaml})
+    assert snap["status"] == "ready" and snap["provider_id"] == "tree"
+    tree, _ = provider_for(repo, snap)
+    allowed = get(repo, snap, run_id, provider=tree, level="L1", query="", required_refs=[DEC])
+    assert allowed["status"] == "complete" and DEC in ids(allowed)
+    file_provider = FileMemoryProvider({snap["project_id"]: repo.root}, repo.root / ".maestro" / "memory")
+    r = get(repo, snap, run_id, provider=file_provider, level="L1", query="", required_refs=[DEC])
+    assert r["status"] == "denied" and not r["items"] and "not allowed" in r["fallback_reason"]
