@@ -179,12 +179,17 @@ def main(argv=None):
         stub_path()
     pr = Probe()
     run1 = pr.run("Add mean(xs) to calc/stats.py. Answers use JSON.\n")
-    ask = lambda issue, text: pr.flow("ask", run1, file={"asker": "claude_lead", "issue": issue, "text": text,
-                                                         "blocked_tasks": [{"task_id": "T-1", "resume_point": "implementing"}]})
+    ask = lambda issue, text, options=(): pr.flow("ask", run1, file={
+        "asker": "claude_lead", "issue": issue, "text": text, "options": list(options),
+        "blocked_tasks": [{"task_id": "T-1", "resume_point": "implementing"}]})
 
-    def a():
-        q = ask("output format", "What format must answers use? Cite the brief section that says so.")
-        return q["route"] == "document", {k: q.get(k) for k in ("question_id", "route", "route_detail", "state")}
+    def a():  # a document route resolves only by choosing one of the question's options
+        q = ask("output format", "What format must answers use? Cite the brief section that says so.",
+                [{"label": "JSON"}, {"label": "YAML"}, {"label": "Plain text"}])
+        d = next((x["decision"] for x in pr.flow("questions", run1)["questions"]
+                  if x["question_id"] == q.get("question_id")), None) or {}
+        return q["route"] == "document" and d.get("choice") == "A", \
+            {**{k: q.get(k) for k in ("question_id", "route", "route_detail", "state")}, "choice": d.get("choice")}
 
     def b():
         q = ask("deploy target", "Which cloud region should we deploy to next quarter?")

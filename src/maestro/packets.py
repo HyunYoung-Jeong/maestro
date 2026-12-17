@@ -94,12 +94,12 @@ def tokens(text: str) -> int:
     return math.ceil(len(text) / 4)
 
 
-_ESCAPES = re.compile(r"\\[nrtbf/\"\\]")
+_ESCAPES = re.compile(r"\\(?:u[0-9a-fA-F]{4}|[nrtbf/\"\\])")
 
 
 def has_secret(text: str, canaries=()) -> bool:
-    """Also sees through JSON/string escapes: in `"a\\nxoxb-..."` the `n` before the token would hide
-    it from a word-boundary pattern."""
+    """Also sees through JSON/string escapes (\\n, \\u001b, ...): in `"a\\nxoxb-..."` the `n` before
+    the token would hide it from a word-boundary pattern."""
     plain = _ESCAPES.sub(" ", text)
     return any(p.search(t) for p in SECRET_PATTERNS for t in (text, plain)) or any(c in text for c in canaries)
 

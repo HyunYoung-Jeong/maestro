@@ -115,7 +115,10 @@ def wait_seconds(root: Path) -> float:
 
 def _budget(root: Path) -> Budget:
     r = config(root).get("review", {})
-    return Budget(timeout_s=r.get("timeout_seconds", 1800), max_usd=r.get("max_usd"))
+    t = r.get("timeout_seconds", 1800)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0:
+        raise MaestroError("[review] timeout_seconds must be a positive number", code="invalid_config")
+    return Budget(timeout_s=t, max_usd=r.get("max_usd"))
 
 
 def _run_dir(root: Path, run_id: str) -> Path:
@@ -246,13 +249,16 @@ def real_cap(conn, root: Path, run_id: str) -> int | None:
 
 
 def _start_invocation(conn, run_id, job_id, method, role, adapter, cap: int | None = None,
-                      intent: dict | None = None) -> tuple[int, str, int]:
+                      intent: dict | None = None, guard=None) -> tuple[int, str, int]:
     """Insert the invocation row and allocate its per-(run, role, method) call number in one tx.
     With a cap, refuse (`real_call_cap`) instead of inserting once the run's real calls reach it.
+    `guard(conn)` runs in the same tx and may refuse by raising (attempt limits, a run that ended).
     `intent` (requested model, fallback approval) is the row's result until the call finishes, so
     an interrupted call keeps its audit trail."""
     attempt_id = f"A-{uuid.uuid4().hex[:12]}"
     with store.tx(conn):
+        if guard is not None:
+            guard(conn)
         if cap is not None:
             used = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND adapter!='fake'",
                                 (run_id,)).fetchone()[0]
@@ -1193,6 +1199,25 @@ def _bind_fallback(conn, root: Path, run, a: dict) -> dict:
     return {**a, "plan_version": run["plan_version"], "target": mr.target(fb)}
 
 
+def _rebind(conn, root: Path, run, rel: str, question, approve: list) -> None:
+    """Inside tx: a repeated approval binds to the concrete model its fallback resolves to now
+    (recorded as a new event when that changed since the last binding)."""
+    if not approve:
+        return
+    try:
+        bound = [_bind_fallback(conn, root, run, a) for a in approve]
+    except MaestroError:  # the fallback is gone from the current plan: nothing to bind
+        return
+    last = [json.loads(p) for (p,) in conn.execute(
+        "SELECT payload FROM events WHERE run_id=? AND type='run_decision_recorded' ORDER BY seq", (run["run_id"],))]
+    last = next((d["approve_fallbacks"] for d in reversed(last) if d.get("path") == rel), [])
+    if [b["target"] for b in bound] != [a.get("target") for a in last]:
+        store.append_event(conn, run["run_id"], "run_decision_recorded",
+                           {"path": rel, "sha256": store.artifact_sha(conn, run["run_id"], rel), "question": question,
+                            "extra_review_rounds": 0, "extra_real_calls": 0, "approve_fallbacks": bound,
+                            "rebound": True})
+
+
 def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) -> dict:
     """Run-scope decision: {"decision": str, "extra_review_rounds"?: int, "extra_real_calls"?: int,
     "approve_fallbacks"?: [{role, model_ref, effort}]}.
@@ -1213,7 +1238,8 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
     rel = f"decisions/run-{sha256(data)[:16]}.json"
     with store.tx(conn):
         run = store.get_run(conn, run_id)
-        if store.artifact_sha(conn, run_id, rel):
+        if store.artifact_sha(conn, run_id, rel):  # a retry; an approval re-binds if its model was remapped
+            _rebind(conn, root, run, rel, question, approve)
             return {"run_id": run_id, "state": run["state"], "path": rel, "idempotent": True}
         approve = [_bind_fallback(conn, root, run, a) for a in approve]
         digest, _ = write_once(_run_dir(root, run_id) / rel, data)

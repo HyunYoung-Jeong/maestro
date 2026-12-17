@@ -89,9 +89,6 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "id"
-        ],
         "properties": {
           "id": {
             "type": "string",
@@ -111,6 +108,13 @@
           }
         }
       }
+    },
+    "choice": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 8
     }
   }
 }

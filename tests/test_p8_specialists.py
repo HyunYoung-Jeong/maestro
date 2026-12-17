@@ -57,7 +57,7 @@ def brief_ref(repo, run_id):
 
 def claim(ref, digest, cid="C-1", section=None, **kw):
     section = section or ("L1" if ref.startswith("task:") else "goal")
-    return {"claim_id": cid, "location": "§1", "kind": "fact",
+    return {"claim_id": cid, "location": "document", "kind": "fact",
             "evidence": [{"ref": ref, "sha256": digest, "section": section}], "citation_ref": None,
             "status": "verified", **kw}
 
@@ -215,7 +215,7 @@ def test_a_neon_report_with_a_wrong_number_falls_back_to_the_deterministic_text(
 
 
 def test_a_matching_neon_report_is_used(repo):
-    run_id, conn, s, rep = report_run(repo, lambda s: {"text": "{id:" + s["run_id"] + "}: {changes} changes so far"})
+    run_id, conn, s, rep = report_run(repo, lambda s: {"text": "{id:" + s["run_id"] + "}: {changes} so far"})
     assert rep["draft"]["used"] and rep["text"] == f"{run_id}: {s['changes']} changes so far", rep["draft"]
 
 
@@ -441,26 +441,25 @@ LINK = ("([summary.json](file:///private/var/folders/_1/x/T/maestro-packet-r-a0a
 
 def test_quoted_placeholder_keys_are_accepted():
     """agy 1.5.32 quoted dotted keys ("\"completed.validations\""): the same quoting in a placeholder works."""
-    text, problems = specialists.render_draft('Run {id:r-a0ac1053cc1e}: {"completed.tasks_resumed"} resumed, '
-                                              "{'review_budget.max_review_rounds'} rounds", REAL_SUMMARY)
-    assert problems == [] and text == "Run r-a0ac1053cc1e: 1 resumed, 2 rounds"
+    text, problems = specialists.render_draft('Run {id:r-a0ac1053cc1e}: {"completed.tasks_resumed"}, '
+                                              "{'review_budget.max_review_rounds'}", REAL_SUMMARY)
+    assert problems == [] and text == "Run r-a0ac1053cc1e: 1 tasks resumed, 2 review rounds allowed"
 
 
 def test_a_file_link_in_a_draft_is_refused_without_reading_ids_from_the_path():
     text = "Run {id:r-a0ac1053cc1e} has {changes} changes " + LINK + "."
     rendered, problems = specialists.render_draft(text, REAL_SUMMARY)       # the real S-3 link
-    assert rendered is None and len(problems) == 1 and problems[0].startswith("link or local path in text: file:///")
+    assert rendered is None and problems[0].startswith("link, scheme or local path in text: file:///")
     for path in ("/tmp/a/b.json", "~/notes/x.md", "https://example.org/x"):
-        assert specialists.render_draft("{changes} changes, see " + path, REAL_SUMMARY)[1][0] \
-            .startswith("link or local path in text")
-    assert specialists.render_draft("{changes} changes in calc/stats.py", REAL_SUMMARY) == ("16 changes in calc/stats.py", [])
+        assert specialists.render_draft("{changes}, see " + path, REAL_SUMMARY)[1][0] \
+            .startswith("link, scheme or local path in text")
+    assert specialists.render_draft("{changes} in calc/stats.py", REAL_SUMMARY) == ("16 changes in calc/stats.py", [])
 
 
 def test_a_report_draft_with_a_file_link_sends_the_template(repo):
-    _, _, s, rep = report_run(repo, lambda s: {"text": "{changes} changes " + LINK})
+    _, _, s, rep = report_run(repo, lambda s: {"text": "{changes} " + LINK})
     assert not rep["draft"]["used"] and "file://" not in rep["text"]
-    assert rep["draft"]["mismatches"] == [rep["draft"]["mismatches"][0]]
-    assert rep["draft"]["mismatches"][0].startswith("link or local path in text")
+    assert rep["draft"]["mismatches"][0].startswith("link, scheme or local path in text")
 
 
 def test_specialist_timeouts_per_kind(repo):

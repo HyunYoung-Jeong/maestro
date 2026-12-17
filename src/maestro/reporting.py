@@ -15,7 +15,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import MaestroError
+from . import MaestroError, __version__
 from . import reviews, store
 
 SCHEMA = """
@@ -115,27 +115,43 @@ def drafter(root: Path) -> str | None:
     return v
 
 
+def draft_truth(conn, s: dict) -> dict:
+    """The values a draft may reference: the summary, the report period and the runtime version
+    (dates and versions only ever come from here, never from the model)."""
+    ts = lambda seq: (conn.execute("SELECT ts FROM events WHERE seq=?", (seq,)).fetchone() or [None])[0]
+    start = ts(s["since_seq"]) if s["since_seq"] else \
+        (conn.execute("SELECT created_at FROM runs WHERE run_id=?", (s["run_id"],)).fetchone() or [None])[0]
+    return {**s, "report": {"period_start": start, "period_end": ts(s["to_seq"]) or start,
+                            "generated_at": store.now()},
+            "runtime": {"version": __version__}}
+
+
 def draft(root: Path, conn, run_id: str, s: dict) -> dict | None:
     """Model-drafted text for summary `s`: the model writes `{path}` / `{id:X}` placeholders and the
-    runtime fills in its own values; any literal digit, unknown placeholder, link or error means the
-    deterministic text is used and the reason recorded. Runs outside any transaction."""
-    role = drafter(root)
+    runtime fills in its own values (with their own labels); any literal digit, unknown placeholder,
+    link or error means the deterministic text is used and the reason recorded. Runs outside any
+    transaction."""
+    try:
+        role = drafter(root)
+    except MaestroError as e:  # a bad drafter setting never stops the report itself
+        return {"role": None, "used": False, "failure": f"draft_error: {e.code}: {e}"[:500]}
     if role is None:
         return None
     info = {"role": role, "used": False}
     try:
         from . import specialists  # late: specialists imports this module's callers
         run = store.get_run(conn, run_id)
+        truth = draft_truth(conn, s)
         res, attempts = specialists.call(
             root, conn, run, role, "report_draft", f"report-{run_id}-{s['to_seq']}",
-            {"summary.json": json.dumps(specialists.redact_deep(s), indent=1, ensure_ascii=False)},
-            specialists.DRAFT_SCHEMA, specialists.placeholder_prompt(specialists.PROMPTS["report_draft"], s))
+            {"summary.json": json.dumps(specialists.redact_deep(truth), indent=1, ensure_ascii=False)},
+            specialists.DRAFT_SCHEMA, specialists.placeholder_prompt(specialists.PROMPTS["report_draft"], truth))
     except Exception as e:  # noqa: BLE001  optional drafting never stops the report itself
         return {**info, "failure": f"draft_error: {getattr(e, 'code', type(e).__name__)}: {e}"[:500]}
     info["attempts"] = attempts
     if res is None or not res.ok:
         return {**info, "failure": res.failure if res is not None else (attempts[-1].get("refused") if attempts else None)}
-    text, problems = specialists.render_draft(res.payload["text"], s)
+    text, problems = specialists.render_draft(res.payload["text"], truth)
     if problems:
         return {**info, "mismatches": problems}
     return {**info, "used": True, "template": res.payload["text"], "text": text}

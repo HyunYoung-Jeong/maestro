@@ -11,8 +11,10 @@ writes it. `consume_resumes` turns resume rows into `task_resumed` events exactl
 Routing (`route`): document | delegate | human | unclassified. The classifier is Neon
 (chief_orchestrator) through specialists.call (fake or agy, in a packet dir); a failed or
 unconfigured call records `unclassified`. The runtime verifies every cited ref either way.
-The runtime verifies citations itself (content hashes, supersession, conflicts, delegation index)
-and never trusts the classifier's own judgement of them.
+The runtime verifies citations itself (content hashes, supersession, conflicts, delegation index,
+the run's branch history) and never trusts the classifier's own judgement of them. A document
+route resolves a question only by choosing one of the asker's options (runtime ids A, B, ...);
+its free text only explains. The classifier may add options, never replace the asker's.
 """
 
 from __future__ import annotations
@@ -178,7 +180,8 @@ def _check_options(options) -> None:
 
 
 # Effects and aliases come only from these runtime-defined templates; an option from a model (the
-# asker or the classifier) is {id, label} or {id, template}, and a template brings its own label.
+# asker or the classifier) is {label} or {template} (a template brings its own label and aliases).
+# The runtime assigns every option id (A, B, C...); a model-supplied id is dropped.
 OPTION_TEMPLATES = {
     "extra_review_round": {"label": "이번 run만 리뷰 1회 추가", "aliases": ["이번 run만 한 번 더", "이번만 한 번 더 해"],
                            "effect": {"extra_review_rounds": 1}},
@@ -186,31 +189,38 @@ OPTION_TEMPLATES = {
 }
 
 
-def expand_options(options) -> list[dict]:
-    """Model-supplied options -> stored options (templates expanded), or invalid_question."""
+def _option_key(o) -> str:
+    return f"template:{o['template']}" if o.get("template") else _norm(str(o.get("label") or ""))
+
+
+def expand_options(options, start: int = 0) -> list[dict]:
+    """Model-supplied options -> stored options with runtime ids (letters from `start`) and
+    templates expanded, or invalid_question."""
     bad = lambda msg: MaestroError(f"options: {msg}", code="invalid_question")
-    if not isinstance(options, list):
-        raise bad("must be a list")
+    if not isinstance(options, list) or start + len(options) > 26:
+        raise bad("must be a list of at most 26 options")
     out = []
-    for o in options:
-        if not isinstance(o, dict) or set(o) - {"id", "label", "template"} or not isinstance(o.get("id"), str):
-            raise bad("an option is {id, label} or {id, template}; effects and aliases come only from templates "
+    for i, o in enumerate(options):
+        if not isinstance(o, dict) or set(o) - {"id", "label", "template"}:
+            raise bad("an option is {label} or {template}; effects and aliases come only from templates "
                       f"{sorted(OPTION_TEMPLATES)}")
+        oid = chr(ord("A") + start + i)
         if "template" in o:
             if not isinstance(o["template"], str) or o["template"] not in OPTION_TEMPLATES:
-                raise bad(f"option {o['id']}: unknown template {o['template']!r}")
-            out.append({"id": o["id"], **json.loads(json.dumps(OPTION_TEMPLATES[o["template"]])),
-                        "template": o["template"]})
+                raise bad(f"option {oid}: unknown template {o['template']!r}")
+            out.append({"id": oid, **json.loads(json.dumps(OPTION_TEMPLATES[o["template"]])), "template": o["template"]})
         else:
-            out.append({"id": o["id"], "label": o.get("label")})
+            out.append({"id": oid, "label": o.get("label")})
     _check_options(out)
     return out
 
 
 def match_option(options: list[dict], text: str) -> dict | None:
-    """An answer that maps exactly onto one option (its id, label or an alias)."""
+    """A reply that maps exactly onto one option: its runtime id, or a template's own label or
+    alias (never text a model wrote)."""
     t = _norm(text)
-    hits = [o for o in options if t in {_norm(x) for x in [o["id"], o["label"], *(o.get("aliases") or [])]}]
+    hits = [o for o in options if t in {_norm(x) for x in [o["id"], *([o["label"], *(o.get("aliases") or [])]
+                                                                       if o.get("template") else [])]}]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -261,18 +271,30 @@ def _section(conn, root: Path, run, ref) -> str | None:
     return _decision_section(row["content"], str(ref.get("section")))
 
 
-def _on_branch(root: Path, row) -> bool:
-    """The decision's commit is in its branch's history (not just recorded as committed)."""
+def _run_head(conn, root: Path, run) -> str:
+    """The commit this run builds on now: its lead or integration branch tip, else its base."""
+    if run["plan_version"] is not None:
+        ref = f"refs/heads/maestro/{run['run_id']}/{reviews.review_task(reviews.plan_of(conn, root, run))}"
+        tip = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                             capture_output=True, text=True).stdout.strip()
+        if tip:
+            return tip
+    return run["base_sha"]
+
+
+def _on_branch(conn, root: Path, run, row) -> bool:
+    """The decision's commit is in the history of the branch this run builds on (not merely of the
+    branch it was committed to)."""
     if not row["commit_sha"]:
         return False
     return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", row["commit_sha"],
-                           f"refs/heads/{row['branch']}"], capture_output=True).returncode == 0
+                           _run_head(conn, root, run)], capture_output=True).returncode == 0
 
 
 def eligible_decision(conn, root: Path, run, task_id: str | None, row) -> str | None:
     """Why a committed decision may not answer a question of this run and task, or None: it must be
-    project- or run-scoped (this run), scoped `global` or to the task, on its branch's history, and
-    not replaced by a committed decision."""
+    project- or run-scoped (this run), scoped `global` or to the task, in the history of the run's
+    lead or integration branch, and not replaced by a committed decision."""
     if row["status"] != "committed":
         return f"decision {row['decision_id']} is not a committed decision"
     if row["run_id"] not in (None, run["run_id"]):
@@ -283,8 +305,8 @@ def eligible_decision(conn, root: Path, run, task_id: str | None, row) -> str | 
     if conn.execute("SELECT 1 FROM decisions WHERE supersedes=? AND status='committed'",
                     (row["decision_id"],)).fetchone() or "- status: active" not in row["content"]:
         return f"decision {row['decision_id']} is superseded"
-    if not _on_branch(root, row):
-        return f"decision {row['decision_id']} is not on the history of branch {row['branch']}"
+    if not _on_branch(conn, root, run, row):
+        return f"decision {row['decision_id']} is not on the history of this run's branch"
     return None
 
 
@@ -348,14 +370,13 @@ def _conflict(conn, refs) -> str | None:
 
 def _verify(conn, root: Path, run, cls: dict | None, q) -> tuple[str, str | None]:
     """Inside tx. The runtime, not the classifier, decides whether a document/delegate route stands:
-    a conclusion, refs that exist for this run and task, and a verbatim quote of each cited section."""
+    a chosen option (document), refs that exist for this run and task, and a verbatim quote of each
+    cited section. `q["options"]` are the asker's own options (before any the classifier adds)."""
     if cls is None:
         return "unclassified", "classifier failed"
     route = cls.get("route")
     if route not in ("document", "delegate"):
         return "human", cls.get("reason")
-    if not isinstance(cls.get("answer"), str) or not cls["answer"].strip():
-        return "human", f"{route} route rejected: no conclusion"
     refs = cls.get("refs") or []
     if not isinstance(refs, list) or not refs:
         return "human", f"{route} route rejected: uncited"
@@ -367,6 +388,12 @@ def _verify(conn, root: Path, run, cls: dict | None, q) -> tuple[str, str | None
     stated = {_norm(r["conclusion"]) for r in refs if isinstance(r.get("conclusion"), str) and r["conclusion"].strip()}
     if cls.get("conflict") or len(stated) > 1:  # the classifier may add caution, never remove it
         return "human", f"{route} route rejected: conflicting documents"
+    if route == "document":  # a free-text answer cannot be bound to its quotes: it resolves only by choosing
+        option = next((o for o in json.loads(q["options"]) if o["id"] == cls.get("choice")), None)
+        if option is None:
+            return "human", "document route rejected: no conclusion (it must choose one of the question's options)"
+        if option.get("hold") or option.get("effect"):
+            return "human", f"document route rejected: option {option['id']} needs a person"
     if route == "delegate" and not any(r.get("kind") == "brief" and not _ref_problem(conn, root, run, r, True)
                                        for r in refs):
         return "human", "delegate route rejected: no delegated_decisions.N basis"
@@ -387,6 +414,26 @@ def _validate_ask(doc) -> dict:
         raise MaestroError("blocked_tasks must list {task_id, resume_point} objects", code="invalid_question")
     doc["options"] = expand_options(doc.get("options") or [])
     return doc
+
+
+def _serves(conn, plan, run_id: str, task_id: str, blocked: list[str]) -> bool:
+    """A question's task (which decides its decision scope) is a task it blocks, or the plan task a
+    blocked worker works for: up its delegation chain, or the only plan task (A/B leads' workers)."""
+    plan_ids = [t["task_id"] for t in plan["tasks"]]
+    for b in blocked:
+        seen = set()
+        while b not in seen:
+            if b == task_id:
+                return True
+            seen.add(b)
+            row = conn.execute("SELECT parent_task_id FROM delegations WHERE run_id=? AND task_id=?",
+                               (run_id, b)).fetchone()
+            if row is None:
+                if b not in plan_ids and plan_ids == [task_id]:
+                    return True
+                break
+            b = row[0]
+    return False
 
 
 def _next_n(conn, root: Path, run) -> int:
@@ -410,6 +457,9 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
             raise MaestroError(f"questions need an active, submitted run (state {run['state']})",
                                code="invalid_state")
         plan = reviews.plan_of(conn, root, run)
+        if not _serves(conn, plan, run_id, task_id, [b["task_id"] for b in blocks]):
+            raise MaestroError(f"task_id {task_id} is not a blocked task or the plan task a blocked worker serves",
+                               code="invalid_question")
         task = _plan_task(conn, root, run, task_id) or plan["tasks"][0]
         owner = doc.get("owner_lead") or f"{task['owner']}_lead"
         cand = _candidate(conn, run, task_id)  # the same task id the answer is checked against
@@ -450,7 +500,10 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
                                {"question_id": qid, "asker": doc["asker"], "owner_lead": owner,
                                 "tasks": [b["task_id"] for b in blocks]})
     if not merged:
-        _classify(root, conn, run_id, qid)
+        try:
+            _classify(root, conn, run_id, qid)
+        except Exception as e:  # noqa: BLE001  the question stays unclassified and parks like any other
+            _unclassified(conn, run_id, qid, f"classification not applied ({getattr(e, 'code', type(e).__name__)}: {e})")
     consume_resumes(root, conn, run_id)
     with store.tx(conn):
         park_if_idle(root, conn, run_id)
@@ -475,14 +528,15 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
         else:
             route, detail = _verify(conn, root, run, cls, q)
         options, version = json.loads(q["options"]), q["option_version"]
-        new = (cls or {}).get("options")
-        if new is not None:
-            try:
-                new = expand_options(new)
-            except MaestroError as e:
-                route, detail, new = "unclassified", f"classifier options rejected: {e}", None
-        if new is not None and canonical_json(new) != canonical_json(options):
-            options, version = new, version + 1  # any change to the options is a new version
+        new = (cls or {}).get("options") or []
+        try:  # the classifier may add options, never replace or remove the asker's own
+            seen = {_option_key(o) for o in options}
+            added = expand_options([o for o in new if not (isinstance(o, dict) and _option_key(o) in seen)],
+                                   start=len(options))
+        except MaestroError as e:
+            route, detail, added = "unclassified", f"classifier options rejected: {e}", []
+        if added:
+            options, version = options + added, version + 1  # any change to the options is a new version
         if route in ("document", "delegate") and any(o.get("effect") for o in options):
             route, detail = "human", "the options change the budget: a person decides"
         conn.execute("UPDATE questions SET route=?, route_detail=?, classification=?, options=?, option_version=?,"
@@ -490,9 +544,10 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
                      (route, detail, json.dumps(cls) if cls is not None else None, json.dumps(options), version,
                       store.now(), run_id, qid))
         store.append_event(conn, run_id, "question_classified", {"question_id": qid, "route": route, "detail": detail})
-        if route == "document":
-            _record_decision(root, conn, run_id, _q(conn, run_id, qid), "document", None,
-                             {"conclusion": cls["answer"], "refs": cls["refs"],
+        if route == "document":  # the chosen option next to the quotes that settle it, for audit
+            option = next(o for o in options if o["id"] == cls["choice"])
+            _record_decision(root, conn, run_id, _q(conn, run_id, qid), "document", option,
+                             {"explanation": cls.get("answer"), "refs": cls["refs"],
                               "quotes": [{"kind": r["kind"], "section": r.get("section"), "quote": r["quote"]}
                                          for r in cls["refs"]]})
         elif route == "delegate":
@@ -502,14 +557,23 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
             store.append_event(conn, run_id, "decision_requested", {"question_id": qid, "route": route})
 
 
+def _unclassified(conn, run_id: str, qid: str, detail: str) -> None:
+    with store.tx(conn):
+        if conn.execute("UPDATE questions SET route='unclassified', route_detail=?, updated_at=? WHERE run_id=? AND"
+                        " question_id=? AND state='open'", (detail[:500], store.now(), run_id, qid)).rowcount:
+            store.append_event(conn, run_id, "question_classified",
+                               {"question_id": qid, "route": "unclassified", "detail": detail[:500]})
+
+
 def _call_classifier(root: Path, conn, run, q) -> tuple[dict | None, str | None]:
     """Neon (chief_orchestrator) through specialists.call: a packet dir outside the repo holding the
     redacted question, the frozen brief and the committed decisions. Returns (classification, None)
     or (None, why). Advisory only: _verify checks every cited ref."""
     from . import specialists  # late: specialists imports reviews, which this module's callers import
     try:
-        question = {k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion", "brief_version",
-                                      "plan_version")}
+        question = {**{k: q[k] for k in ("question_id", "issue", "text", "task_id", "criterion", "brief_version",
+                                         "plan_version")},
+                    "options": [{"id": o["id"], "label": o["label"]} for o in json.loads(q["options"])]}
         brief = reviews._frozen_json(conn, root, run["run_id"], f"brief-v{run['brief_version']}.json")
         decided = [{"decision_id": r["decision_id"], "sha256": r["content_sha256"], "content": r["content"]}
                    for r in conn.execute("SELECT * FROM decisions WHERE status='committed' AND (run_id IS NULL OR"
@@ -619,6 +683,8 @@ def _apply(root, conn, run, q, answer: dict, source: str) -> dict:
         return {**base, "outcome": "held"}
     if option is None and not (isinstance(answer.get("answer"), str) and answer["answer"].strip()):
         return {**base, "outcome": "invalid", "reason": "empty answer"}
+    if option is None and q["route"] == "delegate" and options:  # the free text only explains a choice
+        return {**base, "outcome": "invalid", "reason": "a delegated question with options is answered by choosing one"}
     resolution = "delegate" if q["route"] == "delegate" else "human"
     rec = _record_decision(root, conn, run["run_id"], q, resolution, option,
                            {"answer": answer.get("answer"), "label": option and option["label"], "via": source})

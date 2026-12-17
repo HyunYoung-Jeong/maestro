@@ -200,9 +200,10 @@ def test_option_changes_bump_the_version_and_bad_options_are_refused(repo):
     run_id, conn = setup_run(repo, {})
     classify_as(repo, HUMAN)
     q = ask(repo, run_id, issue="x", tasks=("W-1",), options=[{"id": "A", "label": "old meaning"}])
-    assert q["option_version"] == 2 and q["options"] == questions.expand_options(HUMAN["options"])
+    assert q["option_version"] == 2                       # the classifier's options are added, never replace
+    assert q["options"] == [{"id": "A", "label": "old meaning"}] + questions.expand_options(HUMAN["options"], start=1)
     dup = ask(repo, run_id, issue="y", options=[{"id": "A", "label": "Approve"}, {"id": "A", "label": "Decline"}])
-    assert dup["error"]["code"] == "invalid_question"
+    assert [o["id"] for o in dup["options"]] == ["A", "B"]           # the runtime assigns the ids
     for aliases in ("approve", ["p"], [""], [1]):
         bad = ask(repo, run_id, issue="z", options=[{"id": "A", "label": "Approve", "aliases": aliases}])
         assert bad["error"]["code"] == "invalid_question"

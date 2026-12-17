@@ -69,13 +69,16 @@ elif name == "agy":  # P8 specialists: answer from the packet in the cwd
     if title == "question-classification-v1":
         q, brief = read("question.json"), read("brief.json")
         hit = [i for i, c in enumerate(brief["constraints"]) if "Output format" in c]
-        out = ({"route": "document", "answer": "JSON", "refs": [{"kind": "brief", "version": brief["brief_version"],
+        json_opt = next((o["id"] for o in q.get("options", []) if "JSON" in o["label"]), None)
+        out = ({"route": "document", "answer": "JSON", "choice": json_opt,
+                "refs": [{"kind": "brief", "version": brief["brief_version"],
                                                                 "section": f"constraints.{hit[0]}",
                                                                 "quote": brief["constraints"][hit[0]]}]}
                if hit and "format" in q["text"] else {"route": "human", "reason": "no basis",
-                                                      "options": [{"id": "A", "label": "ask"}]})
+                                                      "options": [{"label": "ask"}]})
     elif title == "summary-draft-v2":
-        out = {"text": "Run {id:" + read("summary.json")["run_id"] + "}: {changes} changes so far."}
+        out = {"text": "Run {id:" + read("summary.json")["run_id"] + "}: {changes} so far, "
+                       "up to {report.period_end}."}
     else:
         req = read("request.json")
         quoted = []
@@ -85,7 +88,8 @@ elif name == "agy":  # P8 specialists: answer from the packet in the cwd
                     quoted.append(Path(path).read_text().strip())
                 except OSError as e:
                     quoted.append(f"unreadable: {type(e).__name__}")
-        claims = [{"claim_id": "C-1", "location": "1", "kind": "fact", "citation_ref": None, "status": "verified",
+        loc = "document" if title == "document-draft-v1" else "options.A.summary"
+        claims = [{"claim_id": "C-1", "location": loc, "kind": "fact", "citation_ref": None, "status": "verified",
                    "evidence": [{"ref": r, "sha256": h, "section": "constraints"} for r, h in req["inputs"].items()]}]
         if title == "specialist-advice-v1":
             out = {"options": [{"id": "A", "summary": "; ".join(quoted) or "keep it", "risks": []}],

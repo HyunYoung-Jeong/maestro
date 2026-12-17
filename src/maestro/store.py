@@ -145,6 +145,10 @@ def runtime_origin() -> dict:
     return {"version": __version__, "dev_override": os.environ.get("MAESTRO_RUNTIME_DEV")}
 
 
+# Bump on any incompatible table change. Pre-alpha: no migrations; an older state DB is refused.
+SCHEMA_VERSION = 1
+
+
 def connect(state_dir: Path) -> sqlite3.Connection:
     state_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(state_dir / "state.sqlite3", isolation_level=None, timeout=10)
@@ -152,6 +156,13 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA foreign_keys=ON")
+    if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")  # stamped first: a racing opener sees it
+    elif (v := conn.execute("PRAGMA user_version").fetchone()[0]) != SCHEMA_VERSION:
+        conn.close()
+        raise MaestroError(f"{state_dir / 'state.sqlite3'} has state schema v{v}, this maestro needs "
+                           f"v{SCHEMA_VERSION}: recreate .maestro state (move it aside and start a new run)",
+                           code="schema_outdated", found=v, expected=SCHEMA_VERSION)
     conn.executescript(SCHEMA)
     from . import (decisions, integration, memory_bridge, questions, reporting, slack_bridge,  # late: they
                    specialists)  # import this module

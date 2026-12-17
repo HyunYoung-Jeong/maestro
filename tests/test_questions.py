@@ -1,6 +1,7 @@
 """P6 question box: ask/questions/decide --question, routing, per-task waiting, resume keys (fake only)."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from test_review_loop import FINDING, V1, V2, implement, respond, review, setup_
 BUDGET_OPTIONS = [{"id": "A", "template": "extra_review_round"}, {"id": "B", "template": "hold"}]
 HUMAN = {"route": "human", "options": BUDGET_OPTIONS, "recommendation": "A",
          "reason": "같은 재현 테스트로 수정 여부를 확인할 수 있습니다"}
+SAVE = [{"label": "save first, then close"}, {"label": "close right away"}]
 DELEGATE = {"route": "delegate", "answer": "the lead picks the storage format",
             "refs": [{"kind": "brief", "version": 1, "section": "delegated_decisions.0",
                       "quote": "storage format and internal function layout"}]}
@@ -19,17 +21,23 @@ DELEGATE = {"route": "delegate", "answer": "the lead picks the storage format",
 
 def committed_decision(conn, text="Close the terminal window only after the run is saved.", supersedes=None,
                        scope="global"):
-    """A decision committed for real to the repo's main branch (citations check the branch history)."""
+    """A decision committed for real to the latest run's lead branch (created at the run's base if
+    missing): citations check the history of the branch the run builds on."""
+    run = conn.execute("SELECT run_id, base_sha FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+    branch = "main"
+    if run is not None:
+        branch = f"maestro/{run['run_id']}/T-1"
+        subprocess.run(["git", "branch", branch, run["base_sha"]], cwd=Path.cwd(), capture_output=True)  # or exists
     did = decisions.new_decision_id()
     content = decisions.render(did, scope, text, "user said so", "chat", supersedes=supersedes)
-    decisions.record(conn, "main", content, decision_id=did)
-    decisions.mark(conn, did, decisions.commit_decision(Path.cwd(), "main", did, content))
+    decisions.record(conn, branch, content, decision_id=did)
+    decisions.mark(conn, did, decisions.commit_decision(Path.cwd(), branch, did, content))
     return decisions.get(conn, did)
 
 
 def document(d, section="Decision"):
     quote = (questions._decision_section(d["content"], section) or "no such section in this decision")[:80]
-    return {"route": "document", "answer": "save first, then close",
+    return {"route": "document", "answer": "save first, then close", "choice": "A",
             "refs": [{"kind": "decision", "id": d["decision_id"], "section": section, "sha256": d["content_sha256"],
                       "quote": quote}]}
 
@@ -70,7 +78,7 @@ def test_three_questions_only_the_budget_one_needs_a_person(repo):
     run_id, conn = setup_run(repo, {})
     d = committed_decision(conn)
     classify_as(repo, document(d), DELEGATE, HUMAN)
-    q1 = ask(repo, run_id, issue="window close", tasks=("W-1",), asker="claude_worker")
+    q1 = ask(repo, run_id, issue="window close", tasks=("W-1",), asker="claude_worker", options=SAVE)
     q2 = ask(repo, run_id, issue="internal storage", tasks=("W-2",), asker="claude_worker")
     q3 = ask(repo, run_id, issue="review budget", tasks=("T-1",))
     # Q-1 is the brief's clarification id: the box never reuses it

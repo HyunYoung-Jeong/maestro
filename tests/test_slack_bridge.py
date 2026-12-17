@@ -59,7 +59,7 @@ def test_three_questions_one_slack_message(repo):
     run_id, conn = setup_run(repo, {})
     b = bridge(repo, conn)
     classify_as(repo, document(committed_decision(conn)), DELEGATE, HUMAN)
-    ask(repo, run_id, issue="window close", tasks=("W-1",))
+    ask(repo, run_id, issue="window close", tasks=("W-1",), options=[{"label": "save first"}, {"label": "close now"}])
     ask(repo, run_id, issue="internal storage", tasks=("W-2",))
     ask(repo, run_id, issue="review budget")
     assert b.sync() == 1 and b.flush()["sent"] == 1

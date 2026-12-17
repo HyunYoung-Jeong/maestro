@@ -22,6 +22,7 @@ from test_review_loop import FINDING, V1, implement, respond, review, setup_run,
 from test_sandbox import shim, stub  # noqa: F401  (fixtures)
 
 TOKEN = "xoxb-" + "1234567890-FAKEFAKEFAKE"
+OPTS = [{"label": "Keep the existing records"}, {"label": "Delete them"}]
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -37,7 +38,7 @@ def config(repo, text):
 
 
 def brief_quote(section, quote, answer="per the brief", route="document"):
-    return {"route": route, "answer": answer,
+    return {"route": route, "answer": answer, "choice": "A",
             "refs": [{"kind": "brief", "version": 1, "section": section, "quote": quote}]}
 
 
@@ -56,8 +57,8 @@ def required_doc(repo, conn, run_id, **kw):
 
 def test_q410_a_document_route_without_a_conclusion_goes_to_a_person(repo):
     run_id, conn = setup_run(repo, {})
-    classify_as(repo, {"route": "document", "refs": [{"kind": "brief", "version": 1, "section": "decision_refs"}]})
-    q = ask(repo, run_id, issue="empty answer")
+    classify_as(repo, {**brief_quote("constraints.0", "Preserve existing run records."), "choice": None})
+    q = ask(repo, run_id, issue="empty answer", options=OPTS)
     assert (q["route"], q["state"]) == ("human", "open") and "no conclusion" in q["route_detail"]
 
 
@@ -65,14 +66,15 @@ def test_q218_a_conclusion_must_quote_its_cited_section(repo):
     run_id, conn = setup_run(repo, {})
     classify_as(repo, brief_quote("constraints.0", "Delete existing run records", "Delete existing run records"),
                 brief_quote("run_id", run_id))
-    contradicting, trivia = ask(repo, run_id, issue="records"), ask(repo, run_id, issue="ids")
+    contradicting, trivia = ask(repo, run_id, issue="records", options=OPTS), ask(repo, run_id, issue="ids", options=OPTS)
     assert (contradicting["route"], contradicting["state"]) == ("human", "open")
     assert "quote" in contradicting["route_detail"] and "quote" in trivia["route_detail"]
     classify_as(repo, brief_quote("constraints.0", "Preserve   existing run\nrecords", "keep them"))
-    ok = ask(repo, run_id, issue="keep")                                   # verbatim (whitespace-normalised)
+    ok = ask(repo, run_id, issue="keep", options=OPTS)                     # verbatim (whitespace-normalised)
     assert (ok["route"], ok["state"]) == ("document", "answered")
     rec = json.loads((repo.root / ".maestro" / "runs" / run_id / "decisions" / f"{ok['question_id']}.json").read_text())
-    assert rec["quotes"][0]["quote"] == "Preserve   existing run\nrecords" and rec["conclusion"] == "keep them"
+    assert rec["quotes"][0]["quote"] == "Preserve   existing run\nrecords" and rec["explanation"] == "keep them"
+    assert rec["option"]["id"] == "A"
 
 
 def test_q218_cited_refs_that_disagree_go_to_a_person(repo):
@@ -89,8 +91,8 @@ def test_q397_classifier_options_cannot_carry_effects_or_aliases(repo):
     classify_as(repo, {"route": "human", "options": [
         {"id": "A", "label": "Keep current limit", "effect": {"extra_real_calls": 100}, "aliases": ["no"]}]})
     q = ask(repo, run_id, issue="limit", options=[{"id": "K", "label": "keep"}])
-    assert q["route"] == "unclassified" and q["options"] == [{"id": "K", "label": "keep"}]
-    out = answer(repo, run_id, q["question_id"], {"choice": "A"})
+    assert q["route"] == "unclassified" and q["options"] == [{"id": "A", "label": "keep"}]
+    out = answer(repo, run_id, q["question_id"], {"choice": "B"})
     assert out["outcome"] == "invalid"
     assert not conn.execute("SELECT 1 FROM events WHERE run_id=? AND type='run_decision_recorded'", (run_id,)).fetchone()
 
@@ -167,7 +169,7 @@ def test_q243_a_cited_decision_must_belong_to_this_run_task_and_branch_history(r
         conn.execute("UPDATE decisions SET commit_sha=? WHERE decision_id=?", ("1" * 40, d["decision_id"]))
         conn.commit()
     classify_as(repo, doc_cls(decisions.get(conn, d["decision_id"])))
-    q = ask(repo, run_id, issue=case)                                    # a T-1 question
+    q = ask(repo, run_id, issue=case, options=OPTS)                      # a T-1 question
     assert (q["route"], q["state"]) == ("human", "open"), q["route_detail"]
     sent = invocations(conn, method="classify")[-1]["result"]["extra"]["packet"]["decisions.json"]
     assert d["decision_id"] not in sent                                  # never offered to the classifier
@@ -182,7 +184,7 @@ def test_q249_an_uncommitted_superseding_decision_does_not_void_a_committed_one(
     decisions.mark(conn, did, {"status": "decision_pending", "reason": "hook rejected"})
     conn.commit()
     classify_as(repo, doc_cls(d))
-    q = ask(repo, run_id, issue="window")
+    q = ask(repo, run_id, issue="window", options=OPTS)
     assert (q["route"], q["state"]) == ("document", "answered"), q["route_detail"]
 
 
@@ -364,7 +366,8 @@ def test_s475b_a_missing_or_modified_review_artifact_fails_the_gate(repo):
     assert gate(repo, run_id, "S-1")["gate"]["status"] == "passed"
     for f in (repo.root / ".maestro" / "runs" / run_id / "specialists" / "S-1" / "r1").glob("review-claude*.json"):
         f.unlink()
-    assert repo.flow("specialists", run_id, "--job", "S-1")["gate"]["status"] == "failed"
+    st = repo.flow("specialists", run_id, "--job", "S-1")["gate"]   # a lost clean review is reviewed again
+    assert st["status"] == "pending" and st["missing"] == ["claude"] and "missing or modified" in st["lost"][0]
 
 
 def test_s489_a_cancelled_run_refuses_document_reviews(repo):
