@@ -255,13 +255,15 @@ def test_mem11_truncated_without_fallback_is_partial_and_no_answer_is_complete(t
 
 def test_mem11_multi_topic_and_ambiguous(tmp_path):
     multi, t = scenario(tmp_path / "multi", "dirichlet multigrid")
-    assert multi.status == COMPLETE and sorted(ids(multi)) == ["D-DIR", "K-MG"]
-    assert len(t["path"][0]) == 2 and multi.metrics["fallback"] is False and not multi.coverage_notes
+    # non-matching branches (lessons) were not searched: PARTIAL, never COMPLETE (review F2)
+    assert multi.status == PARTIAL and sorted(ids(multi)) == ["D-DIR", "K-MG"]
+    assert any("branches whose descriptors did not match" in n for n in multi.coverage_notes)
+    assert len(t["path"][0]) == 2 and multi.metrics["fallback"] is False
     amb, t = scenario(tmp_path / "amb", "solver", beam_width=1)
     assert amb.status == PARTIAL and amb.refs and amb.metrics["beam_width_used"] == 1
     assert any("ambiguous" in n for n in amb.coverage_notes) and amb.metrics["fallback"] is False
     wide, _ = scenario(tmp_path / "wide", "solver")
-    assert wide.status == COMPLETE and set(ids(amb)) < set(ids(wide)) == {"E-LES", "K-MG", "K-STAB"}
+    assert wide.status == PARTIAL and set(ids(amb)) < set(ids(wide)) == {"E-LES", "K-MG", "K-STAB"}
 
 
 # -- T5: reranker within the model-call budget -------------------------------------------------------
@@ -472,7 +474,7 @@ def test_depth_truncation_is_partial_unless_the_fallback_ran(tmp_path):
         return p.retrieve(ask(snap(p, g), query), g)
 
     full = run("full", "deep")
-    assert full.status == COMPLETE and ids(full) == ["K-DEEP"] and full.metrics["fallback"] is False
+    assert full.status == PARTIAL and ids(full) == ["K-DEEP"] and full.metrics["fallback"] is False
     off = run("off", "deep", max_depth=1, fallback=False)
     assert off.status == PARTIAL and not off.refs and any("max_depth=1" in n for n in off.coverage_notes)
     hits = run("hits", "multigrid deep", max_depth=1, fallback=False)
@@ -506,7 +508,7 @@ def test_malformed_historical_metadata_fails_only_its_revision(tmp_path):
     cat = sqlite3.connect(tmp_path / "state" / "catalog.sqlite3")
     with cat:
         meta = json.loads(cat.execute("SELECT meta FROM source_revisions WHERE source_id='K-NEW'").fetchone()[0])
-        cat.execute("UPDATE source_revisions SET meta=? WHERE source_id='K-NEW'", (json.dumps({**meta, "title": None}),))
+        cat.execute("UPDATE source_revisions SET meta=? WHERE source_id='K-NEW'", (json.dumps({**meta, "locator": None}),))
     cat.close()
     idx = sqlite3.connect(tmp_path / "state" / "index.sqlite3")
     with idx:
@@ -596,3 +598,31 @@ def test_fallback_on_uncovered_merges_sources_the_beam_missed(tmp_path):
     a = HierarchicalMemoryProvider({}, tmp_path / "a")
     b = HierarchicalMemoryProvider({}, tmp_path / "b", tree={"fallback_on": "uncovered"})
     assert a.index_version != b.index_version
+
+
+
+def test_forbidden_source_cannot_break_the_tree_for_other_callers(tmp_path):
+    """Review F1: a source whose id and title equal a sibling node's id and label used to make the sort
+    compare a node with a string (TypeError), turning ranked retrieval UNAVAILABLE for every caller,
+    including callers that cannot see that source. A legacy non-string title does the same."""
+    sub_id = hp._nid((("kind", "knowledge"), ("dir", "docs"), ("dir", "a"), ("dir", "sub")))
+    base = [at(record("A1", "# alpha\nalpha notes", title="alpha"), "docs/a/a1.md"),
+            at(record("A2", "# beta\nbeta notes", title="beta"), "docs/a/sub/a2.md")]
+    clash = at(record(sub_id, "# x\nsecret", title="sub", destinations=("claude",)), f"docs/a/{sub_id}.md")
+    p, _, _ = build({"sources": base + [clash], "links": []}, tmp_path, tree={})
+    g = grant()  # destination "local": cannot see the clashing (claude-only) source
+    r = p.retrieve(ask(snap(p, g), "alpha"), g)
+    assert r.status != RetrievalStatus.UNAVAILABLE and ids(r) == ["A1"]
+
+
+def test_unmatched_branch_left_out_is_partial_not_complete(tmp_path):
+    """Review F2: a branch whose only match is a body word outside its descriptor (titles, headings, top
+    keywords) is skipped; the result must say PARTIAL. File finds both sources."""
+    filler = " ".join(f"w{i} w{i}" for i in range(10))
+    corpus = [at(record("A1", "# alpha\nalpha", title="alpha"), "docs/a/a1.md"),
+              at(record("B1", f"# other\n{filler} alpha once", title="other"), "docs/b/b1.md")]
+    p, _, _ = build({"sources": corpus, "links": []}, tmp_path, tree={})
+    g = grant()
+    r = p.retrieve(ask(snap(p, g), "alpha"), g)
+    assert ids(r) == ["A1"] and r.status == PARTIAL
+    assert any("did not match" in n for n in r.coverage_notes)

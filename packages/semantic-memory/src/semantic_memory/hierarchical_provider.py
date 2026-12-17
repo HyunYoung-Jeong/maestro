@@ -69,7 +69,11 @@ def _shape(node: _Node, titles: dict[str, str], max_children: int, root: bool = 
         return None
     if not root and len(kids) == 1 and not members:
         return kids[0]
-    items = sorted([(k.label.lower(), k.id, k) for k in kids] + [(titles[s].lower(), s, s) for s in members])
+    # the 0/1 tag keeps a node and a source with the same label and id from being compared (TypeError);
+    # str() keeps a legacy non-string title from breaking the build for every caller
+    items = sorted([(str(k.label).lower(), 0, k.id, k) for k in kids]
+                   + [(str(titles[s]).lower(), 1, s, s) for s in members])
+    items = [(label, ident, obj) for label, _, ident, obj in items]
     node.kids, node.members = _split(node.id, items, max_children, 0)
     return node
 
@@ -365,7 +369,7 @@ class HierarchicalMemoryProvider(FileMemoryProvider):
 
         try:
             hits, leaf_notes, trace, path = {}, [], {"tokenizers": {}, "missed_terms": []}, []
-            pruned = deep = False
+            pruned = deep = excluded = False
             capped = root is not None and not limit
             while root is not None and limit:
                 attempts += 1
@@ -398,9 +402,13 @@ class HierarchicalMemoryProvider(FileMemoryProvider):
             e.metrics = metrics(False)  # request-scoped work survives an UNAVAILABLE result
             raise
         # truncated and not rescued by the (complete) global fallback -> PARTIAL, also with zero hits
-        partial = fallback is None and (pruned or capped or deep)
+        # descriptors hold only titles, headings and top keywords, so a branch left out of the beam may
+        # still hold a match: any branch not searched (and no complete global pass) -> PARTIAL
+        partial = fallback is None and (pruned or excluded or capped or deep)
         if partial and pruned:
             notes.append("tree: ambiguous query: matching branches outside the beam were not searched")
+        elif partial and excluded:
+            notes.append("tree: branches whose descriptors did not match the query were not searched")
         if partial and capped:
             notes.append(f"tree: visit limit {limit} (budget.max_nodes, max_visited={self.max_visited}) "
                          "reached before the search finished")
