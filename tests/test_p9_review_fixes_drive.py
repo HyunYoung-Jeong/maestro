@@ -41,40 +41,38 @@ def _fail_once(monkeypatch, obj, name, code="simulated"):
 # --- drive ------------------------------------------------------------------------------------------
 
 def test_concurrent_drives_reserve_one_lead_call(tmp_path, monkeypatch):
+    """Two drives of one run: the second is refused (drive_busy) while the first holds the run."""
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
-    reviews.start_task(p.root, p.conn, run_id, "T-1")                  # the worktree exists: both reach the call
-    name = "lead_status" if hasattr(drive, "lead_status") else "lead_calls_owed"
-    real, barrier, first = getattr(drive, name), threading.Barrier(2, timeout=20), set()
+    real, inside, release = reviews._invoke, threading.Event(), threading.Event()
 
-    def racing(*a, **k):  # both drives decide the call is owed before either reserves it
-        out = real(*a, **k)
-        if threading.current_thread().name not in first:
-            first.add(threading.current_thread().name)
-            barrier.wait()
-        return out
-    monkeypatch.setattr(drive, name, racing)
+    def slow(*a, **k):  # the first drive is inside its lead call
+        inside.set()
+        release.wait(30)
+        return real(*a, **k)
+    monkeypatch.setattr(reviews, "_invoke", slow)
     monkeypatch.setattr(reviews, "request_review", lambda *a: (_ for _ in ()).throw(MaestroError("stop", code="stop")))
     outs = {}
 
-    def run(tag):
-        conn = store.connect(p.root / ".maestro")
-        outs[tag] = drive.drive(p.root, conn, run_id)["outcome"]["stopped"]
-    ts = [threading.Thread(target=run, args=(t,), name=t) for t in ("a", "b")]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join(60)
-    assert _calls(p.conn, run_id) == 1
-    assert sorted(outs.values()) == ["lead_call_reserved", "stop"]
+    def run():
+        outs["a"] = drive.drive(p.root, store.connect(p.root / ".maestro"), run_id)["outcome"]["stopped"]
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(30)
+    with pytest.raises(MaestroError) as e:
+        drive.drive(p.root, store.connect(p.root / ".maestro"), run_id)
+    release.set()
+    t.join(60)
+    assert e.value.code == "drive_busy" and outs["a"] == "stop" and _calls(p.conn, run_id) == 1
 
 
 def test_a_lead_call_whose_commit_never_landed_is_not_credited(tmp_path, monkeypatch):
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
     _fail_once(monkeypatch, reviews, "commit_exact", code="git_error")   # the call succeeded, the commit did not
     assert drive.drive(p.root, p.conn, run_id)["outcome"]["stopped"] == "git_error"
-    out = drive.drive(p.root, p.conn, run_id)
-    assert out["outcome"]["stopped"] == "lead_call_failed" and out["outcome"]["failure"] == "not_committed"
-    assert out["outcome"]["next_command"].endswith("--retry-failed-lead") and _calls(p.conn, run_id) == 1
+    out = drive.drive(p.root, p.conn, run_id)          # a call that succeeded is never made again, even on retry
+    assert out["outcome"]["stopped"] == "lead_not_committed" and _calls(p.conn, run_id) == 1
+    assert drive.drive(p.root, p.conn, run_id, retry_failed_lead=True)["outcome"]["stopped"] == "lead_not_committed"
+    assert _calls(p.conn, run_id) == 1
 
 
 def test_a_lead_call_started_under_an_old_plan_is_not_credited_to_the_new_one(tmp_path, monkeypatch):
@@ -246,7 +244,8 @@ def test_labels_follow_the_pinned_adapters_mode(tmp_path):
 def test_an_older_metrics_document_never_replaces_a_newer_one(tmp_path):
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
     path = metrics.path(p.root, run_id)
-    newer = json.dumps({"last_event_seq": 10 ** 9, "note": "newer"})
+    newer = json.dumps({"last_event_seq": 10 ** 9, "note": "newer",
+                        "invocation_fingerprint": {"rows": 0, "finished": 0, "sha256": "x"}})
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(newer)
     metrics.write(p.root, p.conn, run_id)

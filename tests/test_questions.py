@@ -232,7 +232,9 @@ def test_candidate_change_makes_an_answer_stale(repo):
     assert q["candidate_id"] == r["candidate_id"] and q["run_state"] == "reviewing"   # a live review: no parking
     wait_done(repo, run_id, r["job_id"])
     respond(repo, run_id, r["jobs"][0], [{"finding_id": "F-01", "status": "fixed"}])
-    implement(repo, conn, run_id)
+    wt = repo.root / ".maestro" / "worktrees" / run_id / "T-1"   # the question blocks T-1: no headless lead call,
+    (wt / "src" / "resume.py").write_text(V2)                    # so the lead commits by hand meanwhile
+    subprocess.run(["git", "commit", "-qam", "v2"], cwd=wt, check=True, capture_output=True)
     assert review(repo, run_id)["candidate_id"] != r["candidate_id"]
     out = answer(repo, run_id, q["question_id"], {"choice": "A"})
     assert out["outcome"] == "stale" and "candidate" in out["reason"]

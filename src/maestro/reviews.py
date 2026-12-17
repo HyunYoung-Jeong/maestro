@@ -406,14 +406,38 @@ def reconcile(conn, run_id: str) -> list[str]:
 
 # --- the worker ---------------------------------------------------------------------------------
 
+# Worker bootstrap under `python -I`: the import path is passed explicitly (argv[1], JSON) and comes first.
+WORKER_BOOT = "import sys, json; sys.path[:0] = json.loads(sys.argv.pop(1)); "
+WORKER_MAIN = WORKER_BOOT + "from maestro.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
+def worker_paths(root: Path) -> list[str]:
+    """The parent's import path for the worker: the directory the running `maestro` package came from
+    first, then the parent's other path entries (user site, venv, editable installs), minus the cwd and
+    anything inside the project, so the project can never shadow the runtime."""
+    import maestro
+    own = str(Path(maestro.__file__).resolve().parent.parent)
+    proj = Path(root).resolve()
+    out = [own]
+    for p in sys.path:
+        if not p or p in out:
+            continue
+        rp = Path(p).resolve()
+        if rp == proj or rp.is_relative_to(proj) or rp == Path.cwd().resolve():
+            continue
+        out.append(p)
+    return out
+
+
 def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
-    """Start `python -I -m maestro.cli _run-job` detached (own session, stdin closed). Same interpreter,
-    isolated mode: neither the project's cwd nor PYTHONPATH can shadow the installed runtime."""
+    """Start the `_run-job` worker detached (own session, stdin closed) with the same interpreter in
+    isolated mode (`-I`: no cwd, no PYTHONPATH, no user site) and the parent's import path passed
+    explicitly (worker_paths): a user-site install still works, the project cannot shadow it."""
     j = job(conn, run_id, job_id)
     d = _job_dir(root, j)
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "worker.log", "ab") as log:
-        proc = subprocess.Popen([sys.executable, "-I", "-m", "maestro.cli", "_run-job", run_id, job_id],
+        proc = subprocess.Popen([sys.executable, "-I", "-c", WORKER_MAIN, json.dumps(worker_paths(root)), "_run-job", run_id, job_id],
                                 cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True, close_fds=True)
     with store.tx(conn):
@@ -1450,12 +1474,119 @@ def commit_exact(wt: Path, approved: list[str], owned, message: str) -> str:
     return new
 
 
-def lead_implement(root: Path, conn, run_id: str, task_id: str, guard=None) -> dict:
+def task_blockers(conn, run_id: str, task_id: str) -> list[str]:
+    """Open/held questions that block `task_id` itself (a worker's question blocks the worker; the run
+    still cannot finish while any is open: questions.open_blockers)."""
+    from . import questions  # late: questions imports this module
+    return questions.blocked_tasks(conn, run_id).get(task_id, [])
+
+
+def _lead_attempts(conn, run_id: str, task_id: str) -> list[dict]:
+    """Every implement invocation of `task_id`, oldest first: {job_id, pv, slot, attempt, outcome, failure}.
+    The invocation rows are authoritative; a row without a `lead_calls` reservation (a database or a call
+    from before reservations) gets its plan version from its events (else it counts for every plan) and
+    its slot from the order of the committed calls before it. Never "no call" while an invocation exists."""
+    ev: dict[str, dict] = {}
+    for t, payload in conn.execute("SELECT type, payload FROM events WHERE run_id=? AND type IN"
+                                   " ('lead_invocation','lead_committed','lead_no_changes')", (run_id,)):
+        doc = json.loads(payload)
+        ev.setdefault(doc.get("job_id"), {})[t] = doc
+    out, committed = [], {}
+    for r in conn.execute("SELECT i.job_id, i.ok, i.result, c.plan_version, c.slot, c.attempt FROM invocations i"
+                          " LEFT JOIN lead_calls c ON c.job_id=i.job_id WHERE i.run_id=? AND i.method='implement'"
+                          " ORDER BY i.id", (run_id,)):
+        if not r["job_id"].startswith("lead-") or r["job_id"][5:-9] != task_id:
+            continue
+        e = ev.get(r["job_id"], {})
+        pv = r["plan_version"] or next((d.get("plan_version") for d in e.values() if d.get("plan_version")), None)
+        if "lead_committed" in e:
+            outcome, failure = "committed", None
+        elif "lead_no_changes" in e:
+            outcome, failure = "no_changes", None
+        elif r["ok"] is None:
+            outcome, failure = "in_flight", None
+        elif not r["ok"]:
+            outcome, failure = "failed", (json.loads(r["result"]) if r["result"] else {}).get("failure") or "unknown"
+        else:
+            outcome, failure = "uncommitted", None  # the call succeeded; its changes never became a commit
+        slot = r["slot"] or committed.get(pv, 0) + 1
+        if outcome == "committed":
+            committed[pv] = max(committed.get(pv, 0), slot)
+        out.append({"job_id": r["job_id"], "pv": pv, "slot": slot, "attempt": r["attempt"], "outcome": outcome,
+                    "failure": failure})
+    return out
+
+
+def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
+    """The task's current slot under the run's plan (1 + review rounds with findings in its scope) and
+    its state: owed (with the next attempt), done (committed), in_flight, uncommitted (a call succeeded
+    but its changes were never committed), or failed (every attempt failed)."""
+    pv = run["plan_version"]
+    jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
+                        (run["run_id"], pv, task_id)).fetchall()
+    slot = 1 + len({j["round"] for j in jobs if _findings(conn, root, j)})
+    atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
+    nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
+    base = {"slot": slot, "attempt": nxt, "plan_version": pv}
+    if any(a["outcome"] == "committed" for a in atts):
+        return {**base, "status": "done"}
+    if live := [a for a in atts if a["outcome"] == "in_flight"]:
+        return {**base, "status": "in_flight", "job_id": live[-1]["job_id"]}
+    if ok := [a for a in atts if a["outcome"] == "uncommitted"]:  # a call succeeded: never another, even on retry
+        return {**base, "status": "uncommitted", "job_id": ok[-1]["job_id"]}
+    if not atts or atts[-1]["outcome"] == "no_changes":  # after no_changes only a person's decision brings it here
+        return {**base, "status": "owed"}
+    return {**base, "status": "failed", "job_id": atts[-1]["job_id"], "failure": atts[-1]["failure"]}
+
+
+def _reserve_lead(root: Path, run_id: str, task_id: str, plan_version: int, retry: bool):
+    """Inside the transaction that inserts the invocation row: refuse unless the run is implementing
+    under the pinned plan, no open question blocks the task, and its current slot is owed (or failed,
+    with an explicit retry). Then record the reservation."""
+    def guard(c, job_id: str) -> None:
+        run = store.get_run(c, run_id)
+        if run["state"] != "implementing":
+            raise MaestroError(f"the run is {run['state']}: no lead call", code="invalid_state", state=run["state"])
+        if run["plan_version"] != plan_version:
+            raise MaestroError(f"plan v{run['plan_version']} replaced v{plan_version}: no lead call under the old plan",
+                               code="plan_changed")
+        if qs := task_blockers(c, run_id, task_id):
+            raise MaestroError(f"open questions block {task_id}", code="waiting_for_question", questions=qs,
+                               tasks=[task_id])
+        st = lead_slot_status(root, c, run, task_id)
+        if st["status"] == "failed" and retry:
+            store.append_event(c, run_id, "lead_retry_selected", {"task_id": task_id, "slot": st["slot"],
+                                                                  "attempt": st["attempt"],
+                                                                  "previous_job_id": st["job_id"],
+                                                                  "failure": st["failure"]})
+        elif st["status"] == "failed":
+            raise MaestroError(f"the lead call {st['job_id']} of {task_id} failed ({st['failure']}); it is never "
+                               "repeated automatically", code="lead_call_failed", failure=st["failure"],
+                               job_id=st["job_id"], next_command=f"{FLOW} drive {run_id} --retry-failed-lead")
+        elif st["status"] == "in_flight":
+            raise MaestroError(f"a lead call of {task_id} has no recorded result (killed, or still running); check "
+                               "the worktree before anything calls the lead again", code="lead_call_in_flight",
+                               job_id=st["job_id"])
+        elif st["status"] == "uncommitted":
+            raise MaestroError(f"the lead call {st['job_id']} of {task_id} succeeded but its changes were not committed "
+                               "(scope violation or an interrupted commit); no new call is made: fix or discard the "
+                               "worktree changes", code="lead_not_committed", job_id=st["job_id"])
+        elif st["status"] == "done":
+            raise MaestroError(f"{task_id} owes no lead call (slot {st['slot']} is committed)", code="lead_not_owed")
+        c.execute("INSERT INTO lead_calls VALUES (?,?,?,?,?,?,?)",
+                  (run_id, plan_version, task_id, st["slot"], st["attempt"], job_id, store.now()))
+    return guard
+
+
+def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: int | None = None,
+                   retry: bool = False) -> dict:
     """Headless lead step: the role's adapter edits the worktree (real leads never commit), then the
     runtime checks the scope of the actual Git changes and commits them under its own identity.
-    `guard(conn, job_id)` runs inside the transaction that reserves the call (drive's reservation).
-    Events carry the plan version the call started under; `lead_committed` marks a landed commit."""
+    The call is reserved (`lead_calls`) in the transaction that inserts its invocation row, under the
+    pinned `plan_version` (default: the run's now); see _reserve_lead. `retry` allows one more attempt
+    of a failed slot. Events carry the plan version; `lead_committed` marks a landed commit."""
     run = store.get_run(conn, run_id)
+    plan_version = run["plan_version"] if plan_version is None else plan_version
     plan = plan_of(conn, root, run)
     task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
     if task is not None:  # before the worktree, packet or any transition (unknown task: start_task says so)
@@ -1468,12 +1599,13 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, guard=None) -> d
     prompt = prompts.lead(packets.load_packet(conn, root, run_id, st["packet_id"]), task,
                           _previous_findings(conn, root, run, task_id))
     job_id = f"lead-{task_id}-{uuid.uuid4().hex[:8]}"
+    reserve = _reserve_lead(root, run_id, task_id, plan_version, retry)
     cfg, wt = role_cfg(conn, root, run, st["role"]), Path(st["worktree"])
     name = _adapter_name(conn, root, run, st["role"])
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"], name,
                                                   real_cap(conn, root, run_id),
-                                                  guard=(lambda c: guard(c, job_id)) if guard else None)
+                                                  guard=lambda c: reserve(c, job_id))
     except MaestroError as e:
         if e.code != "real_call_cap":
             raise

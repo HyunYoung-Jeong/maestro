@@ -21,12 +21,14 @@ from test_p9_template import TEMPLATE, Derived, derive, deps_dir, git, remote, r
 needs_template = pytest.mark.skipif(
     not (TEMPLATE / "dev" / "bootstrap").is_file(),
     reason=f"SKIPPED, bootstrap untested: no maestro-template checkout at {TEMPLATE} (set MAESTRO_TEMPLATE_DIR)")
+# dev/bootstrap is a sh trampoline into dev/bootstrap.py (final review, item 7)
+BOOTSTRAP_PY = TEMPLATE / "dev" / "bootstrap.py"
 SECRETS = ("SECRETB", "SECRETD", "SECRETT")
 CRED_URL = "https://a:SECRETB@c:SECRETD@host/x?token=SECRETT#k"  # the review's shape, with findable values
 
 
 def bootstrap_module():
-    loader = SourceFileLoader("maestro_template_bootstrap", str(TEMPLATE / "dev" / "bootstrap"))
+    loader = SourceFileLoader("maestro_template_bootstrap", str(BOOTSTRAP_PY))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(mod)
     return mod
@@ -47,7 +49,7 @@ def test_redact_removes_all_userinfo_and_query():
 @needs_template
 def test_bootstrap_carries_an_identical_redact_and_normalize_url():
     tree = {"install": ast.parse((Path(install.__file__)).read_text()),
-            "bootstrap": ast.parse((TEMPLATE / "dev" / "bootstrap").read_text())}
+            "bootstrap": ast.parse(BOOTSTRAP_PY.read_text())}
     for fn in ("redact", "normalize_url"):
         dumps = {k: [ast.dump(n) for n in t.body if isinstance(n, ast.FunctionDef) and n.name == fn]
                  for k, t in tree.items()}
@@ -106,7 +108,7 @@ def pin_origin(url="file:///r/maestro"):
 
 def test_check_pin_compares_the_installed_url_with_the_pin_git(tmp_path):
     assert install.check_pin(pin_dir(tmp_path), pin_origin())["status"] == "ok"
-    same = install.check_pin(pin_dir(tmp_path, "git+file:///r/maestro.git/"), pin_origin())
+    same = install.check_pin(pin_dir(tmp_path, "git+file:///r/maestro/"), pin_origin())
     assert same["status"] == "ok"
     other = install.check_pin(pin_dir(tmp_path, "file:///other/maestro"), pin_origin())
     assert other["status"] == "mismatch" and any("installed from" in p for p in other["problems"])
@@ -200,15 +202,22 @@ def test_bootstrap_rejects_a_schema_pin_the_runtime_cannot_read(tmp_path, remote
 
 @needs_template
 def test_interrupted_upgrade_keeps_the_last_working_release(tmp_path, remote, deps_dir):
+    import signal
+    from test_p9_template import offline_env
     d = derive(tmp_path, "app", remote, deps_dir, "v1")
     d.bootstrap()
-    state = d.root / ".maestro"
-    (state / "toolenv").rename(state / "toolenv.prev")  # killed right after the backup rename
-    (state / "toolenv" / "bin").mkdir(parents=True)  # ... with a half-made venv in place
+    d.set_pin(*remote["v2"])
+    proc = subprocess.Popen([d.root / "dev" / "bootstrap"], cwd=d.root, env=offline_env(deps_dir),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    while proc.poll() is None and not list((d.root / ".maestro").glob("toolenv.d/*.new/bin/python")):
+        time.sleep(0.01)
+    proc.send_signal(signal.SIGKILL)  # killed while the v2 venv is half built
+    proc.wait()
     d.set_pin("f" * 40, remote["v2"][1])  # the retry's build fails (unknown rev)
     p = d.bootstrap(check=False)
     assert p.returncode == 5, p.stderr
     assert d.flow("doctor")["runtime"]["commit"] == remote["v1"][0]
+    assert not list((d.root / ".maestro").glob("toolenv.d/*.new"))
 
 
 @needs_template
@@ -218,7 +227,7 @@ def test_bootstraps_are_serialised_by_a_lock(tmp_path, remote, deps_dir):
     with open(d.root / ".maestro" / "bootstrap.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         from test_p9_template import offline_env
-        proc = subprocess.Popen([sys.executable, d.root / "dev" / "bootstrap"], cwd=d.root,
+        proc = subprocess.Popen([d.root / "dev" / "bootstrap"], cwd=d.root,
                                 env=offline_env(deps_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         time.sleep(3)
         waiting = proc.poll() is None
@@ -235,7 +244,7 @@ def test_flow_never_sees_a_venv_that_is_still_being_built(tmp_path, remote, deps
     from test_p9_template import offline_env
     d = derive(tmp_path, "app", remote, deps_dir, "v1")
     env = d.root / ".maestro" / "toolenv"
-    proc = subprocess.Popen([sys.executable, d.root / "dev" / "bootstrap"], cwd=d.root,
+    proc = subprocess.Popen([d.root / "dev" / "bootstrap"], cwd=d.root,
                             env=offline_env(deps_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     unverified = []
     while proc.poll() is None:  # what dev/flow would pick at each moment of the install

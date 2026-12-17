@@ -15,7 +15,8 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from . import drive, reviews, store
+from . import drive, review_routing, reviews, store
+from .artifacts import canonical_json, sha256
 from .artifacts import pretty_json, replace_file
 from .runs import TERMINAL
 
@@ -142,10 +143,35 @@ def _integration_inputs(conn, root: Path, run_id: str) -> dict:
     return out
 
 
+def _required(conn, root: Path, run_id: str):
+    """(pv, scope) -> {(slot_id, phase)} every round of that scope needs, from the frozen plan of pv."""
+    cache: dict[int, dict] = {}
+
+    def need(pv: int, scope: str) -> set:
+        if pv not in cache:
+            plan = reviews._frozen_json(conn, root, run_id, f"plan-v{pv}.json")
+            cache[pv] = {}
+            for sl in review_routing.required_slots(plan):
+                cache[pv].setdefault(sl["scope_id"], set()).update((sl["slot_id"], ph) for ph in sl["phases"])
+        return cache[pv].get(scope, set())
+    return need
+
+
+def _complete(need, jobs: list) -> bool:
+    """Every required (slot, phase) of the jobs' scope has a done job, and none of them is unfinished."""
+    j0 = jobs[0]
+    done = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
+    return all(j["state"] == "done" for j in jobs) and need(j0["plan_version"], j0["scope_id"]) <= done
+
+
 def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple[dict, dict]:
     """(review_effect, by_scope) where by_scope[(pv, scope)][round] = {candidate, findings, complete}.
-    A round is complete only when every job of it in that scope is done: a failed, interrupted or
-    unfinished review is never a clean round."""
+    A round is complete only when every required phase of every required slot of that scope has a done
+    job: a failed, interrupted, unfinished or never-scheduled review is never a clean round."""
+    need = _required(conn, root, run_id)
+    rows: dict[tuple, list] = {}
+    for j in jobs:
+        rows.setdefault((j["plan_version"], j["scope_id"], j["round"]), []).append(j)
     by_scope: dict[tuple, dict] = {}
     total, sev, answered, policy = 0, Counter(), Counter(), 0
     fixed: list[tuple] = []
@@ -154,7 +180,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
         rnd = by_scope.setdefault((j["plan_version"], j["scope_id"]), {}).setdefault(
             j["round"], {"candidate": j["candidate_id"], "findings": [], "complete": True})
         rnd["findings"] += fs
-        rnd["complete"] = rnd["complete"] and j["state"] == "done"
+        rnd["complete"] = _complete(need, rows[(j["plan_version"], j["scope_id"], j["round"])])
         total += len(fs)
         sev.update(f["severity"] for f in fs)
         for r in (responses.get(j["job_id"]) or {}).get("responses", []):
@@ -187,19 +213,40 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
     return effect, by_scope
 
 
-def _first_pass(conn, root: Path, run_id: str, plan, jobs: list, pv) -> dict:
+def _plan_window(events, pv) -> tuple[int, int]:
+    """(first, last) event seq of plan version `pv`: from its submit to the next one."""
+    subs = [(e["seq"], json.loads(e["payload"]).get("plan_version")) for e in events
+            if e["type"] in ("spec_confirmed", "spec_or_plan_changed")]
+    start = next((seq for seq, v in subs if v == pv), 0)
+    end = next((seq for seq, v in subs if seq > start), float("inf"))
+    return start, end
+
+
+def _validated(events, pv, candidate_id: str) -> bool | None:
+    """The first validation of the candidate under plan `pv` (a candidate id has no plan version: the
+    same commit may be validated again under another plan's checks); None if there was none."""
+    start, end = _plan_window(events, pv)
+    for e in events:
+        if start < e["seq"] < end and e["type"] in ("validation_recorded", "task_ready"):
+            p = json.loads(e["payload"])
+            if p.get("candidate_id") == candidate_id:
+                return p["passed"] if e["type"] == "validation_recorded" else p.get("status") == "ready"
+    return None
+
+
+def _first_pass(conn, root: Path, run_id: str, plan, jobs: list, pv, events) -> dict:
     integ = _integration_inputs(conn, root, run_id)
+    need = _required(conn, root, run_id)
     tasks, num, den = {}, 0, 0
     for t in (plan or {}).get("tasks", []):
         tid = t["task_id"]
         first = conn.execute("SELECT candidate_id FROM candidates WHERE run_id=? AND plan_version=? AND task_id=?"
                              " ORDER BY created_at, rowid LIMIT 1", (run_id, pv, tid)).fetchone()
-        val = first and conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? AND passed IS"
-                                     " NOT NULL ORDER BY id LIMIT 1", (run_id, first[0])).fetchone()
+        val = first and _validated(events, pv, first[0])
         if val is None:
-            tasks[tid] = _m(None, "its first candidate was never validated")
+            tasks[tid] = _m(None, "its first candidate was never validated under this plan")
             continue
-        if not val[0]:
+        if not val:
             tasks[tid] = _m(False, basis="its first candidate failed the registered checks")
             den += 1
             continue
@@ -210,9 +257,9 @@ def _first_pass(conn, root: Path, run_id: str, plan, jobs: list, pv) -> dict:
             tasks[tid] = _m(None, "its first candidate passed the checks but was never reviewed")
             continue
         rnd = [j for j in own if j["round"] == min(x["round"] for x in own)]
-        if any(j["state"] != "done" for j in rnd):
-            tasks[tid] = _m(None, "the first review of its first candidate did not finish: "
-                                  + ", ".join(sorted({j["state"] for j in rnd if j["state"] != "done"})))
+        if not _complete(need, rnd):
+            tasks[tid] = _m(None, "the first review of its first candidate did not finish (a required phase is "
+                                  "unfinished or never ran): " + ", ".join(sorted({j["state"] for j in rnd})))
             continue
         ok = not any(_findings(conn, root, j) for j in rnd)
         tasks[tid] = _m(ok)
@@ -225,13 +272,13 @@ def _first_pass(conn, root: Path, run_id: str, plan, jobs: list, pv) -> dict:
 def _rework(conn, run_id: str, plan, jobs: list, pv, events) -> dict:
     scope_of = {j["job_id"]: j["scope_id"] for j in jobs if j["plan_version"] == pv}
     first_finding: dict[str, int] = {}
-    cand_seen: dict[str, list[int]] = {}
+    cand_seen: dict[str, list[tuple[int, str]]] = {}
     for e in events:
         p = json.loads(e["payload"])
         if e["type"] == "review_job_done" and p.get("findings") and p.get("job_id") in scope_of:
             first_finding.setdefault(scope_of[p["job_id"]], e["seq"])
-        elif e["type"] in ("candidates_submitted", "candidate_ready") and p.get("candidate_id"):
-            cand_seen.setdefault(p.get("task_id"), []).append(e["seq"])
+        elif e["type"] in ("candidates_submitted", "candidate_ready") and p.get("candidate_sha"):
+            cand_seen.setdefault(p.get("task_id"), []).append((e["seq"], p["candidate_sha"]))
     submitted = reworked = 0
     for t in (plan or {}).get("tasks", []):
         tid = t["task_id"]
@@ -240,10 +287,13 @@ def _rework(conn, run_id: str, plan, jobs: list, pv, events) -> dict:
             continue
         submitted += 1
         f = first_finding.get(tid)
-        reworked += f is not None and any(seq > f for seq in cand_seen.get(tid, []))
+        seen = cand_seen.get(tid, [])
+        before = {sha for seq, sha in seen if f is not None and seq < f}
+        reworked += f is not None and any(seq > f and sha not in before for seq, sha in seen)
     changes = sum(e["type"] == "spec_or_plan_changed" for e in events)
     return _rate(reworked, submitted, "no task submitted a candidate", requirement_changes=changes,
-                 basis="tasks that submitted a candidate after the first review finding in their scope (event order) / "
+                 basis="tasks that submitted a new candidate SHA after the first review finding in their scope (event "
+                       "order; a re-submitted identical commit is not rework) / "
                        "tasks that submitted one, under the current plan; requirement changes (new plan versions) "
                        "are counted apart")
 
@@ -291,6 +341,23 @@ def _agent_time(inv: list[dict]) -> dict:
                     "can exceed the elapsed time")
 
 
+def _fingerprint(conn, run_id: str) -> dict:
+    """Invocation rows change without an event (inserted, then finished): (rows, finished, hash)."""
+    rows = [tuple(r) for r in conn.execute("SELECT id, ok, result FROM invocations WHERE run_id=? ORDER BY id", (run_id,))]
+    return {"rows": len(rows), "finished": sum(r[1] is not None for r in rows),
+            "sha256": sha256(canonical_json([list(r) for r in rows]))}
+
+
+def _key(doc) -> tuple | None:
+    """Monotonic order of documents: (last_event_seq, invocation rows, finished rows); None if malformed."""
+    try:
+        seq, fp = doc["last_event_seq"], doc["invocation_fingerprint"]
+        key = (0 if seq is None else seq, fp["rows"], fp["finished"])
+    except (TypeError, KeyError):
+        return None
+    return key if all(isinstance(k, int) and not isinstance(k, bool) for k in key) else None
+
+
 def _compute(root: Path, conn, run_id: str) -> dict:
     run = store.get_run(conn, run_id)
     pv = run["plan_version"]
@@ -315,6 +382,7 @@ def _compute(root: Path, conn, run_id: str) -> dict:
     return {
         "schema_version": SCHEMA_VERSION, "run_id": run_id, "state": run["state"],
         "last_event_seq": events[-1]["seq"] if events else None,
+        "invocation_fingerprint": _fingerprint(conn, run_id),
         "mode": plan and plan["mode"], "plan_version": pv, "brief_version": run["brief_version"],
         "adapters_mode": routing.get("adapters_mode"), "review_isolation": reviews._isolation(conn, root, run_id, pv) if pv else None,
         "labels": _labels(routing.get("adapters_mode"), inv),
@@ -322,7 +390,7 @@ def _compute(root: Path, conn, run_id: str) -> dict:
         "driver": {"policy": next((d["policy"] for d in drives if "policy" in d), None), "runs": sum(
             1 for e in events if e["type"] == "drive_started"),
             "last_stop": next((d.get("outcome") for d in reversed(drives) if "outcome" in d), None)},
-        "first_pass_rate": _first_pass(conn, root, run_id, plan, jobs, pv),
+        "first_pass_rate": _first_pass(conn, root, run_id, plan, jobs, pv, events),
         "review_effect": effect,
         "rework_rate": _rework(conn, run_id, plan, jobs, pv, events),
         "human_intervention": _human(conn, run_id, events),
@@ -340,8 +408,9 @@ def path(root: Path, run_id: str) -> Path:
 
 def write(root: Path, conn, run_id: str) -> Path:
     """Regenerate metrics.json from the DB (idempotent: unchanged data rewrites the same bytes). Atomic
-    (tmp + os.replace) under a lock file; a document from an older snapshot (lower last_event_seq)
-    never replaces a newer one."""
+    (tmp + os.replace) under a lock file; a document from an older snapshot (lower last_event_seq, or
+    fewer invocation rows or finished rows) never replaces a newer one; equal keys with different
+    invocation data are rewritten (the latest data wins)."""
     out = path(root, run_id)
     doc = compute(root, conn, run_id)
     data = pretty_json(doc)
@@ -349,9 +418,12 @@ def write(root: Path, conn, run_id: str) -> Path:
     with open(out.with_name(out.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            on_disk = json.loads(out.read_bytes()).get("last_event_seq") or 0
-        except (OSError, ValueError, AttributeError):
-            on_disk = -1
-        if on_disk <= (doc["last_event_seq"] or 0) and (not out.is_file() or out.read_bytes() != data):
+            old = json.loads(out.read_bytes())
+        except (OSError, ValueError):
+            old = None
+        mine, theirs = _key(doc), _key(old)
+        newer = theirs is None or mine > theirs or (
+            mine == theirs and old["invocation_fingerprint"]["sha256"] != doc["invocation_fingerprint"]["sha256"])
+        if newer and (not out.is_file() or out.read_bytes() != data):  # a malformed document is replaced
             replace_file(out, data)
     return out

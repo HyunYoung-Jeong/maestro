@@ -129,6 +129,16 @@ CREATE TABLE IF NOT EXISTS responses (
   created_at TEXT NOT NULL,
   UNIQUE (job_id, author)
 );
+CREATE TABLE IF NOT EXISTS lead_calls (   -- one reservation per headless lead call (reviews._reserve_lead)
+  run_id TEXT NOT NULL,
+  plan_version INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  slot INTEGER NOT NULL,              -- the task's n-th implementation under the plan (1 + rework rounds)
+  attempt INTEGER NOT NULL,           -- 1; +1 only by an explicit retry or after lead_no_changes
+  job_id TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, plan_version, task_id, slot, attempt)
+);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -200,8 +210,12 @@ def _publish_metrics(conn, run_id: str) -> None:
     from . import metrics  # late: metrics imports this module
     try:
         metrics.write(Path(db).parent.parent, conn, run_id)
-    except (MaestroError, OSError, ValueError, KeyError, sqlite3.Error):
-        pass  # ponytail: silent; `flow metrics ID` regenerates and shows the error
+    except Exception as e:  # noqa: BLE001 - publication never raises into the committed transition
+        try:
+            with tx(conn):
+                append_event(conn, run_id, "metrics_publish_failed", {"error": f"{type(e).__name__}: {e}"[:500]})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def append_event(conn, run_id: str, type_: str, payload: dict,

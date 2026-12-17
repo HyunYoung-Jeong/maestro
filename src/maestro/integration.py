@@ -140,10 +140,14 @@ def _ready_row(conn, run_id, pv, task_id, candidate_id, ck):
 
 # --- flow ready (mode C) -----------------------------------------------------------------------
 
-def ready(root: Path, conn, run_id: str, task_id: str) -> dict:
+def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None = None) -> dict:
     """`flow ready ID --task TASK` in mode C. Returns the ready record; raises with the paths for
-    out-of-scope or uncommitted changes, and `missing_evidence` (record kept) when a check did not pass."""
+    out-of-scope or uncommitted changes, and `missing_evidence` (record kept) when a check did not pass.
+    Refused while an open question blocks the task (a new candidate would make its answer stale), and,
+    with a pinned `plan_version`, once another plan version replaced it (`plan_changed`)."""
     run = store.get_run(conn, run_id)
+    if plan_version is not None and run["plan_version"] != plan_version:
+        raise MaestroError(f"plan v{run['plan_version']} replaced v{plan_version}", code="plan_changed")
     if run["state"] not in READY_STATES:  # validating too: inputs that went stale mid-validation can be refreshed
         raise MaestroError(f"ready needs an implementing run (state {run['state']})", code="invalid_state",
                            state=run["state"], next_command=reviews.next_command(conn, run_id))
@@ -164,7 +168,11 @@ def ready(root: Path, conn, run_id: str, task_id: str) -> dict:
     with store.tx(conn):
         cur = store.get_run(conn, run_id)
         if cur["state"] not in READY_STATES or cur["plan_version"] != pv:
-            raise MaestroError("run changed concurrently; retry", code="version_conflict")
+            raise MaestroError("run changed concurrently; retry", code="plan_changed" if plan_version is not None
+                               and cur["plan_version"] != pv else "version_conflict")
+        if qs := reviews.task_blockers(conn, run_id, task_id):
+            raise MaestroError(f"open questions block {task_id}: answer them before it is readied",
+                               code="waiting_for_question", questions=qs, tasks=[task_id])
         if reviews.record_candidate(conn, run_id, pv, task_id, run["base_sha"], frozen):
             store.append_event(conn, run_id, "candidate_ready", {"task_id": task_id, "candidate_id": cand["candidate_id"],
                                                                  "candidate_sha": cand["candidate_sha"]})

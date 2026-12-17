@@ -90,11 +90,11 @@ def test_parallel_resume_reuses_the_lead_calls_and_ready_records(tmp_path, monke
     p, run_id = prepare("parallel", str(tmp_path / "d"))
     real, seen = integration.ready, []
 
-    def ready_once(root, conn, rid, task):  # crash on the first ready: both lead calls already ran
+    def ready_once(root, conn, rid, task, **kw):  # crash on the first ready: both lead calls already ran
         if not seen:
             seen.append(task)
             raise MaestroError("simulated crash", code="simulated")
-        return real(root, conn, rid, task)
+        return real(root, conn, rid, task, **kw)
     monkeypatch.setattr(integration, "ready", ready_once)
     assert drive.drive(p.root, p.conn, run_id)["outcome"]["stopped"] == "simulated"
     assert _calls(p.conn, run_id) == {"claude_lead.implement": 1, "codex_lead.implement": 1}
@@ -107,14 +107,13 @@ def test_parallel_resume_reuses_the_lead_calls_and_ready_records(tmp_path, monke
 
 def test_a_lead_call_without_a_result_stops_the_drive(tmp_path):
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
-    p.conn.executescript(drive.SCHEMA)
     with store.tx(p.conn):  # as left by a killed drive mid-call: the reservation and its unfinished row
         p.conn.execute("INSERT INTO invocations (run_id, job_id, attempt_id, method, role, adapter, created_at)"
                        " VALUES (?, 'lead-T-1-deadbeef', 'A-x', 'implement', 'claude_lead', 'fake', ?)",
                        (run_id, store.now()))
         p.conn.execute("INSERT INTO lead_calls VALUES (?, 1, 'T-1', 1, 1, 'lead-T-1-deadbeef', ?)", (run_id, store.now()))
     out = drive.drive(p.root, p.conn, run_id)
-    assert out["outcome"]["stopped"] == "lead_call_in_flight" and out["state"] == "specified"
+    assert out["outcome"]["stopped"] == "lead_call_in_flight" and out["state"] == "implementing"
     assert _calls(p.conn, run_id) == {"claude_lead.implement": 1}     # only the stuck row, no new call
 
 

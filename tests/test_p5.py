@@ -227,7 +227,7 @@ def test_adapter_exception_still_finishes_the_invocation_row(repo, monkeypatch):
         implement(repo, conn, run_id)
     assert e.value.code == "implement_failed" and e.value.details["failure"] == "adapter_error"
     monkeypatch.setattr(FakeAdapter, "implement", real_implement)
-    implement(repo, conn, run_id)
+    reviews.lead_implement(repo.root, conn, run_id, "T-1", retry=True)  # a failed slot: only an explicit retry
     monkeypatch.setattr(reviews, "spawn", lambda *a: 0)               # run the worker in-process below
     monkeypatch.setattr(FakeAdapter, "review", boom)
     job_id = review(repo, run_id)["job_id"]

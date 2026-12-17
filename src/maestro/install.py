@@ -15,6 +15,7 @@ The pin is the `[runtime]` table of `orchestration/config.toml`:
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
 import subprocess
@@ -31,29 +32,49 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SCHEMA_KINDS = ("brief", "plan")
 
 
-# --- shared with maestro-template dev/bootstrap: keep these two functions identical ---------------
+# --- shared with maestro-template dev/bootstrap.py: keep these two functions identical ---------------
 def redact(text):
-    """Hide each URL's whole userinfo (up to the last @ before the host), its query and its fragment."""
+    """Hide the userinfo, query and fragment of every URL-like token (`scheme://` up to whitespace).
+    Each token is parsed with urlsplit, so quotes or extra @ inside the userinfo cannot end it early."""
     def one(m):
-        rest = m[2]
-        cut = re.search(r"[?#]", rest)
-        base, extra = (rest[:cut.start()], rest[cut.start()]) if cut else (rest, "")
-        auth, slash, path = base.partition("/")
-        if "@" in auth:
-            auth = "***@" + auth.rsplit("@", 1)[1]
-        return m[1] + auth + slash + path + (extra + "***" if extra else "")
-    return re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>`]+)", one, text)
+        token = m[0]
+        try:
+            u = urlsplit(token)
+        except ValueError:
+            return token.split("://", 1)[0] + "://***"
+        netloc = "***@" + u.netloc.rpartition("@")[2] if "@" in u.netloc else u.netloc
+        return (f"{u.scheme}://{netloc}{u.path}" + ("?***" if "?" in token[len(u.scheme) + 3:] else "")
+                + ("#***" if "#" in token else ""))
+    return re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", one, text)
 
 
 def normalize_url(url):
-    """A comparable repository URL: no git+ prefix, userinfo, query, fragment, trailing / or .git."""
-    url = re.split(r"[?#]", re.sub(r"^git\+", "", url.strip()), maxsplit=1)[0]
-    m = re.match(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/]*)(.*)", url)
-    if m:
-        url = m[1] + m[2].rsplit("@", 1)[-1] + m[3]
-    url = url.rstrip("/")
-    return url[:-4] if url.endswith(".git") else url
+    """A comparable repository URL. Always drop a `git+` prefix, the query, the fragment and one
+    trailing slash. Only for http(s), where userinfo is a credential, drop the userinfo; and only for
+    http(s) on github.com, gitlab.com or bitbucket.org, which serve `x` and `x.git` alike, drop a
+    trailing `.git`. Everything else is compared exactly (ssh and scp-style users, file paths, .git)."""
+    url = url.strip()
+    url = re.split(r"[?#]", url[4:] if url.startswith("git+") else url, maxsplit=1)[0]
+    url = url[:-1] if url.endswith("/") else url
+    m = re.match(r"(https?)://(?:[^/]*@)?([^/]*)(.*)", url, re.I)
+    if not m:
+        return url
+    host, path = m[2], m[3]
+    if host.lower().split(":")[0] in ("github.com", "gitlab.com", "bitbucket.org") and path.endswith(".git"):
+        path = path[:-4]
+    return f"{m[1].lower()}://{host}{path}"
 # --- end of shared functions ---------------------------------------------------------------------
+
+
+def redact_value(value):
+    """redact() applied to every string inside nested lists, tuples and dicts."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v) for v in value]
+    if isinstance(value, dict):
+        return {redact_value(k): redact_value(v) for k, v in value.items()}
+    return value
 
 
 def _git(path: Path, *args: str) -> str | None:
@@ -76,7 +97,9 @@ def origin() -> dict:
     out = {"version": dist.version, "dev_override": None}
     vcs = url.get("vcs_info") or {}
     if vcs.get("vcs") == "git":
-        return {"source": "pin", **out, "url": redact(url.get("url", "")), "commit": vcs.get("commit_id")}
+        raw = url.get("url", "")  # displayed redacted; compared through a hash (ssh users are significant)
+        return {"source": "pin", **out, "url": redact(raw), "commit": vcs.get("commit_id"),
+                "url_sha256": hashlib.sha256(normalize_url(raw).encode()).hexdigest()}
     if (url.get("dir_info") or {}).get("editable") and url.get("url", "").startswith("file:"):
         path = unquote(urlsplit(url["url"]).path)
         head = _git(Path(path), "rev-parse", "HEAD")
@@ -111,7 +134,7 @@ def check_pin(root: Path, org: dict | None = None) -> dict:
         return {"status": "error", "problems": [redact(f"config.toml: {e}")]}
     if not isinstance(pin, dict):
         return {"status": "no_pin", "problems": [], "note": "no [runtime] table in orchestration/config.toml"}
-    shown = {k: (redact(v) if isinstance(v, str) else v) for k, v in pin.items()}
+    shown = redact_value(pin)
     invalid, problems = [], []
     git_url, rev, version, schemas = pin.get("git"), pin.get("rev"), pin.get("version"), pin.get("schemas")
     if not isinstance(git_url, str) or not git_url:
@@ -124,11 +147,15 @@ def check_pin(root: Path, org: dict | None = None) -> dict:
     if not isinstance(schemas, dict):
         invalid.append("pin schemas is missing (expected {brief = 2, plan = 3})")
         schemas = {}
-    for kind in SCHEMA_KINDS:
+    for kind in SCHEMA_KINDS:  # same rule as dev/bootstrap: exactly brief and plan, integer versions
         if kind not in schemas:
             invalid.append(f"pin schemas is incomplete: {kind} is missing (expected {{brief = N, plan = N}})")
+        elif type(schemas[kind]) is not int:
+            invalid.append(f"pin schemas {kind} must be an integer version, not {schemas[kind]!r}")
+    for kind in sorted(set(schemas) - set(SCHEMA_KINDS), key=str):
+        invalid.append(f"pin schemas has an unknown kind {kind!r} (only {SCHEMA_KINDS})")
     for kind, v in schemas.items():
-        if v not in supported.get(kind, []):
+        if kind in SCHEMA_KINDS and type(v) is int and v not in supported.get(kind, []):
             problems.append(f"schema {kind} v{v} is not supported by runtime {org.get('version')} "
                             f"(supported: {supported.get(kind, [])}); migrate the project's {kind} "
                             f"files or pin a runtime that reads v{v}")
@@ -137,7 +164,10 @@ def check_pin(root: Path, org: dict | None = None) -> dict:
             problems.append(f"installed version {org['version']} != pin version {version}: run ./dev/bootstrap")
         if isinstance(rev, str) and org.get("commit") != rev:
             problems.append(f"installed commit {org.get('commit')} != pin rev {rev}: run ./dev/bootstrap")
-        if isinstance(git_url, str) and normalize_url(org.get("url") or "") != normalize_url(git_url):
+        want = normalize_url(git_url) if isinstance(git_url, str) else None
+        have = (org["url_sha256"] == hashlib.sha256(want.encode()).hexdigest() if "url_sha256" in org and want
+                else normalize_url(org.get("url") or "") == want)
+        if want is not None and not have:
             problems.append(f"installed from {org.get('url')}, not the pinned repository {git_url}: "
                             "run ./dev/bootstrap")
     elif org["source"] != "dev":

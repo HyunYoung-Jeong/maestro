@@ -53,7 +53,7 @@ def main() -> int:
         if code:
             step(f"set_pin {rev}", False, error=err.strip())
             return
-        code, out, err = sh(["python3", root / "dev" / "bootstrap"], root)
+        code, out, err = sh([root / "dev" / "bootstrap"], root)
         step(f"bootstrap {rev}", code == 0, exit=code, tail=err.strip().splitlines()[-3:])
         code, out, err = sh([root / "dev" / "flow", "doctor"], root)
         doc = json.loads(out) if out.strip().startswith("{") else {}
@@ -73,7 +73,7 @@ def main() -> int:
     secret_url = MISSING.replace("https://", "https://p9-canary:not-a-real-token@")
     cfg.write_text("\n".join(f'git = "{secret_url}"' if line.startswith("git = ") else line
                              for line in text.splitlines()) + "\n")
-    code, out, err = sh(["python3", root / "dev" / "bootstrap"], root)
+    code, out, err = sh([root / "dev" / "bootstrap"], root)
     step("missing repository -> permission error", code == 3 and "permission error" in err
          and "not-a-real-token" not in out + err, exit=code, tail=err.strip().splitlines()[-2:])
     cfg.write_text(text)

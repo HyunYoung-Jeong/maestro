@@ -151,8 +151,20 @@ def deps_dir(tmp_path_factory):
     return d
 
 
+_SHIM = None
+
+
 def offline_env(deps: Path, **extra):
-    return {**os.environ, "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(deps), **extra}
+    """dev/bootstrap runs `python3` from PATH: point that at this interpreter's base Python."""
+    global _SHIM
+    if _SHIM is None:
+        import tempfile
+        _SHIM = Path(tempfile.mkdtemp(prefix="maestro-python3-"))
+        shim = _SHIM / "python3"  # a wrapper, not a symlink: venv derives `home` from the invoked path
+        shim.write_text(f'#!/bin/sh\nexec "{getattr(sys, "_base_executable", sys.executable)}" "$@"\n')
+        shim.chmod(0o755)
+    return {**os.environ, "PATH": f"{_SHIM}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(deps), **extra}
 
 
 class Derived:
@@ -160,7 +172,7 @@ class Derived:
         self.root, self.deps = root, deps
 
     def bootstrap(self, *args, check=True, **env):
-        return run([sys.executable, self.root / "dev" / "bootstrap", *args], self.root, check=check,
+        return run([self.root / "dev" / "bootstrap", *args], self.root, check=check,
                    env=offline_env(self.deps, **env))
 
     def flow(self, *args, ok=True):
@@ -217,7 +229,7 @@ def test_flow_doctor_without_install_prints_install_command(tmp_path):
 def test_placeholder_pin_is_a_pin_error(tmp_path):
     root = tmp_path / "p"
     shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro"))
-    p = run([sys.executable, root / "dev" / "bootstrap"], root, check=False, env=offline_env(tmp_path))
+    p = run([root / "dev" / "bootstrap"], root, check=False, env=offline_env(tmp_path))
     assert p.returncode == 5 and "pin error" in p.stderr and "40-hex" in p.stderr
     assert not (root / ".maestro" / "toolenv").exists()
 
@@ -246,8 +258,8 @@ def test_package_upgrade_acceptance(tmp_path, remote, deps_dir):
     b.bootstrap()
     for d, sha, ver in ((a, v1, ver1), (b, v2, ver2)):
         doc = d.flow("doctor")
-        assert doc["runtime"] | {"url": None} == {"source": "pin", "version": ver, "commit": sha,
-                                                   "url": None, "dev_override": None}
+        assert doc["runtime"] | {"url": None, "url_sha256": None} == {
+            "source": "pin", "version": ver, "commit": sha, "url": None, "url_sha256": None, "dev_override": None}
         assert doc["runtime_pin"]["status"] == "ok" and doc["runtime_pin"]["problems"] == []
         assert doc["dev_override"] is None and doc["config"]["adapters_mode"] == "fake"
     products = {d: d.product() for d in (a, b)}
@@ -262,7 +274,8 @@ def test_package_upgrade_acceptance(tmp_path, remote, deps_dir):
     a.set_pin(v1, ver1)
     a.bootstrap()
     assert origin(a)["commit"] == v1 and origin(a)["version"] == ver1
-    assert origin(b) | {"url": None} == {"source": "pin", "version": ver2, "commit": v2, "url": None,
+    assert origin(b) | {"url": None, "url_sha256": None} == {"source": "pin", "version": ver2, "commit": v2,
+                                                             "url": None, "url_sha256": None,
                                          "dev_override": None}
     for d in (a, b):
         assert d.product() == products[d]

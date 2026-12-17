@@ -182,7 +182,9 @@ def test_ready_only_while_implementing_and_latest_by_sequence(repo, spawned):
     ra = repo.flow("ready", run_id, "--task", "T-1")
     assert repo.flow("ready", run_id, "--task", "T-1")["candidate_id"] == ra["candidate_id"]
     wt = repo.root / ".maestro" / "worktrees" / run_id / "T-1"
-    rb = (implement(repo, conn, run_id), repo.flow("ready", run_id, "--task", "T-1"))[1]
+    (wt / "src" / "resume.py").write_text(V2)               # a second commit before any review: by hand (no
+    git(wt, "commit", "-qam", "v2")                          # headless lead call is owed until a finding)
+    rb = repo.flow("ready", run_id, "--task", "T-1")
     git(wt, "reset", "-q", "--hard", a)
     assert repo.flow("ready", run_id, "--task", "T-1")["candidate_id"] == ra["candidate_id"]
     assert conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == 2
