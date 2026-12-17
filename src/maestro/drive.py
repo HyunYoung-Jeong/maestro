@@ -1,17 +1,25 @@
-"""`flow drive ID [--max-rounds N]`: run a submitted run headlessly on its pinned adapters (A, B or C)
-until `done`, `needs_decision` or another stop. This is the one A/B/C loop; `flow demo` uses it.
+"""`flow drive ID [--max-rounds N] [--retry-failed-lead]`: run a submitted run headlessly on its pinned
+adapters (A, B or C) until `done`, `needs_decision` or another stop. This is the one A/B/C loop;
+`flow demo` uses it.
 
 Each pass reads the run's state from the DB and does the next step only:
-  specified/implementing/validating -> the lead call of every task that still owes one, mode C
-      `ready` (existing ready records are reused), then `review`;
+  specified/implementing/validating -> the lead call of every unblocked task that still owes one,
+      mode C `ready` of the unblocked tasks (existing ready records are reused), then `review`
+      unless an open question blocks a task (stop `waiting_for_question`: nothing is done that would
+      make the person's answer stale);
   reviewing  -> wait for the current round's jobs (a finished round whose next phase did not start
       is advanced with `resume`, never `--restart`);
-  responding -> answer every finding of the round by POLICY.
-Resumable: a task owes a lead call only when its successful, changing lead calls under the current
-plan version (`lead_invocation` events) are fewer than 1 + the review rounds that found something in
-its scope. So a rerun after any stop continues without repeating a provider call. A lead call with
-no recorded result (killed, or another drive still running) stops the drive: it is never repeated
-blindly. Failed review jobs are left to `resume --restart` (a new call is the user's choice).
+  responding -> answer, by POLICY, the round's jobs that have no response yet.
+
+Lead calls are reserved in `lead_calls`, one row per (run, plan version, task, slot, attempt): slot n
+is the task's n-th implementation under that plan (1 + the review rounds that found something in its
+scope). The reservation is inserted by the guard of the transaction that also inserts the invocation
+row, so two drives never call the same slot twice. A slot is done only when its runtime commit
+landed (`lead_committed`). An attempt with no result (`lead_call_in_flight`), a failed call, or a
+successful call whose changes were not committed (`lead_call_failed`) stops the drive; another attempt
+needs `--retry-failed-lead` (recorded as `lead_retry_selected`). After `lead_no_changes` the run waits
+for a person's decision; once it is back to implementing, the slot gets a new attempt.
+Failed review jobs are left to `resume --restart` (a new call is the user's choice).
 
 Finding policy `answer_fixed` (the only one): every finding is answered "fixed" and reaches the
 lead's next prompt. Each answer carries NOTE and a `drive_findings_answered` event, so metrics can
@@ -24,45 +32,76 @@ import json
 import time
 from pathlib import Path
 
-from . import MaestroError, integration, reviews, store
+from . import MaestroError, integration, questions, reviews, store
 from .runs import TERMINAL
 
 POLICY = "answer_fixed"
 NOTE = f"maestro drive policy {POLICY}: answered fixed without inspection; the finding goes to the lead's next prompt"
 STOP_STATES = TERMINAL | {"needs_decision", "interrupted", "draft"}
-ERROR_DETAILS = ("failure", "next_command", "used", "cap", "tasks", "job_id")
+ERROR_DETAILS = ("failure", "next_command", "used", "cap", "tasks", "job_id", "questions")
+FLOW = reviews.FLOW
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_calls (
+  run_id TEXT NOT NULL,
+  plan_version INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  slot INTEGER NOT NULL,              -- the task's n-th implementation under this plan version
+  attempt INTEGER NOT NULL,           -- 1; +1 only by an explicit retry or after lead_no_changes
+  job_id TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, plan_version, task_id, slot, attempt)
+);
+"""
 
 
-def _plan_seq(conn, run_id: str, plan_version: int) -> int:
-    """Seq of the submit that made `plan_version` current: lead calls before it belong to an older plan."""
-    for seq, payload in conn.execute("SELECT seq, payload FROM events WHERE run_id=? AND type IN"
-                                     " ('spec_confirmed','spec_or_plan_changed') ORDER BY seq DESC", (run_id,)):
-        if json.loads(payload).get("plan_version") == plan_version:
-            return seq
-    return 0
-
-
-def lead_calls_owed(root: Path, conn, run, task_id: str) -> int:
-    """How many lead calls `task_id` still owes under the run's current plan (0 or 1)."""
-    run_id, pv = run["run_id"], run["plan_version"]
-    prefix = f"lead-{task_id}-"
-    in_flight = conn.execute("SELECT job_id FROM invocations WHERE run_id=? AND method='implement' AND ok IS NULL"
-                             " AND substr(job_id, 1, ?)=?", (run_id, len(prefix), prefix)).fetchall()
-    if in_flight:
-        raise MaestroError(f"a lead call of {task_id} has no recorded result (killed, or another drive is "
-                           "running); check the worktree before anything calls the lead again",
-                           code="lead_call_in_flight", job_id=in_flight[0][0])
-    since = _plan_seq(conn, run_id, pv)
-    events = [(r[0], json.loads(r[1])) for r in conn.execute(
-        "SELECT type, payload FROM events WHERE run_id=? AND seq>? AND type IN ('lead_invocation','lead_no_changes')",
-        (run_id, since))]
-    unchanged = {p["job_id"] for t, p in events if t == "lead_no_changes"}
-    done = sum(1 for t, p in events if t == "lead_invocation" and p.get("ok") and p["job_id"].startswith(prefix)
-               and p["job_id"] not in unchanged)
+def _slot(root: Path, conn, run, task_id: str) -> int:
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
-                        (run_id, pv, task_id)).fetchall()
-    rework = len({j["round"] for j in jobs if reviews._findings(conn, root, j)})
-    return max(0, 1 + rework - done)
+                        (run["run_id"], run["plan_version"], task_id)).fetchall()
+    return 1 + len({j["round"] for j in jobs if reviews._findings(conn, root, j)})
+
+
+def _outcome(conn, run_id: str, job_id: str) -> tuple[str, str | None]:
+    """committed | no_changes | in_flight | failed (with the failure kind) for one reserved lead call."""
+    for (t,) in conn.execute("SELECT type FROM events WHERE run_id=? AND type IN ('lead_committed','lead_no_changes')"
+                             " AND json_extract(payload, '$.job_id')=?", (run_id, job_id)):
+        return ("committed" if t == "lead_committed" else "no_changes"), None
+    row = conn.execute("SELECT ok, result FROM invocations WHERE run_id=? AND job_id=?", (run_id, job_id)).fetchone()
+    if row is None or row["ok"] is None:
+        return "in_flight", None
+    if not row["ok"]:
+        return "failed", (json.loads(row["result"]) if row["result"] else {}).get("failure") or "unknown"
+    return "failed", "not_committed"  # the call succeeded, its changes never became a runtime commit
+
+
+def lead_status(root: Path, conn, run, task_id: str) -> dict:
+    """{"status": owed|done|in_flight|failed, "slot", "attempt" (the next one if owed, else the last), ...}."""
+    slot = _slot(root, conn, run, task_id)
+    last = conn.execute("SELECT attempt, job_id FROM lead_calls WHERE run_id=? AND plan_version=? AND task_id=?"
+                        " AND slot=? ORDER BY attempt DESC LIMIT 1",
+                        (run["run_id"], run["plan_version"], task_id, slot)).fetchone()
+    if last is None:
+        return {"status": "owed", "slot": slot, "attempt": 1}
+    outcome, failure = _outcome(conn, run["run_id"], last["job_id"])
+    if outcome == "no_changes":  # the run was parked; only a person's decision brought it back here
+        return {"status": "owed", "slot": slot, "attempt": last["attempt"] + 1}
+    status = "done" if outcome == "committed" else outcome
+    return {"status": status, "slot": slot, "attempt": last["attempt"], "job_id": last["job_id"], "failure": failure}
+
+
+def _reserve(root: Path, run_id: str, plan_version: int, task_id: str, slot: int, attempt: int):
+    """Guard for lead_implement: inside the reserving transaction, the slot and attempt must still be free."""
+    def guard(c, job_id: str) -> None:
+        run = store.get_run(c, run_id)
+        if run["plan_version"] != plan_version or _slot(root, c, run, task_id) != slot:
+            raise MaestroError("the run moved on before the lead call was reserved", code="version_conflict")
+        have = c.execute("SELECT COALESCE(MAX(attempt), 0) FROM lead_calls WHERE run_id=? AND plan_version=? AND"
+                         " task_id=? AND slot=?", (run_id, plan_version, task_id, slot)).fetchone()[0]
+        if have != attempt - 1:
+            raise MaestroError(f"lead call {task_id} slot {slot} is already reserved (another drive)",
+                               code="lead_call_reserved", task_id=task_id)
+        c.execute("INSERT INTO lead_calls VALUES (?,?,?,?,?,?,?)",
+                  (run_id, plan_version, task_id, slot, attempt, job_id, store.now()))
+    return guard
 
 
 def _event(conn, run_id: str, type_: str, payload: dict) -> None:
@@ -88,12 +127,48 @@ def _wait_round(root: Path, conn, run_id: str) -> bool:
     return bool(pending)
 
 
-def _implement(root: Path, conn, run_id: str, tasks: list[str], parallel: bool) -> dict:
-    """Owed lead calls, then (mode C) every task's ready record. Returns {task: ready reused}."""
+def _implement(root: Path, conn, run_id: str, tasks: list[str], parallel: bool, retry: set | None) -> dict:
+    """Owed lead calls and (mode C) ready records of the unblocked tasks. Returns {task: ready reused}.
+    `retry`: tasks still allowed one more attempt after a failed call (--retry-failed-lead), consumed here."""
+    blocked = questions.blocked_tasks(conn, run_id)
     for t in tasks:
-        if lead_calls_owed(root, conn, store.get_run(conn, run_id), t):
-            reviews.lead_implement(root, conn, run_id, t)
-    return {t: integration.ready(root, conn, run_id, t)["reused"] for t in tasks} if parallel else {}
+        if t in blocked:
+            continue
+        run = store.get_run(conn, run_id)
+        st = lead_status(root, conn, run, t)
+        if st["status"] == "done":
+            continue
+        if st["status"] == "in_flight":
+            raise MaestroError(f"a lead call of {t} has no recorded result (killed, or another drive is running); "
+                               "check the worktree before anything calls the lead again",
+                               code="lead_call_in_flight", job_id=st["job_id"])
+        attempt = st["attempt"]
+        if st["status"] == "failed":
+            if retry is None or t not in retry:
+                raise MaestroError(f"the lead call {st['job_id']} of {t} failed ({st['failure']}); it is never repeated "
+                                   "automatically", code="lead_call_failed", failure=st["failure"], job_id=st["job_id"],
+                                   next_command=f"{FLOW} drive {run_id} --retry-failed-lead")
+            retry.discard(t)
+            attempt += 1
+            _event(conn, run_id, "lead_retry_selected", {"task_id": t, "slot": st["slot"], "attempt": attempt,
+                                                         "previous_job_id": st["job_id"], "failure": st["failure"]})
+        try:
+            reviews.lead_implement(root, conn, run_id, t,
+                                   guard=_reserve(root, run_id, run["plan_version"], t, st["slot"], attempt))
+        except MaestroError as e:
+            if e.code != "implement_failed":
+                raise
+            raise MaestroError(f"the lead call of {t} failed ({e.details.get('failure')})", code="lead_call_failed",
+                               failure=e.details.get("failure"), job_id=lead_status(
+                                   root, conn, store.get_run(conn, run_id), t).get("job_id"),
+                               next_command=f"{FLOW} drive {run_id} --retry-failed-lead") from None
+    ready = {t: integration.ready(root, conn, run_id, t)["reused"] for t in tasks if t not in blocked} \
+        if parallel else {}
+    if waiting := questions.open_blockers(conn, run_id):
+        raise MaestroError(f"open questions block {sorted(blocked)}: answer them, then drive again",
+                           code="waiting_for_question", questions=waiting, tasks=sorted(blocked),
+                           next_command=reviews.next_command(conn, run_id))
+    return ready
 
 
 def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
@@ -103,10 +178,12 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
     for j in jobs:
         findings = reviews._findings(conn, root, j)
         found += [{"scope_id": j["scope_id"], **{k: f[k] for k in ("id", "severity", "location")}} for f in findings]
+        if conn.execute("SELECT 1 FROM responses WHERE job_id=? AND stale=0", (j["job_id"],)).fetchone():
+            continue  # already answered (by a person or an earlier drive): never answered twice
         resp = reviews.respond(root, conn, run_id, {
             "job_id": j["job_id"], "scope_id": j["scope_id"], "candidate_id": j["candidate_id"],
             "responses": [{"finding_id": f["id"], "status": "fixed", "note": NOTE} for f in findings]})
-        if not resp.get("idempotent"):
+        if not resp.get("idempotent"):  # ponytail: event after respond's tx; the response note is authoritative
             _event(conn, run_id, "drive_findings_answered",
                    {"job_id": j["job_id"], "policy": POLICY, "finding_ids": [f["id"] for f in findings]})
     cand = conn.execute("SELECT candidate_sha FROM candidates WHERE run_id=? AND candidate_id=?",
@@ -117,9 +194,10 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
     return {**out, "ready_reused": ready_reused} if ready_reused else out
 
 
-def drive(root: Path, conn, run_id: str, max_rounds: int | None = None) -> dict:
+def drive(root: Path, conn, run_id: str, max_rounds: int | None = None, retry_failed_lead: bool = False) -> dict:
     """Drive `run_id` until a stop. Returns {run_id, state, outcome, rounds, policy, metrics}."""
     from . import metrics  # late: metrics imports this module
+    conn.executescript(SCHEMA)
     run = store.get_run(conn, run_id)
     if run["plan_version"] is None:
         raise MaestroError("the run has no submitted plan", code="no_plan",
@@ -133,6 +211,7 @@ def drive(root: Path, conn, run_id: str, max_rounds: int | None = None) -> dict:
     if driving:
         _event(conn, run_id, "drive_started", {"policy": POLICY, "max_rounds": max_rounds})
     rounds, started, ready_reused, outcome = [], 0, {}, None
+    retry = set(tasks) if retry_failed_lead else None  # one more attempt per task, for this drive only
     while outcome is None:
         before = (store.get_run(conn, run_id)["state"], store.last_seq(conn, run_id))
         try:
@@ -144,7 +223,7 @@ def drive(root: Path, conn, run_id: str, max_rounds: int | None = None) -> dict:
                 if max_rounds is not None and started >= max_rounds:
                     outcome = {"stopped": "max_rounds", "max_rounds": max_rounds}
                     break
-                ready_reused = _implement(root, conn, run_id, tasks, parallel)
+                ready_reused = _implement(root, conn, run_id, tasks, parallel, retry)
                 req = reviews.request_review(root, conn, run_id)
                 if req.get("integration_prepared"):  # integrator glue: a headless integrator adds none
                     req = reviews.request_review(root, conn, run_id)

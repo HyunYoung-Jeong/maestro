@@ -8,6 +8,7 @@ Every metric is {"value": ..., ...}; a value that the recorded data cannot suppo
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 from collections import Counter
@@ -71,9 +72,11 @@ def _usage(rows: list[dict]) -> dict:
     for r in rows:
         u = r["usage"] or {}
         t = u.get("tokens")
-        if isinstance(t, dict):
+        counts = {k: v for k, v in t.items() if isinstance(v, int) and not isinstance(v, bool)} \
+            if isinstance(t, dict) else {}
+        if counts:  # an empty or non-numeric token dict is not a reported count
             n_tok += 1
-            tokens.update({k: v for k, v in t.items() if isinstance(v, int) and not isinstance(v, bool)})
+            tokens.update(counts)
         if isinstance(u.get("cost_usd"), (int, float)) and not isinstance(u.get("cost_usd"), bool):
             n_cost += 1
             cost += u["cost_usd"]
@@ -130,15 +133,28 @@ def _time(run, events: list) -> dict:
     return out
 
 
+def _integration_inputs(conn, root: Path, run_id: str) -> dict:
+    """integration candidate_id -> {task: task candidate_id} (mode C), from the frozen integration records."""
+    out = {}
+    for (rel,) in conn.execute("SELECT path FROM artifacts WHERE run_id=? AND path LIKE 'integration/%'", (run_id,)):
+        doc = reviews._frozen_json(conn, root, run_id, rel)
+        out[doc["candidate_id"]] = {t: v["candidate_id"] for t, v in doc["inputs"].items()}
+    return out
+
+
 def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple[dict, dict]:
-    """(review_effect, per-(pv, scope) round findings) over every done review job."""
-    by_scope: dict[tuple, dict] = {}  # (pv, scope) -> {round: (candidate_id, findings)}
+    """(review_effect, by_scope) where by_scope[(pv, scope)][round] = {candidate, findings, complete}.
+    A round is complete only when every job of it in that scope is done: a failed, interrupted or
+    unfinished review is never a clean round."""
+    by_scope: dict[tuple, dict] = {}
     total, sev, answered, policy = 0, Counter(), Counter(), 0
     fixed: list[tuple] = []
     for j in jobs:
         fs = _findings(conn, root, j)
-        rnd = by_scope.setdefault((j["plan_version"], j["scope_id"]), {}).setdefault(j["round"], [j["candidate_id"], []])
-        rnd[1] += fs
+        rnd = by_scope.setdefault((j["plan_version"], j["scope_id"]), {}).setdefault(
+            j["round"], {"candidate": j["candidate_id"], "findings": [], "complete": True})
+        rnd["findings"] += fs
+        rnd["complete"] = rnd["complete"] and j["state"] == "done"
         total += len(fs)
         sev.update(f["severity"] for f in fs)
         for r in (responses.get(j["job_id"]) or {}).get("responses", []):
@@ -148,20 +164,22 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
                 f = next((f for f in fs if f["id"] == r["finding_id"]), None)
                 if f:
                     fixed.append((j["plan_version"], j["scope_id"], j["round"], j["candidate_id"], f))
-    confirmed = unverifiable = 0
+    confirmed = unverifiable = incomplete = 0
     for pv, scope, rnd, cid, f in fixed:
-        later = sorted((r, v) for r, v in by_scope[(pv, scope)].items() if r > rnd and v[0] != cid)
+        later = sorted((r, v) for r, v in by_scope[(pv, scope)].items() if r > rnd and v["candidate"] != cid)
         if not later:
             unverifiable += 1
-        elif not any((g["criterion"], g["location"]) == (f["criterion"], f["location"]) for g in later[0][1][1]):
+        elif not later[0][1]["complete"]:
+            incomplete += 1
+        elif not any((g["criterion"], g["location"]) == (f["criterion"], f["location"]) for g in later[0][1]["findings"]):
             confirmed += 1
     effect = {
         "findings": _m(total, by_severity=dict(sev)),
         "answers": _m(sum(answered.values()), by_status=dict(answered), by_drive_policy=policy),
         "findings_confirmed_by_fix": _m(
-            confirmed, fixed_answers=len(fixed), not_rereviewed=unverifiable,
-            basis="answered fixed, and the next review of the same scope on a newer candidate did not report the "
-                  "same criterion at the same location (heuristic, not a human label)"),
+            confirmed, fixed_answers=len(fixed), not_rereviewed=unverifiable, rereview_incomplete=incomplete,
+            basis="answered fixed, and the next completed review of the same scope on a newer candidate did not "
+                  "report the same criterion at the same location (heuristic, not a human label)"),
         "known_defect_recall": _m(None, "no known-defect list is recorded for this run"),
         "false_positives": _m(None, "no ground-truth labels; disputed answers are not confirmed false positives",
                               disputed=answered["disputed"]),
@@ -169,7 +187,8 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
     return effect, by_scope
 
 
-def _first_pass(conn, run_id: str, plan, by_scope: dict, pv) -> dict:
+def _first_pass(conn, root: Path, run_id: str, plan, jobs: list, pv) -> dict:
+    integ = _integration_inputs(conn, root, run_id)
     tasks, num, den = {}, 0, 0
     for t in (plan or {}).get("tasks", []):
         tid = t["task_id"]
@@ -177,34 +196,56 @@ def _first_pass(conn, run_id: str, plan, by_scope: dict, pv) -> dict:
                              " ORDER BY created_at, rowid LIMIT 1", (run_id, pv, tid)).fetchone()
         val = first and conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? AND passed IS"
                                      " NOT NULL ORDER BY id LIMIT 1", (run_id, first[0])).fetchone()
-        rounds = by_scope.get((pv, tid), {})
         if val is None:
             tasks[tid] = _m(None, "its first candidate was never validated")
             continue
-        if val[0] and not rounds:
+        if not val[0]:
+            tasks[tid] = _m(False, basis="its first candidate failed the registered checks")
+            den += 1
+            continue
+        # reviews of exactly that candidate (mode C: of an integration built from it)
+        own = [j for j in jobs if j["plan_version"] == pv and j["scope_id"] == tid
+               and integ.get(j["candidate_id"], {tid: j["candidate_id"]}).get(tid) == first[0]]
+        if not own:
             tasks[tid] = _m(None, "its first candidate passed the checks but was never reviewed")
             continue
-        ok = bool(val[0]) and not rounds[min(rounds)][1]
+        rnd = [j for j in own if j["round"] == min(x["round"] for x in own)]
+        if any(j["state"] != "done" for j in rnd):
+            tasks[tid] = _m(None, "the first review of its first candidate did not finish: "
+                                  + ", ".join(sorted({j["state"] for j in rnd if j["state"] != "done"})))
+            continue
+        ok = not any(_findings(conn, root, j) for j in rnd)
         tasks[tid] = _m(ok)
         num, den = num + ok, den + 1
-    return _rate(num, den, "no task's first candidate was both validated and reviewed", tasks=tasks,
-                 basis="first candidate passed the registered checks and its first review round found nothing")
+    return _rate(num, den, "no task's first candidate was both validated and reviewed to completion", tasks=tasks,
+                 basis="first candidate passed the registered checks and the first review of that same candidate "
+                       "found nothing")
 
 
-def _rework(conn, run_id: str, plan, by_scope: dict, pv, events) -> dict:
+def _rework(conn, run_id: str, plan, jobs: list, pv, events) -> dict:
+    scope_of = {j["job_id"]: j["scope_id"] for j in jobs if j["plan_version"] == pv}
+    first_finding: dict[str, int] = {}
+    cand_seen: dict[str, list[int]] = {}
+    for e in events:
+        p = json.loads(e["payload"])
+        if e["type"] == "review_job_done" and p.get("findings") and p.get("job_id") in scope_of:
+            first_finding.setdefault(scope_of[p["job_id"]], e["seq"])
+        elif e["type"] in ("candidates_submitted", "candidate_ready") and p.get("candidate_id"):
+            cand_seen.setdefault(p.get("task_id"), []).append(e["seq"])
     submitted = reworked = 0
     for t in (plan or {}).get("tasks", []):
-        cands = conn.execute("SELECT COUNT(*) FROM candidates WHERE run_id=? AND plan_version=? AND task_id=?",
-                             (run_id, pv, t["task_id"])).fetchone()[0]
-        if not cands:
+        tid = t["task_id"]
+        if not conn.execute("SELECT 1 FROM candidates WHERE run_id=? AND plan_version=? AND task_id=?",
+                            (run_id, pv, tid)).fetchone():
             continue
         submitted += 1
-        rounds = by_scope.get((pv, t["task_id"]), {})
-        reworked += cands > 1 and any(fs for _, fs in rounds.values())
+        f = first_finding.get(tid)
+        reworked += f is not None and any(seq > f for seq in cand_seen.get(tid, []))
     changes = sum(e["type"] == "spec_or_plan_changed" for e in events)
     return _rate(reworked, submitted, "no task submitted a candidate", requirement_changes=changes,
-                 basis="tasks with a later candidate after a review finding in their scope / tasks that submitted "
-                       "one, under the current plan; requirement changes (new plan versions) are counted apart")
+                 basis="tasks that submitted a candidate after the first review finding in their scope (event order) / "
+                       "tasks that submitted one, under the current plan; requirement changes (new plan versions) "
+                       "are counted apart")
 
 
 def _human(conn, run_id: str, events) -> dict:
@@ -221,6 +262,36 @@ def _human(conn, run_id: str, events) -> dict:
 
 
 def compute(root: Path, conn, run_id: str) -> dict:
+    """One consistent read: every table is read in a single read transaction (one WAL snapshot)."""
+    if conn.in_transaction:
+        return _compute(root, conn, run_id)
+    conn.execute("BEGIN")
+    try:
+        return _compute(root, conn, run_id)
+    finally:
+        conn.execute("ROLLBACK")  # read-only
+
+
+def _labels(pinned: str | None, inv: list[dict]) -> dict:
+    real = sum(r["real"] for r in inv)
+    out = {"adapters_mode": pinned, "real_calls": real, "fake_calls": len(inv) - real}
+    if pinned is None:
+        return {**out, "result": None, "reason": "no plan submitted: the adapters mode was never pinned"}
+    contradicting = real if pinned == "fake" else len(inv) - real
+    return {**out, "result": "mixed" if contradicting else pinned,
+            "basis": "the run's pinned adapters mode, checked against every invocation's adapter"}
+
+
+def _agent_time(inv: list[dict]) -> dict:
+    lat = [r["latency_s"] for r in inv if isinstance(r["latency_s"], (int, float)) and not isinstance(r["latency_s"], bool)]
+    return _m(round(sum(lat), 3) if lat else None,
+              "no model call was made" if not inv else "no call reported a duration",
+              reported_calls=len(lat), missing_calls=len(inv) - len(lat), partial=bool(lat) and len(lat) < len(inv),
+              basis="sum of reported call latencies (missing ones excluded, never 0); calls may overlap, so this "
+                    "can exceed the elapsed time")
+
+
+def _compute(root: Path, conn, run_id: str) -> dict:
     run = store.get_run(conn, run_id)
     pv = run["plan_version"]
     plan = _plan(conn, root, run)
@@ -241,26 +312,21 @@ def compute(root: Path, conn, run_id: str) -> dict:
     roles = {}
     for r in inv:
         roles.setdefault(r["role"], []).append(r)
-    real = [r for r in inv if r["real"]]
     return {
         "schema_version": SCHEMA_VERSION, "run_id": run_id, "state": run["state"],
         "last_event_seq": events[-1]["seq"] if events else None,
         "mode": plan and plan["mode"], "plan_version": pv, "brief_version": run["brief_version"],
         "adapters_mode": routing.get("adapters_mode"), "review_isolation": reviews._isolation(conn, root, run_id, pv) if pv else None,
-        "labels": {"real_calls": len(real), "fake_calls": len(inv) - len(real),
-                   "result": "real" if real and len(real) == len(inv) else "fake" if not real else "mixed"},
+        "labels": _labels(routing.get("adapters_mode"), inv),
         "runtime_origins": origins,
         "driver": {"policy": next((d["policy"] for d in drives if "policy" in d), None), "runs": sum(
             1 for e in events if e["type"] == "drive_started"),
             "last_stop": next((d.get("outcome") for d in reversed(drives) if "outcome" in d), None)},
-        "first_pass_rate": _first_pass(conn, run_id, plan, by_scope, pv),
+        "first_pass_rate": _first_pass(conn, root, run_id, plan, jobs, pv),
         "review_effect": effect,
-        "rework_rate": _rework(conn, run_id, plan, by_scope, pv, events),
+        "rework_rate": _rework(conn, run_id, plan, jobs, pv, events),
         "human_intervention": _human(conn, run_id, events),
-        "time": {**_time(run, events), "agent_time_sum_s": _m(
-            round(sum(r["latency_s"] for r in inv if isinstance(r["latency_s"], (int, float))), 3) if inv else None,
-            "no model call was made",
-            basis="sum of call latencies; calls may overlap, so this can exceed the elapsed time")},
+        "time": {**_time(run, events), "agent_time_sum_s": _agent_time(inv)},
         "usage": {"by_role": {k: _usage(v) for k, v in sorted(roles.items())}, "total": _usage(inv),
                   "parent_child_overlap": "none: each invocation row is one CLI call, counted once"},
         "by_role_model": _by_model(inv),
@@ -273,9 +339,19 @@ def path(root: Path, run_id: str) -> Path:
 
 
 def write(root: Path, conn, run_id: str) -> Path:
-    """Regenerate metrics.json from the DB (idempotent: unchanged data rewrites the same bytes)."""
+    """Regenerate metrics.json from the DB (idempotent: unchanged data rewrites the same bytes). Atomic
+    (tmp + os.replace) under a lock file; a document from an older snapshot (lower last_event_seq)
+    never replaces a newer one."""
     out = path(root, run_id)
-    data = pretty_json(compute(root, conn, run_id))
-    if not out.is_file() or out.read_bytes() != data:
-        replace_file(out, data)
+    doc = compute(root, conn, run_id)
+    data = pretty_json(doc)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out.with_name(out.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            on_disk = json.loads(out.read_bytes()).get("last_event_seq") or 0
+        except (OSError, ValueError, AttributeError):
+            on_disk = -1
+        if on_disk <= (doc["last_event_seq"] or 0) and (not out.is_file() or out.read_bytes() != data):
+            replace_file(out, data)
     return out

@@ -354,7 +354,9 @@ def job_view(j) -> dict:
 
 # --- liveness and reconciliation ----------------------------------------------------------------
 
-def _alive(pid: int) -> bool:
+def _alive(pid: int | None) -> bool:
+    if pid is None:
+        return False
     try:
         reaped, _ = os.waitpid(pid, os.WNOHANG)  # our own child (tests, demo): reap a zombie
         return reaped == 0
@@ -405,12 +407,13 @@ def reconcile(conn, run_id: str) -> list[str]:
 # --- the worker ---------------------------------------------------------------------------------
 
 def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
-    """Start `python -m maestro.cli _run-job` detached (own session, stdin closed)."""
+    """Start `python -I -m maestro.cli _run-job` detached (own session, stdin closed). Same interpreter,
+    isolated mode: neither the project's cwd nor PYTHONPATH can shadow the installed runtime."""
     j = job(conn, run_id, job_id)
     d = _job_dir(root, j)
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "worker.log", "ab") as log:
-        proc = subprocess.Popen([sys.executable, "-m", "maestro.cli", "_run-job", run_id, job_id],
+        proc = subprocess.Popen([sys.executable, "-I", "-m", "maestro.cli", "_run-job", run_id, job_id],
                                 cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True, close_fds=True)
     with store.tx(conn):
@@ -948,16 +951,6 @@ def _release(conn, run_id: str, candidate_id: str, claim: int | None = None) -> 
     conn.execute(f"UPDATE validations SET pid=NULL WHERE {where}", args)
 
 
-def _alive(pid) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, TypeError):
-        return pid is not None
-    return True
-
-
 def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks_cfg, claim) -> dict:
     run_id = run["run_id"]
     checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
@@ -1457,9 +1450,11 @@ def commit_exact(wt: Path, approved: list[str], owned, message: str) -> str:
     return new
 
 
-def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
+def lead_implement(root: Path, conn, run_id: str, task_id: str, guard=None) -> dict:
     """Headless lead step: the role's adapter edits the worktree (real leads never commit), then the
-    runtime checks the scope of the actual Git changes and commits them under its own identity."""
+    runtime checks the scope of the actual Git changes and commits them under its own identity.
+    `guard(conn, job_id)` runs inside the transaction that reserves the call (drive's reservation).
+    Events carry the plan version the call started under; `lead_committed` marks a landed commit."""
     run = store.get_run(conn, run_id)
     plan = plan_of(conn, root, run)
     task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
@@ -1477,7 +1472,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
     name = _adapter_name(conn, root, run, st["role"])
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"], name,
-                                                  real_cap(conn, root, run_id))
+                                                  real_cap(conn, root, run_id),
+                                                  guard=(lambda c: guard(c, job_id)) if guard else None)
     except MaestroError as e:
         if e.code != "real_call_cap":
             raise
@@ -1493,7 +1489,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
     with store.tx(conn):
         _finish_invocation(conn, inv_id, res)
         store.append_event(conn, run_id, "lead_invocation", {"job_id": job_id, "role": st["role"], "ok": res.ok,
-                                                             "failure": res.failure})
+                                                             "failure": res.failure, "task_id": task_id,
+                                                             "plan_version": run["plan_version"]})
     if not res.ok:
         raise MaestroError(f"lead implementation failed: {res.failure}", code="implement_failed",
                            failure=res.failure, detail=res.failure_detail)
@@ -1508,14 +1505,18 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str) -> dict:
     if not approved:
         # a lead call that changed nothing must not buy another review of the same code
         with store.tx(conn):
-            store.append_event(conn, run_id, "lead_no_changes", {"job_id": job_id, "role": st["role"]})
+            store.append_event(conn, run_id, "lead_no_changes", {"job_id": job_id, "role": st["role"], "task_id": task_id,
+                                                                 "plan_version": run["plan_version"]})
             if store.get_run(conn, run_id)["state"] == "implementing":
                 store.apply_transition(conn, run_id, "decision_required",
                                        {"reason": "lead_no_changes", "job_id": job_id})
         raise MaestroError("the lead call changed no files; nothing new to review", code="lead_no_changes",
                            job_id=job_id, next_command=next_command(conn, run_id))
     try:
-        commit_exact(wt, approved, task["owned_paths"], f"maestro: {task_id} lead changes")
+        commit = commit_exact(wt, approved, task["owned_paths"], f"maestro: {task_id} lead changes")
+        with store.tx(conn):
+            store.append_event(conn, run_id, "lead_committed", {"job_id": job_id, "task_id": task_id, "commit": commit,
+                                                                "plan_version": run["plan_version"]})
     except MaestroError as e:
         if e.code == "scope_violation":
             with store.tx(conn):

@@ -172,15 +172,36 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     return conn
 
 
+# connection id -> runs that reached done/cancelled/needs_decision in the open transaction
+_PUBLISH: dict[int, set[str]] = {}
+PUBLISH_STATES = frozenset({"done", "cancelled", "needs_decision"})
+
+
 @contextmanager
 def tx(conn: sqlite3.Connection):
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except BaseException:
+        _PUBLISH.pop(id(conn), None)
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
+    for run_id in sorted(_PUBLISH.pop(id(conn), ())):
+        _publish_metrics(conn, run_id)
+
+
+def _publish_metrics(conn, run_id: str) -> None:
+    """After a committed transition to done, cancelled or needs_decision (any process: CLI, drive, worker):
+    regenerate the run's metrics.json. A metrics problem never fails the transition that triggered it."""
+    db = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    if not db:  # in-memory DB: no project to write into
+        return
+    from . import metrics  # late: metrics imports this module
+    try:
+        metrics.write(Path(db).parent.parent, conn, run_id)
+    except (MaestroError, OSError, ValueError, KeyError, sqlite3.Error):
+        pass  # ponytail: silent; `flow metrics ID` regenerates and shows the error
 
 
 def append_event(conn, run_id: str, type_: str, payload: dict,
@@ -208,6 +229,8 @@ def apply_transition(conn, run_id: str, event: str, payload: dict, **updates) ->
     # Remember where to come back to when parking the run; clear it on return.
     updates["resume_state"] = old if new in ("needs_decision", "interrupted") else None
     updates.update(state=new, updated_at=now())
+    if new in PUBLISH_STATES:
+        _PUBLISH.setdefault(id(conn), set()).add(run_id)
     cols = ", ".join(f"{k}=?" for k in updates)
     conn.execute(f"UPDATE runs SET {cols} WHERE run_id=?", (*updates.values(), run_id))
     return append_event(conn, run_id, event, payload, old, new)

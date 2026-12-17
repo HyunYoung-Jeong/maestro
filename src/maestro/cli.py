@@ -559,6 +559,8 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("drive", help="run a submitted run headlessly on its pinned adapters until a stop")
     s.add_argument("run_id")
     s.add_argument("--max-rounds", type=int)
+    s.add_argument("--retry-failed-lead", action="store_true",
+                   help="allow one more attempt of each task's failed lead call (recorded as an event)")
     sub.add_parser("metrics", help="regenerate and print metrics.json").add_argument("run_id")
     s = sub.add_parser("_run-job")
     s.add_argument("run_id")
@@ -595,22 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if ok else 2
 
 
-# commands that can end a run: metrics.json is (re)written when they leave it done, cancelled or needs_decision
-METRICS_AFTER = ("respond", "decide", "cancel", "resume")
-
-
 def _dispatch(p: Project, args) -> dict:
-    from . import metrics
-    out = _dispatch_cmd(p, args)
-    if args.cmd in METRICS_AFTER and p.run(args.run_id)["state"] in metrics.WRITE_STATES:
-        try:  # the command itself succeeded; a metrics problem must not turn it into an error
-            metrics.write(p.root, p.conn, args.run_id)  # the command's own output stays as it was
-        except MaestroError as e:
-            out["metrics_error"] = {"code": e.code, "message": str(e)}
-    return out
-
-
-def _dispatch_cmd(p: Project, args) -> dict:
     c = args.cmd
     if c == "new":
         return new(p, args.topic, _read_input(args.request) if args.request else None)
@@ -671,7 +658,7 @@ def _dispatch_cmd(p: Project, args) -> dict:
     if c == "drive":
         from .drive import drive
         p.run(args.run_id)
-        return drive(p.root, p.conn, args.run_id, args.max_rounds)
+        return drive(p.root, p.conn, args.run_id, args.max_rounds, args.retry_failed_lead)
     if c == "metrics":
         from . import metrics
         run = p.run(args.run_id)

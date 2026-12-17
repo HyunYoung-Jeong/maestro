@@ -128,11 +128,18 @@ def demo(execution: str = "claude_lead", directory: str | None = None, real: boo
     else:
         lead = SINGLE_LEAD_MODES[execution]
         reviewer = "codex" if lead == "claude" else "claude"
-    return {"demo_dir": str(root), "run_id": run_id, "mode": "real" if real else "fake", "execution": execution,
+    costs = [c["cost_usd"] for c in per_call if isinstance(c["cost_usd"], (int, float))]
+    # e.g. Codex reports no cost: a partial value covers only the calls that reported one
+    total = {"value": round(sum(costs), 4) if costs else None, "reported_calls": len(costs),
+             "total_calls": len(per_call), "partial": bool(costs) and len(costs) < len(per_call)}
+    if not costs:
+        total["reason"] = "no call reported a cost" if per_call else "no model call was made"
+    return {"demo_dir": str(root), "run_id": run_id, "execution": execution,
+            "mode": reviews.run_mode(p.conn, root, run), "requested_mode": "real" if real else "fake",
             "lead": f"{lead}_lead", "reviewer": f"{reviewer}_reviewer", "final_state": run["state"],
             "outcome": outcome, "next_command": reviews.next_command(p.conn, run_id),
             "finding_policy": driven["policy"], "metrics": driven["metrics"],
             "states_visited": states, "rounds": rounds, "candidate_shas": cands, "reviewed_sha": reviewed,
             "final_sha": final_sha, "reviewed_sha_equals_final": reviewed is not None and reviewed == final_sha,
             "invocations": calls, "invocation_details": per_call,
-            "total_cost_usd": round(sum(c["cost_usd"] or 0 for c in per_call), 4)}
+            "total_cost_usd": total}

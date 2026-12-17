@@ -3,9 +3,10 @@ dev/flow against local `file://` runtime repos.
 
 Offline build (ADR-0010): the "remote" is a copy of this maestro working tree whose three
 pyproject.toml files use a stdlib in-tree PEP 517 backend (BACKEND below, `requires = []`), so
-pip's build isolation installs nothing; PIP_NO_INDEX=1 forbids any index access and PIP_NO_DEPS=1
-skips PyYAML/fastjsonschema, which the toolenv then sees through a .pth pointing at symlinks to
-this interpreter's copies. The real setuptools build from GitHub is scripts/p9/package_upgrade_real.py.
+pip's build isolation installs nothing. PIP_NO_INDEX=1 forbids any index access, and PIP_FIND_LINKS
+points at wheels of PyYAML and fastjsonschema repacked from this interpreter's installed copies
+(`deps_dir`), so pip resolves the real dependencies offline. The real setuptools build from GitHub
+is scripts/p9/package_upgrade_real.py.
 """
 
 import json
@@ -22,10 +23,13 @@ import pytest
 from maestro import install
 
 MAESTRO = Path(__file__).resolve().parents[1]
-TEMPLATE = Path(os.environ.get("MAESTRO_TEMPLATE", MAESTRO.parent / "maestro-template"))
+# dev/bootstrap and dev/flow live only in the maestro-template repo (ADR-0001 D1); they are not copied here
+TEMPLATE = Path(os.environ.get("MAESTRO_TEMPLATE_DIR") or MAESTRO.parent / "maestro-template")
 SET_PIN = MAESTRO / "scripts" / "p9" / "set_pin.py"
-pytestmark = pytest.mark.skipif(not (TEMPLATE / "dev" / "bootstrap").is_file(),
-                                reason=f"maestro-template checkout not found at {TEMPLATE} (set MAESTRO_TEMPLATE)")
+pytestmark = pytest.mark.skipif(
+    not (TEMPLATE / "dev" / "bootstrap").is_file(),
+    reason=f"SKIPPED, bootstrap untested: no maestro-template checkout at {TEMPLATE}. Clone "
+           "https://github.com/HyunYoung-Jeong/maestro-template there or set MAESTRO_TEMPLATE_DIR")
 
 BACKEND = '''"""Test-only stdlib PEP 517 backend: a pure wheel of src/, or an editable .pth to src/."""
 import base64, hashlib, tomllib, zipfile
@@ -113,19 +117,42 @@ def remote(tmp_path_factory):
     return {"path": src, "url": src.as_uri(), "v1": (v1, "0.1.0"), "v2": (git(src, "rev-parse", "HEAD"), "0.2.0")}
 
 
+def make_wheel(directory: Path, name: str, version: str, files: dict, requires=()) -> Path:
+    """A py3-none-any wheel (enough for pip; the test never ships it)."""
+    import base64
+    import hashlib
+    import zipfile
+    stem = f"{re.sub(r'[-_.]+', '_', name)}-{version}"
+    info = f"{stem}.dist-info"
+    files = {**files, f"{info}/METADATA": (f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+                                           + "".join(f"Requires-Dist: {r}\n" for r in requires)).encode(),
+             f"{info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: maestro-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
+    path, record = directory / f"{stem}-py3-none-any.whl", []
+    with zipfile.ZipFile(path, "w") as z:
+        for arc, data in files.items():
+            z.writestr(arc, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            record.append(f"{arc},sha256={digest},{len(data)}")
+        z.writestr(f"{info}/RECORD", "\n".join([*record, f"{info}/RECORD,,"]) + "\n")
+    return path
+
+
 @pytest.fixture(scope="module")
 def deps_dir(tmp_path_factory):
-    """Symlinks to this interpreter's PyYAML and fastjsonschema (the runtime's only dependencies)."""
-    import fastjsonschema
-    import yaml
-    d = tmp_path_factory.mktemp("deps")
-    for mod in (yaml, fastjsonschema):
-        (d / mod.__name__).symlink_to(Path(mod.__file__).parent)
+    """Wheels of the runtime's only dependencies, repacked from this interpreter's installed files."""
+    from importlib import metadata
+    d = tmp_path_factory.mktemp("wheels")
+    for name in ("PyYAML", "fastjsonschema"):
+        dist = metadata.distribution(name)
+        files = {f.as_posix(): Path(dist.locate_file(f)).read_bytes() for f in dist.files
+                 if ".dist-info" not in f.as_posix() and "__pycache__" not in f.parts
+                 and not f.as_posix().startswith("..") and Path(dist.locate_file(f)).is_file()}
+        make_wheel(d, dist.metadata["Name"], dist.version, files)
     return d
 
 
-def offline_env(**extra):
-    return {**os.environ, "PIP_NO_INDEX": "1", "PIP_NO_DEPS": "1", **extra}
+def offline_env(deps: Path, **extra):
+    return {**os.environ, "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(deps), **extra}
 
 
 class Derived:
@@ -133,12 +160,8 @@ class Derived:
         self.root, self.deps = root, deps
 
     def bootstrap(self, *args, check=True, **env):
-        p = run([sys.executable, self.root / "dev" / "bootstrap", *args], self.root, check=check,
-                env=offline_env(**env))
-        for name in ("toolenv", "toolenv-dev"):  # let the toolenv import the dependencies offline
-            for sp in (self.root / ".maestro" / name / "lib").glob("python3*/site-packages"):
-                (sp / "_maestro_test_deps.pth").write_text(f"{self.deps}\n")
-        return p
+        return run([sys.executable, self.root / "dev" / "bootstrap", *args], self.root, check=check,
+                   env=offline_env(self.deps, **env))
 
     def flow(self, *args, ok=True):
         p = run([self.root / "dev" / "flow", *args], self.root, check=False)
@@ -194,7 +217,7 @@ def test_flow_doctor_without_install_prints_install_command(tmp_path):
 def test_placeholder_pin_is_a_pin_error(tmp_path):
     root = tmp_path / "p"
     shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro"))
-    p = run([sys.executable, root / "dev" / "bootstrap"], root, check=False, env=offline_env())
+    p = run([sys.executable, root / "dev" / "bootstrap"], root, check=False, env=offline_env(tmp_path))
     assert p.returncode == 5 and "pin error" in p.stderr and "40-hex" in p.stderr
     assert not (root / ".maestro" / "toolenv").exists()
 
