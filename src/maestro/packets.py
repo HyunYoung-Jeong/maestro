@@ -101,7 +101,14 @@ def has_secret(text: str, canaries=()) -> bool:
     """Also sees through JSON/string escapes (\\n, \\u001b, ...): in `"a\\nxoxb-..."` the `n` before
     the token would hide it from a word-boundary pattern."""
     plain = _ESCAPES.sub(" ", text)
-    return any(p.search(t) for p in SECRET_PATTERNS for t in (text, plain)) or any(c in text for c in canaries)
+    decoded = _ESCAPES.sub(_unescape, text)  # `\u0078oxb-...`: an escape inside the token itself
+    return any(p.search(t) for p in SECRET_PATTERNS for t in (text, plain, decoded)) \
+        or any(c in t for c in canaries for t in (text, decoded))
+
+
+def _unescape(m) -> str:
+    e = m.group(0)[1:]
+    return chr(int(e[1:], 16)) if e[0] == "u" else {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}.get(e, e)
 
 
 def instruction_name(name: str) -> bool:

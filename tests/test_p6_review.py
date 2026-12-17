@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from maestro import MaestroError, packets, questions, reviews, store
+from maestro import MaestroError, integration, packets, questions, reviews, store
 from maestro.cli import main
 from maestro.slack_bridge import Bridge, FakeTransport
 
@@ -13,6 +13,13 @@ from test_questions import (DELEGATE, HUMAN, answer, ask, budget_exhausted_run, 
                             count, document, resumed_events)
 from test_review_loop import FINDING, V1, V2, implement, respond, review, setup_run, wait_done
 from test_slack_bridge import TOKEN, asked, bridge, button, msg
+from test_p7_parallel import delegation
+
+
+def workers(repo, conn, run_id, *ids):
+    """Read-only workers of T-1 the runtime recorded (a question may name only those)."""
+    for w in ids:
+        integration.delegate(repo.root, conn, run_id, delegation(w, "T-1", []))
 
 
 def other_conn(repo):
@@ -94,6 +101,7 @@ def test_spec_change_supersedes_old_questions(repo):
 def test_answered_or_other_candidate_threads_are_never_reused(repo):
     run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
     classify_as(repo, HUMAN, HUMAN, HUMAN)
+    workers(repo, conn, run_id, "W-1", "W-2", "W-3")
     a = ask(repo, run_id, issue="same issue", tasks=("W-1",), task_id="T-1")
     answer(repo, run_id, a["question_id"], {"choice": "A"})
     b = ask(repo, run_id, issue="same issue", tasks=("W-2",), task_id="T-1")
@@ -108,6 +116,7 @@ def test_answered_or_other_candidate_threads_are_never_reused(repo):
 def test_no_candidate_then_a_candidate_is_stale(repo):
     run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
     classify_as(repo, HUMAN)
+    workers(repo, conn, run_id, "W-1")
     qid = ask(repo, run_id, issue="before any candidate", tasks=("W-1",), task_id="T-1")["question_id"]
     assert q_row(conn, run_id, qid)["candidate_id"] is None
     implement(repo, conn, run_id)
@@ -156,6 +165,7 @@ def test_classification_commit_rechecks_the_candidate(repo, monkeypatch):
             c.execute("INSERT INTO candidates VALUES (?, 1, 'T-1', 'cand-x', 'sha', 'base', 'p', 99, 'now')", (run_id,))
         return out
     monkeypatch.setattr(questions, "_call_classifier", slow)
+    workers(repo, conn, run_id, "W-1")
     q = ask(repo, run_id, issue="raced", tasks=("W-1",), task_id="T-1")
     assert q["state"] == "open" and q["route"] == "unclassified" and "changed during classification" in q["route_detail"]
     assert count(conn, "SELECT COUNT(*) FROM question_decisions") == 0
@@ -231,6 +241,7 @@ def test_unrelated_answer_does_not_resume_a_needs_user_park(repo):
     assert respond(repo, run_id, r["jobs"][0], [{"finding_id": "F-01", "status": "needs_user"}])["state"] == \
         "needs_decision"
     classify_as(repo, HUMAN, HUMAN)
+    workers(repo, conn, run_id, "W-1")
     unrelated = ask(repo, run_id, issue="worker detail", tasks=("W-1",), task_id="T-1")["question_id"]
     resolved = "SELECT COUNT(*) FROM events WHERE type='decision_resolved'"
     assert answer(repo, run_id, unrelated, {"choice": "A"})["run_state"] == "needs_decision"

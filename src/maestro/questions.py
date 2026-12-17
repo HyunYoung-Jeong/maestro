@@ -418,7 +418,7 @@ def _validate_ask(doc) -> dict:
 
 def _serves(conn, plan, run_id: str, task_id: str, blocked: list[str]) -> bool:
     """A question's task (which decides its decision scope) is a task it blocks, or the plan task a
-    blocked worker works for: up its delegation chain, or the only plan task (A/B leads' workers)."""
+    blocked worker works for: up its chain of delegations recorded under the current plan."""
     plan_ids = [t["task_id"] for t in plan["tasks"]]
     for b in blocked:
         seen = set()
@@ -426,11 +426,9 @@ def _serves(conn, plan, run_id: str, task_id: str, blocked: list[str]) -> bool:
             if b == task_id:
                 return True
             seen.add(b)
-            row = conn.execute("SELECT parent_task_id FROM delegations WHERE run_id=? AND task_id=?",
-                               (run_id, b)).fetchone()
-            if row is None:
-                if b not in plan_ids and plan_ids == [task_id]:
-                    return True
+            row = conn.execute("SELECT parent_task_id FROM delegations WHERE run_id=? AND task_id=? AND"
+                               " plan_version=?", (run_id, b, plan["plan_version"])).fetchone()
+            if row is None:  # a plan task, or a worker the runtime never recorded under this plan
                 break
             b = row[0]
     return False
@@ -537,6 +535,8 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
             route, detail, added = "unclassified", f"classifier options rejected: {e}", []
         if added:
             options, version = options + added, version + 1  # any change to the options is a new version
+        if cls is not None and cls.get("recommendation") is not None:  # follows the runtime's renumbering
+            cls = {**cls, "recommendation": _recommended(cls, json.loads(q["options"]), added)}
         if route in ("document", "delegate") and any(o.get("effect") for o in options):
             route, detail = "human", "the options change the budget: a person decides"
         conn.execute("UPDATE questions SET route=?, route_detail=?, classification=?, options=?, option_version=?,"
@@ -555,6 +555,17 @@ def _classify(root: Path, conn, run_id: str, qid: str) -> None:
                                                                      "refs": cls.get("refs")})
         else:
             store.append_event(conn, run_id, "decision_requested", {"question_id": qid, "route": route})
+
+
+def _recommended(cls: dict, original: list[dict], added: list[dict]) -> str | None:
+    """The runtime id of the option the classifier recommended (its own option ids are renumbered,
+    a duplicate of an asker option maps onto it), or None if it names nothing."""
+    rec, own = cls["recommendation"], [o for o in cls.get("options") or [] if isinstance(o, dict)]
+    mine = next((o for o in own if o.get("id") == rec), None)
+    if mine is None:
+        return rec if any(o["id"] == rec for o in original) else None
+    key = _option_key(mine)
+    return next((o["id"] for o in original + added if _option_key(o) == key), None)
 
 
 def _unclassified(conn, run_id: str, qid: str, detail: str) -> None:
@@ -750,7 +761,8 @@ def park_if_idle(root: Path, conn, run_id: str) -> bool:
     run = store.get_run(conn, run_id)
     if run["state"] not in ACTIVE or run["state"] == "responding" or run["plan_version"] is None:
         return False  # responding: a required response is runnable work
-    tasks = [t["task_id"] for t in reviews.plan_of(conn, root, run)["tasks"]]
+    # the plan's tasks only: a missing review policy blocks review and completion, never parking
+    tasks = [t["task_id"] for t in reviews._frozen_json(conn, root, run_id, f"plan-v{run['plan_version']}.json")["tasks"]]
     blocked = blocked_tasks(conn, run_id)
     if not set(tasks) <= set(blocked):
         return False

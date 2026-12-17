@@ -21,6 +21,7 @@ numbers come from the invocations table, so they survive the detached worker and
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -116,7 +117,7 @@ def wait_seconds(root: Path) -> float:
 def _budget(root: Path) -> Budget:
     r = config(root).get("review", {})
     t = r.get("timeout_seconds", 1800)
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0:
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0:
         raise MaestroError("[review] timeout_seconds must be a positive number", code="invalid_config")
     return Budget(timeout_s=t, max_usd=r.get("max_usd"))
 
@@ -1204,18 +1205,21 @@ def _rebind(conn, root: Path, run, rel: str, question, approve: list) -> None:
     (recorded as a new event when that changed since the last binding)."""
     if not approve:
         return
-    try:
-        bound = [_bind_fallback(conn, root, run, a) for a in approve]
-    except MaestroError:  # the fallback is gone from the current plan: nothing to bind
-        return
+    bound, skipped = [], []
+    for a in approve:  # each fallback on its own: one that left the plan skips only its own entry
+        try:
+            bound.append(_bind_fallback(conn, root, run, a))
+        except MaestroError as e:
+            skipped.append({**a, "reason": str(e)})
+    ident = lambda xs: [(x["role"], x["model_ref"], x["effort"], x.get("target")) for x in xs]
     last = [json.loads(p) for (p,) in conn.execute(
         "SELECT payload FROM events WHERE run_id=? AND type='run_decision_recorded' ORDER BY seq", (run["run_id"],))]
-    last = next((d["approve_fallbacks"] for d in reversed(last) if d.get("path") == rel), [])
-    if [b["target"] for b in bound] != [a.get("target") for a in last]:
+    last = next((d for d in reversed(last) if d.get("path") == rel), {})
+    if ident(bound) != ident(last.get("approve_fallbacks") or []) or ident(skipped) != ident(last.get("skipped") or []):
         store.append_event(conn, run["run_id"], "run_decision_recorded",
                            {"path": rel, "sha256": store.artifact_sha(conn, run["run_id"], rel), "question": question,
                             "extra_review_rounds": 0, "extra_real_calls": 0, "approve_fallbacks": bound,
-                            "rebound": True})
+                            "skipped": skipped, "rebound": True})
 
 
 def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) -> dict:

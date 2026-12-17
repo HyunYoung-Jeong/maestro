@@ -57,7 +57,8 @@ _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _KNOWN_ID = re.compile(r"^[A-Za-z]{1,3}-[0-9A-Za-z][0-9A-Za-z-]*$")
 _HEX_ID = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,3}-[0-9a-f]{6,}(?![0-9A-Za-z])")  # r-ffffffffffff: no digit
 LOCAL_PATH = re.compile(r"file://[^\s)\]>`'\"]*|(?<![\w.~/])~?/[\w.-]+/[^\s)\]>`'\"]*")  # /a/b, ~/a/b, file://...
-_NO_TOUCH = "{}_-+\u2212\u00b1.,"  # may not touch a placeholder (a sign or separator makes another number)
+_MINUS = "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u207b\u208b\ufe58\ufe63\uff0d"  # hyphen/minus class
+_NO_TOUCH = "{}_+\u00b1.," + _MINUS  # may not touch a placeholder (a sign or separator makes another number)
 # The runtime's own label for a value placeholder: "{completed.validations}" reads "0 validations",
 # so a value the draft attributes to another quantity still shows what it counts.
 LABELS = {"changes": "changes", "completed.review_jobs_done": "review jobs done",
@@ -82,7 +83,8 @@ CREATE TABLE IF NOT EXISTS specialist_jobs (
   inputs TEXT NOT NULL,               -- json [{ref, sha256}] the call saw
   attempts TEXT NOT NULL,             -- json: attempts and refusals (fallbacks included)
   writer_adapter TEXT,                -- the adapter that actually wrote the result (invocation row)
-  lease_s INTEGER NOT NULL,           -- a `running` claim older than this (budget frozen at claim) is stale
+  timeout_s REAL NOT NULL,            -- per-call timeout frozen at claim: the calls use it, and a `running`
+                                      -- claim older than timeout_s*3+120 (its lease) is stale
   result_ref TEXT,                    -- specialists/<job>/r<rev>/output.json
   failure TEXT,
   failure_detail TEXT,
@@ -259,7 +261,7 @@ def _guard(run_id: str, job_id: str, limit: int, fallback: bool, method: str):
 
 
 def call(root: Path, conn, run, role: str, method: str, job_id: str, inputs: dict[str, str], schema: Path,
-         prompt: str, default: dict | None = None):
+         prompt: str, default: dict | None = None, timeout_s: float | None = None):
     """One specialist call as `role` (from the frozen routing): the primary, then at most one
     approved fallback, within policy.max_attempts_per_job attempts for this `job_id` (counted from
     the invocation rows inside each reservation's transaction). Returns (result or None if nothing
@@ -272,6 +274,8 @@ def call(root: Path, conn, run, role: str, method: str, job_id: str, inputs: dic
         return None, [{"role": role, "refused": "unconfigured", "detail": f"role {role!r} is not in the routing"}]
     fake = routing.get("adapters_mode") != "real"
     budget, limit = budget_for(root, method), _max_attempts(routing)
+    if timeout_s is not None:  # a job's timeout, frozen when it was claimed (never re-read mid-job)
+        budget = dataclasses.replace(budget, timeout_s=timeout_s)
     tries = [{**spec, "role": role}] + [{**fb, "role": role} for fb in spec.get("fallback") or []]
     attempts, res = [], None
     for i, cfg in enumerate(tries):
@@ -417,11 +421,15 @@ def render_draft(text: str, truth: dict) -> tuple[str | None, list[str]]:
     may join id placeholders); only known placeholders, and rendered values pass the same link check."""
     vals, ids = placeholders(truth)
     problems = []
+    numbers = [c for c in _PLACEHOLDER.sub(" ", text) if not c.isascii() and unicodedata.category(c) in ("Nd", "Nl", "No")]
+    text = unicodedata.normalize("NFKC", text)  # －, ＋ and friends read as their ASCII forms from here on
     if m := (LOCAL_PATH.search(text) or re.search(r"\S*://", text)):
         problems.append(f"link, scheme or local path in text: {text[m.start():m.start() + 80]}")
     literal = _PLACEHOLDER.sub(" ", text)  # read before any stripping: `999://` still shows its digits
     if m := re.search(r"\d", literal):
         problems.append(f"literal digit outside a placeholder: {literal[max(0, m.start() - 20):m.start() + 20]!r}")
+    if numbers:  # ⁹⁹, Ⅻ, ½, ٣ ...
+        problems.append(f"literal number outside a placeholder: {''.join(numbers[:10])!r}")
     if m := _HEX_ID.search(literal):
         problems.append(f"id {m.group(0)} outside a placeholder")
     if "{" in literal or "}" in literal:
@@ -450,6 +458,8 @@ def render_draft(text: str, truth: dict) -> tuple[str | None, list[str]]:
             problems.append(f"unknown placeholder {{{key}}}")
         return ""
     rendered = _PLACEHOLDER.sub(sub, text)
+    if m := (LOCAL_PATH.search(rendered) or re.search(r"\S*://", rendered)):  # e.g. `/{id:Q-2}/file.txt`
+        problems.append(f"link or local path in the rendered text: {rendered[m.start():m.start() + 80]}")
     return (None if problems else rendered), problems
 
 
@@ -474,31 +484,49 @@ def node_text(node) -> str:
         else _fmt(node)
 
 
-_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")  # `# C#` keeps its hash
 _SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _atx(line: str) -> tuple[int, str] | None:
+    """(level, title) of an ATX heading line, or None. String operations only (linear time); a
+    closing run of `#` counts only after whitespace, so `# C#` keeps its hash."""
+    body = line.lstrip(" ")
+    if len(line) - len(body) > 3:
+        return None
+    level = len(body) - len(body.lstrip("#"))
+    rest = body[level:]
+    if not 1 <= level <= 6 or (rest and rest[0] not in " \t"):
+        return None
+    title = rest.strip(" \t")
+    bare = title.rstrip("#")
+    if bare != title and (not bare or bare[-1] in " \t"):
+        title = bare.rstrip(" \t")
+    return level, title
 _LINES = re.compile(r"^L([1-9][0-9]*)(?:-L([1-9][0-9]*))?$")
 
 
 def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
     """[(line index, level, title)] of ATX and setext headings outside fenced code blocks."""
-    out, fence, para = [], None, False
+    out, fence, para = [], None, None  # para: the first line index of the open paragraph
     for i, line in enumerate(lines):
-        if fence:
-            if (m := _FENCE.match(line)) and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+        if fence:  # closes only on a line of just fence characters, at least as many as opened
+            bare = line.strip(" \t")
+            if len(line) - len(line.lstrip(" ")) <= 3 and bare and set(bare) == {fence[0]} and len(bare) >= len(fence):
                 fence = None
-            para = False
             continue
         if m := _FENCE.match(line):
-            fence, para = m.group(1), False
-        elif m := _ATX.match(line):
-            out.append((i, len(m.group(1)), (m.group(2) or "").strip()))
-            para = False
-        elif para and (m := _SETEXT.match(line)):
-            out.append((i - 1, 1 if m.group(1)[0] == "=" else 2, lines[i - 1].strip()))
-            para = False
+            fence, para = m.group(1), None
+        elif h := _atx(line):
+            out.append((i, *h))
+            para = None
+        elif para is not None and (m := _SETEXT.match(line)):  # a multi-line title is one heading
+            out.append((para, 1 if m.group(1)[0] == "=" else 2, " ".join(x.strip() for x in lines[para:i])))
+            para = None
+        elif line.strip():
+            para = i if para is None else para
         else:
-            para = bool(line.strip())
+            para = None
     return out
 
 
@@ -661,14 +689,16 @@ def _stale_claim(row) -> bool:
     """A `running` claim whose process can no longer be working on it: older than the lease frozen
     when it was claimed (a later config change never shortens a live call's budget)."""
     # ponytail: time-based lease; a heartbeat if jobs go async
-    return datetime.now(timezone.utc) - datetime.fromisoformat(row["updated_at"]) > timedelta(seconds=row["lease_s"])
+    lease = row["timeout_s"] * 3 + 120
+    return datetime.now(timezone.utc) - datetime.fromisoformat(row["updated_at"]) > timedelta(seconds=lease)
 
 
 def _claim(root: Path, conn, run_id: str, req: dict, rerun: bool):
-    """Inside its own tx: (None, revision) after claiming the job revision as `running` (a required
-    document is visible to completion from here on), or (stored row, None) for an idempotent retry.
-    A failure that never reached a model call is not kept: the same request runs again."""
-    lease = int(budget_for(root, req["kind"]).timeout_s * 3 + 120)  # validated before any row exists
+    """Inside its own tx: (None, revision, previous row) after claiming the job revision as
+    `running` (a required document is visible to completion from here on), or (stored row, None,
+    None) for an idempotent retry. A failure that never reached a model call is not kept: the same
+    request runs again. The call timeout is frozen on the row here (its lease derives from it)."""
+    timeout = budget_for(root, req["kind"]).timeout_s  # validated before any row exists
     with store.tx(conn):
         run = store.get_run(conn, run_id)
         if run["state"] in TERMINAL or run["plan_version"] is None:
@@ -692,21 +722,21 @@ def _claim(root: Path, conn, run_id: str, req: dict, rerun: bool):
                 called = conn.execute("SELECT 1 FROM invocations WHERE run_id=? AND job_id=?",
                                       (run_id, f"{req['job_id']}-r{prev['revision']}")).fetchone()
                 if prev["state"] != "failed" or called:
-                    return prev, None
+                    return prev, None, None
         revision = (prev["revision"] + 1) if prev else 1
         args = (req["kind"], req["role"], int(req["required"]), revision, "running", json.dumps(req), "[]", "[]",
-                None, lease, None, None, None, store.now())
+                None, timeout, None, None, None, store.now())
         if prev is None:
             conn.execute("INSERT INTO specialist_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (run_id, req["job_id"], *args[:-1], store.now(), args[-1]))
         else:
             conn.execute("UPDATE specialist_jobs SET kind=?, role=?, required=?, revision=?, state=?, request=?,"
-                         " inputs=?, attempts=?, writer_adapter=?, lease_s=?, result_ref=?, failure=?,"
+                         " inputs=?, attempts=?, writer_adapter=?, timeout_s=?, result_ref=?, failure=?,"
                          " failure_detail=?, updated_at=? WHERE run_id=? AND job_id=?", (*args, run_id, req["job_id"]))
         store.append_event(conn, run_id, "specialist_job_started",
                            {"job_id": req["job_id"], "kind": req["kind"], "revision": revision,
                             "required": req["required"]})
-    return None, revision
+    return None, revision, prev
 
 
 def submit(root: Path, conn, run_id: str, doc) -> dict:
@@ -714,20 +744,38 @@ def submit(root: Path, conn, run_id: str, doc) -> dict:
     makes a new revision). Model output never changes run state, decisions or plans."""
     rerun = isinstance(doc, dict) and doc.get("rerun") is True
     req = _validate(doc)
-    stored, revision = _claim(root, conn, run_id, req, rerun)
+    stored, revision, prev = _claim(root, conn, run_id, req, rerun)
     run = store.get_run(conn, run_id)
     if stored is not None:
         return {**view(root, conn, run, stored), "idempotent": True}
     try:
-        out = _work(root, conn, run, req, revision)
+        out = _work(root, conn, run, req, revision, _job(conn, run_id, req["job_id"])["timeout_s"])
     except BaseException as e:  # the claim must not stay `running` for an error that ends this process
-        _finish(root, conn, run_id, req, revision, {"state": "failed", "failure": "error",
-                                                    "detail": f"{type(e).__name__}: {e}"})
+        if conn.execute("SELECT 1 FROM invocations WHERE run_id=? AND job_id=?",
+                        (run_id, f"{req['job_id']}-r{revision}")).fetchone():
+            _finish(root, conn, run_id, req, revision, {"state": "failed", "failure": "error",
+                                                        "detail": f"{type(e).__name__}: {e}"})
+        else:  # nothing was called: an invalid submission leaves no job (and no blocker) behind
+            _rollback(conn, run_id, req, revision, prev, f"{type(e).__name__}: {e}")
         raise
     _finish(root, conn, run_id, req, revision, out)
     if req["kind"] == "document":
         _complete(root, conn, run_id)  # a cached passage may be the last thing `done` waited for
     return {**view(root, conn, store.get_run(conn, run_id), _job(conn, run_id, req["job_id"])), "idempotent": False}
+
+
+def _rollback(conn, run_id: str, req: dict, revision: int, prev, why: str) -> None:
+    """Undo a claim that never reached a model call: the previous revision comes back, or no row."""
+    with store.tx(conn):
+        row = conn.execute("SELECT * FROM specialist_jobs WHERE run_id=? AND job_id=?", (run_id, req["job_id"])).fetchone()
+        if row is None or row["revision"] != revision or row["state"] != "running":
+            return
+        if prev is None:
+            conn.execute("DELETE FROM specialist_jobs WHERE run_id=? AND job_id=?", (run_id, req["job_id"]))
+        else:
+            conn.execute(f"INSERT OR REPLACE INTO specialist_jobs VALUES ({','.join('?' * len(prev))})", tuple(prev))
+        store.append_event(conn, run_id, "specialist_job_rolled_back",
+                           {"job_id": req["job_id"], "revision": revision, "reason": why[:500]})
 
 
 def _complete(root: Path, conn, run_id: str) -> None:
@@ -736,7 +784,7 @@ def _complete(root: Path, conn, run_id: str) -> None:
             reviews._evaluate(conn, root, run_id)
 
 
-def _work(root: Path, conn, run, req: dict, revision: int) -> dict:
+def _work(root: Path, conn, run, req: dict, revision: int, timeout_s: float) -> dict:
     shas, files, by_ref = _inputs(root, conn, run, req["input_refs"])
     prompt, truth = PROMPTS[req["kind"]], None
     if req["kind"] == "ops":  # the executor's recorded values: the only source of numbers
@@ -747,7 +795,7 @@ def _work(root: Path, conn, run, req: dict, revision: int) -> dict:
     files["request.json"] = json.dumps(redact_deep({**req, "inputs": shas}), indent=2, ensure_ascii=False)
     _, schema = KINDS[req["kind"]]
     res, attempts = call(root, conn, run, req["role"], req["kind"], f"{req['job_id']}-r{revision}", files, schema,
-                         prompt)
+                         prompt, timeout_s=timeout_s)
     base = {"shas": shas, "attempts": attempts}
     if res is None or not res.ok:
         last = attempts[-1] if attempts else {}
@@ -905,17 +953,18 @@ def _record_review(root: Path, conn, run_id: str, row, reviewer: str, key: dict,
     adapter = actual_adapter(conn, run_id, res.attempt_id)
     with store.tx(conn):
         run, now_row = store.get_run(conn, run_id), _job(conn, run_id, row["job_id"])
+        blocking = sum(f["severity"] == "blocking" for f in res.payload["findings"])
         why = None
-        if run["state"] in TERMINAL or now_row["revision"] != row["revision"] or now_row["state"] != "done":
-            why = "the job or run changed during the review"
+        if now_row["revision"] != row["revision"] or now_row["state"] != "done":
+            why = "the job changed during the review"
+        elif run["state"] in TERMINAL and not blocking:  # a late blocking review is kept: the gate reads failed
+            why = "the run ended during the review"
         elif _gate_key(root, conn, run, now_row)[0] != key:
             why = "the document, claims or evidence changed during the review"
         elif adapter in (now_row["writer_adapter"], None):
             why = f"the review ran on the writer's adapter {adapter}"
-        elif conn.execute("SELECT 1 FROM document_reviews WHERE run_id=? AND job_id=? AND doc_sha256=? AND"
-                          " claims_sha256=? AND inputs_sha256=? AND reviewer!=? AND adapter=?",
-                          (run_id, row["job_id"], key["doc_sha256"], key["claims_sha256"], key["inputs_sha256"],
-                           reviewer, adapter)).fetchone():
+        elif any(r != reviewer and x["adapter"] == adapter  # the other reviewer's current review only
+                 for r, x in _reviews(conn, root, run, now_row, key)[0].items()):
             why = f"the other review already ran on {adapter}"
         if why:
             store.append_event(conn, run_id, "document_review_discarded",
@@ -925,12 +974,12 @@ def _record_review(root: Path, conn, run_id: str, row, reviewer: str, key: dict,
         rel = f"specialists/{row['job_id']}/r{row['revision']}/review-{reviewer}-{res.attempt_id}.json"
         store.freeze(conn, run_id, reviews._run_dir(root, run_id), rel,
                      pretty_json({**key, "adapter": adapter, "attempt_id": res.attempt_id, **res.payload}))
-        blocking = sum(f["severity"] == "blocking" for f in res.payload["findings"])
         conn.execute("INSERT INTO document_reviews VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                      (run_id, row["job_id"], row["revision"], key["doc_sha256"], key["claims_sha256"],
                       key["inputs_sha256"], reviewer, adapter, blocking, rel, res.attempt_id, store.now()))
         store.append_event(conn, run_id, "document_reviewed", {"job_id": row["job_id"], "reviewer": reviewer,
-                                                               "adapter": adapter, "blocking": blocking})
+                                                               "adapter": adapter, "blocking": blocking,
+                                                               "after_run_ended": run["state"] in TERMINAL})
 
 
 def required_pending(root: Path, conn, run) -> list[dict]:
