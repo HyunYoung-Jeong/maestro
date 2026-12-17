@@ -1,18 +1,20 @@
 """Fake-first Slack bridge (spec 4.7): event fixtures in, a durable outbox out.
 
-No Slack SDK and no token handling here. `receive(event)` persists an inbound event (dedup by
+`receive(event)` persists an inbound event (dedup by
 `event_id`, or by user/message/action_id/action_ts for buttons) and ACKs; `process()` handles
 persisted events: only the registered workspace, DM channel and approver count; bot messages,
 edits and deletes never create decisions. Answers go through `questions.apply_answer` (the same
 path as `flow decide --question`). Outgoing text is built from allowlisted fields and redacted.
 
-The real transport (Socket Mode in, Web API out) is NOT implemented: `SlackTransport` is an
-interface only and is unverified. Tests use `FakeTransport`.
+The real transport (`SlackTransport`, Web API out) and `serve` (Socket Mode in) need the optional
+`slack_sdk` (imported lazily) and are unverified against a live workspace until the real test
+(ADR-0011). Tests use `FakeTransport` and stub clients.
 """
 
 from __future__ import annotations
 
 import json
+import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,13 +59,66 @@ class Unknown(Exception):
 
 
 class SlackTransport:
-    """Real Socket Mode / Web API transport: not implemented (unverified until a Slack app exists)."""
+    """Real Web API transport (`slack_sdk.WebClient`; ADR-0011). Every post carries message metadata
+    `maestro_item {item_key}`, so an unknown outcome is reconciled by key (`find`) before any repost."""
 
-    def post(self, channel: str, text: str, thread_ts: str | None, item_key: str) -> str:
-        raise NotImplementedError("real Slack transport is unverified and not implemented")
+    def __init__(self, web):
+        self.web = web
 
-    def find(self, channel: str, item_key: str) -> str | None:
-        raise NotImplementedError("real Slack transport is unverified and not implemented")
+    def post(self, channel: str, text: str, thread_ts: str | None, item_key: str, buttons=None) -> str:
+        kw = {"channel": channel, "text": text,
+              "metadata": {"event_type": "maestro_item", "event_payload": {"item_key": item_key}}}
+        if thread_ts:
+            kw["thread_ts"] = thread_ts
+        if buttons:  # Block Kit limits: section text 3000, button text 75, 25 elements per actions block
+            kw["blocks"] = [{"type": "section", "text": {"type": "plain_text", "text": text[:3000]}},
+                            {"type": "actions", "block_id": "maestro_choices", "elements": [
+                                {"type": "button", "action_id": f"choose:{b['id']}"[:255],
+                                 "text": {"type": "plain_text", "text": b["label"][:75]}, "value": b["value"]}
+                                for b in buttons[:25]]}]
+        return self._call(True, self.web.chat_postMessage, **kw)["ts"]
+
+    def find(self, channel: str, item_key: str, thread_ts: str | None = None) -> str | None:
+        """Recent messages (or the thread's replies) whose metadata carries `item_key`."""
+        if thread_ts:
+            resp = self._call(False, self.web.conversations_replies, channel=channel, ts=thread_ts,
+                              include_all_metadata=True, limit=200)
+        else:  # ponytail: newest 200 only; an unknown post older than that is reposted
+            resp = self._call(False, self.web.conversations_history, channel=channel, include_all_metadata=True,
+                              limit=200)
+        for m in resp.get("messages") or []:
+            meta = m.get("metadata") or {}
+            if meta.get("event_type") == "maestro_item" and (meta.get("event_payload") or {}).get("item_key") == item_key:
+                return m["ts"]
+        return None
+
+    @staticmethod
+    def _call(may_post: bool, method, **kw):
+        """Not sent -> Disconnected; maybe sent -> Unknown (reads never return Unknown); other API errors
+        -> MaestroError with Slack's error code only (no request data, so never a token)."""
+        from urllib.error import URLError
+        from slack_sdk.errors import SlackApiError
+        maybe = Unknown if may_post else Disconnected
+        try:
+            return method(**kw)
+        except SlackApiError as e:
+            status = getattr(e.response, "status_code", None)
+            try:
+                err = e.response.get("error")
+            except Exception:  # noqa: BLE001  a non-JSON body
+                err = None
+            if err == "ratelimited" or status == 429:
+                raise Disconnected() from None
+            if isinstance(status, int) and status >= 500:
+                raise maybe() from None
+            raise MaestroError(f"Slack API error: {err or status}", code="slack_api_error",
+                               slack_error=err, status=status) from None
+        except URLError as e:
+            if isinstance(e.reason, (socket.gaierror, ConnectionRefusedError)):
+                raise Disconnected() from None  # no connection was made: nothing was sent
+            raise maybe() from None
+        except OSError:  # timeouts and resets after the request may have left
+            raise maybe() from None
 
 
 class FakeTransport(SlackTransport):
@@ -72,18 +127,19 @@ class FakeTransport(SlackTransport):
     def __init__(self):
         self.connected, self.fail_next, self.messages, self._n = True, None, [], 0
 
-    def post(self, channel, text, thread_ts, item_key):
+    def post(self, channel, text, thread_ts, item_key, buttons=None):
         if not self.connected:
             raise Disconnected()
         self._n += 1
         ts = f"{1000 + self._n}.000100"
-        self.messages.append({"channel": channel, "text": text, "thread_ts": thread_ts, "ts": ts, "key": item_key})
+        self.messages.append({"channel": channel, "text": text, "thread_ts": thread_ts, "ts": ts, "key": item_key,
+                              "buttons": buttons})
         if self.fail_next == "unknown":
             self.fail_next = None
             raise Unknown()
         return ts
 
-    def find(self, channel, item_key):
+    def find(self, channel, item_key, thread_ts=None):
         if not self.connected:
             raise Disconnected()
         return next((m["ts"] for m in self.messages if m["key"] == item_key), None)
@@ -306,9 +362,10 @@ class Bridge:
                     cancelled += 1
                     continue
             thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
+            buttons = _buttons(q, item) if item["kind"] == "question" else None
             try:
-                ts = self.t.find(self.id["dm_channel"], item["item_key"]) if item["state"] == "unknown" else None
-                ts = ts or self.t.post(self.id["dm_channel"], item["text"], thread, item["item_key"])
+                ts = self.t.find(self.id["dm_channel"], item["item_key"], thread) if item["state"] == "unknown" else None
+                ts = ts or self.t.post(self.id["dm_channel"], item["text"], thread, item["item_key"], buttons)
             except Disconnected:
                 self._set(item, item["state"])  # back to where it was; nothing was sent
                 break
@@ -328,6 +385,15 @@ class Bridge:
             if state == "sent" and item["kind"] == "question":
                 self.conn.execute("UPDATE questions SET slack_ts=? WHERE run_id=? AND question_id=?",
                                   (ts, item["run_id"], item["question_id"]))
+
+
+def _buttons(q, item) -> list[dict] | None:
+    """One button per option of the version this message shows; the value is what `_handle` parses."""
+    if q["option_version"] != item["option_version"]:
+        return None  # the option set moved on: text only, a newer ask item carries the buttons
+    return [{"id": o["id"], "label": redact(f"{o['id']}. {o['label']}"),
+             "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{o['id']}"}
+            for o in json.loads(q["options"])]
 
 
 def _dedup_key(ev: dict) -> str:
@@ -366,3 +432,161 @@ def cancel_run(conn, run_id: str) -> int:
     return conn.execute("UPDATE slack_outbox SET state='cancelled', updated_at=? WHERE run_id=? AND state IN"
                         " ('pending','unknown') AND kind IN ('question','reask')", (store.now(), run_id)).rowcount
 
+
+
+# --- real Slack: tokens, Socket Mode envelopes, `flow slack serve` (ADR-0011) ----------------------
+TOKENS = (("MAESTRO_SLACK_BOT_TOKEN", "bot_token_keychain", "maestro-slack-bot", "xoxb-"),
+          ("MAESTRO_SLACK_APP_TOKEN", "app_token_keychain", "maestro-slack-app", "xapp-"))
+TICK_EVERY_S = 60  # how often `reporting.tick` runs; it applies `[reporting] interval_minutes` itself
+MESSAGE_FIELDS = ("type", "subtype", "channel", "channel_type", "user", "text", "ts", "thread_ts", "edited", "bot_id")
+
+
+def tokens(root: Path) -> tuple[str, str]:
+    """(bot, app) tokens: environment first, else the login Keychain (account `maestro`). A token is
+    never logged, stored or put in an error message."""
+    import os
+    import subprocess
+    cfg = reviews.config(root).get("slack", {})
+    out = []
+    for env, key, default, prefix in TOKENS:
+        value, service = os.environ.get(env), cfg.get(key, default)
+        if not value:
+            if not isinstance(service, str) or not service:
+                raise MaestroError(f"[slack] {key} must be a Keychain service name", code="invalid_config")
+            r = subprocess.run(["security", "find-generic-password", "-a", "maestro", "-s", service, "-w"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise MaestroError(f"no Slack token in the login Keychain (account maestro, service {service})",
+                                   code="slack_token_missing", service=service)
+            value = r.stdout.strip()
+        if not value.startswith(prefix):
+            raise MaestroError(f"the Slack token from {env if os.environ.get(env) else service} is not a {prefix}"
+                               " token", code="slack_token_invalid")
+        out.append(value)
+    return out[0], out[1]
+
+
+def to_event(req_type: str, payload) -> dict | None:
+    """A Socket Mode envelope -> the event dict `Bridge.receive` expects, or None (acknowledge, ignore).
+    Allowlisted fields only: the verification token, response_url and the bot's own message body
+    (whose `bot_id` would mark every click as a bot's) are dropped."""
+    if not isinstance(payload, dict):
+        return None
+    if req_type == "events_api" and payload.get("type") == "event_callback":
+        ev = payload.get("event") or {}
+        return {"type": "event_callback", "event_id": payload.get("event_id"), "team_id": payload.get("team_id"),
+                "event": {k: ev[k] for k in MESSAGE_FIELDS if k in ev}}
+    if req_type == "interactive" and payload.get("type") == "block_actions":
+        user, container = payload.get("user") or {}, payload.get("container") or {}
+        return {"type": "block_actions", "team": {"id": (payload.get("team") or {}).get("id")},
+                "user": {"id": user.get("id"), **({"is_bot": user["is_bot"]} if "is_bot" in user else {})},
+                "channel": {"id": (payload.get("channel") or {}).get("id") or container.get("channel_id")},
+                "message": {"ts": (payload.get("message") or {}).get("ts") or container.get("message_ts")},
+                "actions": [{k: a.get(k) for k in ("action_id", "value", "action_ts")}
+                            for a in payload.get("actions") or [] if isinstance(a, dict)]}
+    return None
+
+
+def _sdk():
+    try:
+        from slack_sdk import WebClient
+        from slack_sdk.socket_mode import SocketModeClient
+        from slack_sdk.socket_mode.response import SocketModeResponse
+    except ImportError:
+        raise MaestroError("slack_sdk is not installed: pip install 'maestro-runtime[slack]'"
+                           " (in this repo: .venv/bin/pip install -e '.[slack]')", code="slack_sdk_missing") from None
+    return WebClient, SocketModeClient, SocketModeResponse
+
+
+def _logger():
+    import logging
+
+    class Redact(logging.Filter):
+        def filter(self, record):
+            record.msg, record.args = redact(record.getMessage()), ()
+            return True
+    log = logging.getLogger("maestro.slack")
+    if not log.filters:
+        log.addFilter(Redact())
+    return log
+
+
+def serve_cli(root: Path, conn, seconds: float | None, once: bool) -> int:
+    WebClient, SocketModeClient, Response = _sdk()
+    load_identity(root)  # fail before touching the Keychain
+    bot, app = tokens(root)
+    log = _logger()
+    web = WebClient(token=bot, logger=log, retry_handlers=[])  # no silent re-POST of a message
+    sm = SocketModeClient(app_token=app, web_client=web, logger=log)
+    del bot, app
+    return serve(root, conn, web, sm, Response, seconds, once)
+
+
+def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None, once: bool = False,
+          emit=None) -> int:
+    """Socket Mode in -> durable inbox (ACK after persisting) -> process -> sync -> report tick -> flush.
+    A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed."""
+    import queue
+    import signal
+    import time
+    from . import reporting
+    emit = emit or (lambda **kv: print(redact(json.dumps(kv, ensure_ascii=False, default=str)), flush=True))
+    inbox: queue.Queue = queue.Queue()
+    sm.socket_mode_request_listeners.append(lambda client, req: inbox.put(req))  # SDK worker thread: queue only
+    stop = []
+    old = {sig: signal.signal(sig, lambda *_: stop.append(sig)) for sig in (signal.SIGINT, signal.SIGTERM)}
+    end = time.monotonic() + seconds if seconds else None
+    session, last_tick = None, None
+    try:
+        b = Bridge(root, conn, SlackTransport(web))
+        try:
+            sm.connect()
+        except Exception as e:  # noqa: BLE001  SlackApiError/OSError: report the kind, never the request
+            err = getattr(getattr(e, "response", None), "get", lambda _k: None)("error")
+            raise MaestroError(f"Socket Mode connect failed: {err or type(e).__name__}",
+                               code="slack_connect_failed") from None
+        while True:
+            sid = sm.session_id()
+            if sid and sid != session:
+                emit(status="connected", session=sid, reasked=b.recover(f"session:{sid}"))
+                session = sid
+            received = _drain(inbox, sm, b, response_cls, emit, 1.0)
+            processed = b.process()
+            synced = b.sync()
+            reports = []
+            if last_tick is None or time.monotonic() - last_tick >= TICK_EVERY_S:
+                last_tick = time.monotonic()
+                for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"):
+                    if (r := reporting.tick(root, conn, run_id)) is not None:
+                        reports.append(f"{run_id}:{r['report_key']}")
+            flushed = b.flush()
+            if received or processed or synced or reports or flushed["sent"] or flushed["cancelled"]:
+                emit(status="tick", received=received, outcomes=[r.get("outcome") for r in processed],
+                     queued=synced, reports=reports, connected=sm.is_connected(), **flushed)
+            if once or stop or (end is not None and time.monotonic() >= end):
+                break
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+        sm.close()
+    emit(ok=True, status="stopped", reason="signal" if stop else "once" if once else "seconds")
+    return 0
+
+
+def _drain(inbox, sm, b: Bridge, response_cls, emit, wait: float) -> int:
+    """Persist every queued envelope, then ACK it. A failed persist is not ACKed, so Slack redelivers."""
+    import queue
+    n = 0
+    while True:
+        try:
+            req = inbox.get(timeout=wait) if n == 0 and wait else inbox.get_nowait()
+        except queue.Empty:
+            return n
+        n += 1
+        ev = to_event(req.type, req.payload)
+        if ev is not None:
+            try:
+                b.receive(ev)
+            except MaestroError as e:  # can never be persisted (no event_id): ACK and drop
+                emit(status="dropped", envelope_type=req.type, reason=e.code)
+        sm.send_socket_mode_response(response_cls(envelope_id=req.envelope_id))

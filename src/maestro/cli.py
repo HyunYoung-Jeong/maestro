@@ -1,8 +1,9 @@
 """`maestro` CLI (`./dev/flow`): new, attach-request, attach-answer, submit, status, plan, models,
 context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
-cancel, start, doctor, demo, drive, metrics, and the hidden `_run-job`.
+cancel, start, doctor, demo, drive, metrics, slack serve, and the hidden `_run-job`.
 
-Every command prints one JSON object on stdout, except `watch` (one line per event). Failures
+Every command prints one JSON object on stdout, except `watch` (one line per event) and
+`slack serve` (one JSON status line per pass). Failures
 print {"ok": false, "error": ...} and exit 1.
 """
 
@@ -562,6 +563,10 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--retry-failed-lead", action="store_true",
                    help="allow one more attempt of each task's failed lead call (recorded as an event)")
     sub.add_parser("metrics", help="regenerate and print metrics.json").add_argument("run_id")
+    s = sub.add_parser("slack").add_subparsers(dest="slack_cmd", required=True).add_parser(
+        "serve", help="Socket Mode bridge: receive, process, report, flush (JSON status lines; needs [slack] extra)")
+    s.add_argument("--seconds", type=float, help="stop after N seconds")
+    s.add_argument("--once", action="store_true", help="one pass over what is pending, then exit")
     s = sub.add_parser("_run-job")
     s.add_argument("run_id")
     s.add_argument("job_id")
@@ -576,6 +581,9 @@ def main(argv: list[str] | None = None) -> int:
             if not (args.fake or args.real):
                 raise MaestroError("choose `demo --fake` or `demo --real`", code="fake_required")
             out = demo(args.execution, args.dir, real=args.real)
+        elif args.cmd == "slack":  # like watch: one JSON line per pass
+            p = Project(Path.cwd())
+            return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
         elif args.cmd == "watch":
             return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
         elif args.cmd == "start":

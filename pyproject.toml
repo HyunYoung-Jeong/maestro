@@ -12,6 +12,10 @@ license = "MIT"
 #   pip install -e . -e packages/memory-interface -e packages/semantic-memory
 dependencies = ["PyYAML", "fastjsonschema", "maestro-memory-interface", "maestro-semantic-memory"]
 
+[project.optional-dependencies]
+# Real Slack transport (Socket Mode needs a WebSocket client; ADR-0011). Imported lazily.
+slack = ["slack_sdk>=3.52"]
+
 [project.scripts]
 maestro = "maestro.cli:main"
 

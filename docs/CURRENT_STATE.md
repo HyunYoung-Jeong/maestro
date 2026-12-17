@@ -19,4 +19,4 @@ _Derived summary. Last updated 2026-12-18._
 
 **Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; everything through P9 pushed; `maestro-template` on GitHub).
 
-**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, a real mode C run, network denial as a sandbox property, Slack.
+**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, a real mode C run, network denial as a sandbox property, Slack disconnect/redelivery (the Slack round trip itself is real, ADR-0011).
