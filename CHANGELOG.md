@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Memory M2: `HierarchicalMemoryProvider` (`provider: tree` in `memory-policy.yaml`, optional `tree:` settings), passing the same API v1 contract as the File provider (ADR-0012). The File provider stays the default: on the P10 benchmark the tree did not beat it.
+- Memory M5: comparison harness `scripts/p10/memory_bench.py` (whole corpus / File / Tree on a labelled fixture and synthetic 100–10000 corpora); results in `docs/benchmarks/p10/`.
+- File provider: metadata `source_id`, `kind`, `title` and `locator` must be strings.
+
 ## 0.2.0 — 2026-12-18
 
 - Real Slack transport: `maestro slack serve` (Socket Mode in, Web API out), optional extra `pip install 'maestro-runtime[slack]'`, tokens from the login Keychain or environment (ADR-0011). Verified with a phone round trip on a test workspace; an independent Codex review's 12 findings are fixed.

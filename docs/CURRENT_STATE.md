@@ -15,7 +15,7 @@ _Derived summary. Last updated 2026-12-18._
 | P8 Gemini roles (Neon, Carbon, Hydrogen via agy) | **done (real)**: every probe step passed on real agy/Claude/Codex; 673 tests; ADR-0009; 3 Codex reviews, all findings fixed or accepted |
 | P9 maestro-template + evaluation | **done (real)**: template on GitHub pinned to f446044; real install/upgrade/rollback; real mode C; two template-derived projects finished real tasks; `flow drive`, `metrics.json`; 768 tests; ADR-0010; MVP checklist in `docs/MVP_ACCEPTANCE.md` |
 | Release | **v0.2.0** (real Slack, state schema v3; template: agent initialization guide, `[runtime] extras`) on both repos with GitHub Release pages (pre-release); v0.1.1 and v0.1.0 before it |
-| P10 Memory extension (M2, M5) | optional, not started |
+| P10 Memory extension (M2, M5) | **done (fake + local measurement)**: Tree provider passes the API v1 contract; M5 harness; Codex review (20 findings) fixed; the tree does not beat File on the benchmark, File stays default (`docs/benchmarks/p10/`) |
 
 **Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; everything through P9 pushed; `maestro-template` on GitHub).
 
