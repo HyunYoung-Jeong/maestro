@@ -341,3 +341,34 @@ def test_package_upgrade_acceptance(tmp_path, remote, deps_dir):
     assert origin(a)["source"] == "dev"
     a.bootstrap("--release", MAESTRO_RUNTIME_DEV=str(checkout))
     assert origin(a)["source"] == "pin"
+
+
+def test_template_examples_submit(tmp_path, monkeypatch, capsys):
+    """orchestration/examples/{request.md,brief,plan}.json are what AGENTS.md tells agents to start from:
+    they must pass `submit` on this runtime as they are (run_id filled in)."""
+    from maestro.cli import main
+    root = tmp_path / "p"
+    shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro"))
+    cfg = root / "orchestration" / "config.toml"
+    cfg.write_text(cfg.read_text() + '\n[checks.unit]\ncommand = ["python3", "-m", "unittest"]\n')
+    for k in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{k}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{k}_EMAIL", "t@example.invalid")
+    run(["git", "init", "-q", "-b", "main"], root)
+    run(["git", "add", "-A"], root)
+    run(["git", "commit", "-q", "-m", "init"], root)
+    monkeypatch.chdir(root)
+
+    def flow(*args):
+        capsys.readouterr()
+        code = main([str(a) for a in args])
+        out = json.loads(capsys.readouterr().out)
+        assert code == 0 and out["ok"], out
+        return out
+
+    ex = root / "orchestration" / "examples"
+    run_id = flow("new", "--topic", "example")["run_id"]
+    flow("attach-request", run_id, "--file", ex / "request.md")
+    for n in ("brief", "plan"):
+        (tmp_path / f"{n}.json").write_text((ex / f"{n}.json").read_text().replace("REPLACE_WITH_RUN_ID", run_id))
+    assert flow("submit", run_id, "--brief", tmp_path / "brief.json", "--plan", tmp_path / "plan.json")["state"] == "specified"
