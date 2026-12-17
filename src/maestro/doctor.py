@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -84,7 +86,31 @@ def _schemas() -> dict:
     return {"compiled": [*names, FINDINGS_SCHEMA.name]}
 
 
-def report(cwd: Path) -> dict:
+def agy_auth() -> dict:
+    """`agy usage` (no model call): signed in when it prints quota rows. A lapsed sign-in makes agy
+    print a login prompt and wait, so it is stopped after 20 s or at the prompt, whichever is first."""
+    path = shutil.which(CLIS["antigravity"])
+    if not path:
+        return {"signed_in": False, "error": "agy not found on PATH"}
+    try:
+        p = subprocess.Popen([path, "usage"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        out, _ = p.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+    except OSError as e:
+        return {"signed_in": False, "error": f"{type(e).__name__}: {e}"}
+    if "Authentication required" in out:
+        return {"signed_in": False, "error": "agy is not signed in: run `agy login`"}
+    quota = [{"models": r[0], "limit": r[1], "remaining": r[2], "resets": r[3] if len(r) > 3 else ""}
+             for r in (line.split("\t") for line in out.splitlines()) if len(r) >= 3 and "Remaining" in r[1]]
+    if p.returncode == 0 and quota:
+        return {"signed_in": True, "quota": quota}
+    return {"signed_in": None, "error": f"could not tell (exit {p.returncode}): {out.strip()[-300:]}"}
+
+
+def report(cwd: Path, auth: bool = False) -> dict:
     out = {"runtime": store.runtime_origin(), "python": {"version": sys.version.split()[0],
                                                           "executable": sys.executable},
            "git": _run(["git", "--version"]),
@@ -94,6 +120,8 @@ def report(cwd: Path) -> dict:
         path = shutil.which(name)
         out["clis"][adapter] = {"path": path, **(_run([path, "--version"]) if path else {"ok": False})}
     out["schemas"] = _check(_schemas)
+    if auth:  # opt-in: contacts the agy service (no model call)
+        out["agy_auth"] = agy_auth()
     out["sandbox_exec"] = sandbox.doctor()  # reviewer OS isolation (ADR-0008); runs /usr/bin/true only
     try:
         root = ctx.project_root(cwd)

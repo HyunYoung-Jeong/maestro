@@ -26,7 +26,7 @@ import fastjsonschema
 
 FAILURES = ("timeout", "nonzero_exit", "malformed_json", "schema_violation", "missing_result",
             "aborted", "missing_executable", "launch_failed", "adapter_error", "unconfigured",
-            "unsupported_effort", "isolation_unavailable")
+            "unsupported_effort", "isolation_unavailable", "auth_required")
 UNREPORTED = "unreported"
 PGID_FILE = "pgid"   # in the attempt dir while the CLI may be running
 # Effort flags each adapter accepts from config: flag name -> required value prefix. Shared by
@@ -159,10 +159,12 @@ def new_result(adapter: str, role_cfg: dict, job_id: str, attempt_id: str | None
 
 def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prompt_index: int,
             cwd: Path, env: dict[str, str], timeout_s: float, out_dir: Path,
-            wrap: list[str] | None = None) -> str | None:
+            wrap: list[str] | None = None, abort_on: dict[str, str] | None = None) -> str | None:
     """Spawn `name` (resolved on PATH now) with an argv array, stdin closed, in its own process
     group; `wrap` is an argv prefix (the reviewer sandbox, sandbox.wrapper). Fills argv/exit/
-    timing/output paths on `res`. Returns stdout text, or None after recording a failure (missing_executable / timeout / nonzero_exit)."""
+    timing/output paths on `res`. Returns stdout text, or None after recording a failure (missing_executable / timeout / nonzero_exit).
+    `abort_on` {stderr text: failure kind}: once that text appears on stderr the group is killed at
+    once and the kind recorded (agy waits 60 s for an interactive login nobody will complete)."""
     exe = shutil.which(name)
     if exe is None:
         res.fail("missing_executable", f"{name!r} not found on PATH")
@@ -192,11 +194,19 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
             res.duration_s = round(time.monotonic() - t0, 3)
             res.fail("launch_failed", f"{type(e).__name__}: {e}")
             return None
-        try:
-            res.exit_code = proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc.pid)
-            proc.wait()
+        aborted = None
+        while True:
+            try:
+                res.exit_code = proc.wait(timeout=0.5 if abort_on else timeout_s)
+                break
+            except subprocess.TimeoutExpired:
+                if abort_on:
+                    err = Path(res.stderr_path).read_text("utf-8", errors="replace")
+                    aborted = next((k for t, k in abort_on.items() if t in err), None)
+                if aborted or time.monotonic() - t0 >= timeout_s:
+                    _kill_group(proc.pid)
+                    proc.wait()
+                    break
         pgid_file.unlink(missing_ok=True)
     if res.exit_code == LAUNCH_EXIT:
         err = Path(res.stderr_path).read_text("utf-8", errors="replace")
@@ -206,6 +216,9 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
             res.fail("launch_failed", err[len(LAUNCH_MARK):].strip()[-1000:])
             return None
     res.duration_s = round(time.monotonic() - t0, 3)
+    if aborted:
+        res.fail(aborted, Path(res.stderr_path).read_text("utf-8", errors="replace")[-300:].strip())
+        return None
     if res.exit_code is None:
         res.fail("timeout", f"killed process group after {timeout_s}s")
         return None

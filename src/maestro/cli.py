@@ -527,7 +527,8 @@ def _parser() -> argparse.ArgumentParser:
     g = s.add_mutually_exclusive_group()
     g.add_argument("--restart", action="store_true")
     g.add_argument("--check", action="store_true")
-    sub.add_parser("doctor")
+    sub.add_parser("doctor").add_argument("--auth", action="store_true",
+                                          help="also check that agy is signed in (`agy usage`; no model call)")
     s = sub.add_parser("ask")
     s.add_argument("run_id")
     s.add_argument("--file", required=True)
@@ -576,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
                         False if args.no_attach else None)
         elif args.cmd == "doctor":
             from .doctor import report
-            out = report(Path.cwd())
+            out = report(Path.cwd(), args.auth)
         else:
             out = _dispatch(Project(Path.cwd()), args)
     except MaestroError as e:

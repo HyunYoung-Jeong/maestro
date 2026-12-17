@@ -1,7 +1,8 @@
 """Stub for claude/codex/agy. Records how it was invoked, then plays a canned scenario.
 
 STUB_RECORD: path to write {"name", "argv", "cwd", "env", "stdin_devnull", "stdin", "codex_home"}.
-STUB_SCENARIO: JSON file {"stdout": str, "stderr": str, "rc": int, "sleep": float, "child": bool}.
+STUB_SCENARIO: JSON file {"stdout": str, "stderr": str, "rc": int, "sleep": float, "child": bool,
+"stderr_first": bool (write stderr before sleeping, like a CLI that prompts then waits)}.
 """
 import json, os, subprocess, sys, time
 
@@ -21,7 +22,10 @@ if sc.get("child"):
     rec["child_pid"] = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]).pid
 with open(os.environ["STUB_RECORD"], "w") as f:
     json.dump(rec, f)
+if sc.get("stderr_first"):
+    sys.stderr.write(sc.get("stderr", "")); sys.stderr.flush()
 time.sleep(sc.get("sleep", 0))
 sys.stdout.write(sc.get("stdout", ""))
-sys.stderr.write(sc.get("stderr", ""))
+if not sc.get("stderr_first"):
+    sys.stderr.write(sc.get("stderr", ""))
 sys.exit(sc.get("rc", 0))

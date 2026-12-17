@@ -20,6 +20,9 @@ KILL_GRACE_S = 5  # agy gets --print-timeout first; we kill the group only if it
 READ_ONLY = ["--mode", "plan", "--sandbox", "--settings", json.dumps(
     {"permissions": {"deny": ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)",
                               "execute_url(*)", "download_url(*)"]}})]
+# agy 1.5.32 when its sign-in has lapsed (observed 2026-12-17): it prints this and waits 60 s for a login.
+ABORT_ON = {"Authentication required": "auth_required"}
+AUTH_HINT = "agy is not signed in: run `agy login` (or `agy` once interactively), then retry"
 
 
 def _agy_error(stderr_path) -> dict | None:
@@ -59,7 +62,9 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
             "--model", model, *READ_ONLY, "--json-schema", Path(schema).read_text("utf-8"),
             "-p=" + prompt]
     stdout = run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), {},
-                     budget.timeout_s + KILL_GRACE_S, out_dir, wrap)
+                     budget.timeout_s + KILL_GRACE_S, out_dir, wrap, abort_on=ABORT_ON)
+    if res.failure == "auth_required" or (res.failure == "nonzero_exit" and "authentication failed" in res.failure_detail):
+        return res.fail("auth_required", AUTH_HINT)
     if stdout is None:
         return res
     if res.failure == "nonzero_exit" and (err := _agy_error(res.stderr_path)) \
