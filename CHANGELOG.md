@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Real Slack transport: `maestro slack serve` (Socket Mode in, Web API out), optional extra `pip install 'maestro-runtime[slack]'`, tokens from the login Keychain or environment (ADR-0011). Verified with a phone round trip on a test workspace.
+- State DB schema v3 (Slack outbox columns and a `failed` state): an existing `.maestro/` state database fails with `schema_outdated` and must be recreated.
+
 ## 0.1.1 — 2026-12-18
 
 - Licensed under the MIT License (`LICENSE`); `license = "MIT"` in all three packages (PEP 639, build requirement `setuptools>=77`).

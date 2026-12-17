@@ -157,7 +157,7 @@ def runtime_origin() -> dict:
 
 
 # Bump on any incompatible table change. Pre-alpha: no migrations; an older state DB is refused.
-SCHEMA_VERSION = 2  # 2: specialist_jobs.timeout_s replaces lease_s
+SCHEMA_VERSION = 3  # 2: specialist_jobs.timeout_s replaces lease_s; 3: slack_outbox failed state + attempt columns
 
 
 def connect(state_dir: Path) -> sqlite3.Connection:

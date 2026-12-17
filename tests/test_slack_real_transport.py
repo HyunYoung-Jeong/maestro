@@ -1,20 +1,24 @@
 """Real Slack transport and `slack serve` against stub WebClient / Socket Mode clients (no network).
 The payload shapes below follow Slack's documented events_api / block_actions envelopes; the exact
-live fields are unverified until the real test (ADR-0011)."""
+live fields are unverified until the real test (ADR-0011). Skipped without `slack_sdk`; the
+missing-SDK CLI test lives in test_slack_bridge.py."""
 
+import collections
 import json
 import logging
+import signal
 import subprocess
-import sys
+import time
 from urllib.error import URLError
 
 import pytest
+
+pytest.importorskip("slack_sdk")
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 
 from maestro import MaestroError, questions, slack_bridge, store
-from maestro.cli import main
 from maestro.slack_bridge import Disconnected, SlackTransport, Unknown, serve, to_event
 
 from test_questions import HUMAN, ask, budget_exhausted_run, classify_as, count, resumed_events
@@ -26,32 +30,49 @@ APP = "xapp-" + "1-A0FAKE-3333333333-fakefakefakefake"
 
 class Resp(dict):
     status_code = 200
+    headers: dict = {}
 
 
-def api_error(error, status=200, **extra):
+def api_error(error, status=200, headers=None, **extra):
     r = Resp(ok=False, error=error, **extra)
-    r.status_code = status
+    r.status_code, r.headers = status, headers or {}
     return SlackApiError("The request to the Slack API failed.", r)
 
 
 class FakeWeb:
-    def __init__(self):
-        self.calls, self.posted, self.fail = [], [], None
+    """chat.postMessage / conversations.history|replies (cursor pages of `page`, `oldest`) / conversations.info."""
+
+    def __init__(self, page=200):
+        self.calls, self.posted, self.fail, self.page = [], [], None, page
+        self.dm = {"id": "D0", "is_im": True, "user": "U0"}
 
     def chat_postMessage(self, **kw):
         self.calls.append(("chat_postMessage", kw))
         if self.fail:
             raise self.fail
-        ts = f"{1700000000 + len(self.posted)}.000100"
+        ts = f"{int(time.time())}.{len(self.posted):06d}"
         self.posted.append({**kw, "ts": ts})
         return Resp(ok=True, ts=ts)
+
+    def conversations_info(self, **kw):
+        self.calls.append(("conversations_info", kw))
+        return Resp(ok=True, channel=self.dm)
 
     def _search(self, name, kw, msgs):
         self.calls.append((name, kw))
         if self.fail:
             raise self.fail
+        msgs = [m for m in msgs if float(m["ts"]) >= float(kw.get("oldest") or 0)]
+        start = int(kw.get("cursor") or 0)
+        more = start + self.page < len(msgs)
         return Resp(ok=True, messages=[{"ts": m["ts"], **({"metadata": m["metadata"]} if kw.get(
-            "include_all_metadata") else {})} for m in msgs])
+            "include_all_metadata") else {})} for m in msgs[start:start + self.page]],
+                    response_metadata={"next_cursor": str(start + self.page) if more else ""})
+
+    def per_key(self):
+        """chat.postMessage calls per maestro item key (each key must be posted once)."""
+        return collections.Counter(kw["metadata"]["event_payload"]["item_key"]
+                                   for name, kw in self.calls if name == "chat_postMessage")
 
     def conversations_history(self, **kw):
         return self._search("conversations_history", kw, [m for m in self.posted if not m.get("thread_ts")][::-1])
@@ -206,7 +227,7 @@ def test_unknown_post_is_found_by_key_not_reposted(repo):
     web.chat_postMessage = lost_response
     assert b.flush()["pending"] == 1
     web.chat_postMessage = real
-    assert b.flush()["sent"] == 1 and len(web.posted) == 1
+    assert b.flush()["sent"] == 1 and len(web.posted) == 1 and list(web.per_key().values()) == [1]
 
 
 # --- envelopes -> Bridge events --------------------------------------------------------------------
@@ -278,7 +299,7 @@ def test_new_session_reasks_open_questions_once(asked_real, repo):
     assert web.posted[-1]["thread_ts"] == web.posted[0]["ts"] and "다시 답해 주세요" in web.posted[-1]["text"]
     n = len(web.posted)
     assert run_serve(repo, conn, web, FakeSocket(conn, session="S9"))[0]["reasked"] == 0   # once per session
-    assert len(web.posted) == n
+    assert len(web.posted) == n and set(web.per_key().values()) == {1}
 
 
 # --- tokens, redaction, missing SDK ---------------------------------------------------------------
@@ -335,10 +356,205 @@ def test_status_lines_are_redacted(asked_real, repo, capsys):
     assert out and BOT not in out and all(json.loads(l) for l in out.splitlines())
 
 
-def test_missing_slack_sdk_is_a_clear_error(repo, monkeypatch, capsys):
-    bridge(repo, store.connect(repo.root / ".maestro"))
-    monkeypatch.setitem(sys.modules, "slack_sdk", None)
-    capsys.readouterr()
-    assert main(["slack", "serve", "--once"]) == 1
-    err = json.loads(capsys.readouterr().out)["error"]
-    assert err["code"] == "slack_sdk_missing" and "maestro-runtime[slack]" in err["message"]
+# --- review fixes (ADR-0011 "Review fixes") --------------------------------------------------------
+def real_bridge(repo, page=200):
+    """An open human question, queued but not posted yet, on a SlackTransport over FakeWeb."""
+    run_id, conn = budget_exhausted_run(repo)
+    b = bridge(repo, conn)
+    classify_as(repo, HUMAN)
+    qid = ask(repo, run_id, issue="one more review round", text="lead log", checkpoint=True)["question_id"]
+    web = FakeWeb(page)
+    b.t = SlackTransport(web)
+    b.sync()
+    return b, web, run_id, qid
+
+
+def lose_response(web):
+    """The next post reaches Slack but its response never comes back (timeout)."""
+    real = web.chat_postMessage
+
+    def lost(**kw):
+        web.chat_postMessage = real
+        real(**kw)
+        raise TimeoutError()
+    web.chat_postMessage = lost
+
+
+def outbox(conn, key=None):
+    rows = [dict(r) for r in conn.execute("SELECT * FROM slack_outbox ORDER BY created_at, rowid")]
+    return rows if key is None else next(r for r in rows if r["item_key"] == key)
+
+
+def test_r1_click_and_reply_on_a_post_with_a_lost_response_wait_for_reconciliation(repo):
+    b, web, run_id, qid = real_bridge(repo)
+    lose_response(web)
+    b.flush()
+    posted = web.posted[0]
+    assert questions._q(b.conn, run_id, qid)["slack_ts"] is None     # Slack shows it, we don't know its ts
+    element = {k: posted["blocks"][1]["elements"][0][k] for k in ("action_id", "value")}
+    b.receive(to_event("interactive", click_envelope(posted, element)["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev1", "A", thread_ts=posted["ts"])["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev2", "A", thread_ts=posted["ts"], user="U9")["payload"]))
+    assert [r["outcome"] for r in b.process()] == ["ignored"]          # a stranger is still ignored at once
+    assert count(b.conn, "SELECT COUNT(*) FROM slack_inbox WHERE state='received'") == 2
+    b.flush()                                                           # reconciled by key: now the ts is known
+    assert questions._q(b.conn, run_id, qid)["slack_ts"] == posted["ts"]
+    assert b.process()[0]["outcome"] == "applied"
+    assert count(b.conn, "SELECT COUNT(*) FROM question_decisions") == 1 and len(resumed_events(b.conn, run_id)) == 1
+
+
+def test_r2_the_inbox_never_stores_a_token_or_a_strangers_message(repo):
+    b = bridge(repo, store.connect(repo.root / ".maestro"))
+    b.receive(to_event("events_api", dm_envelope("Ev1", f"my token {BOT}")["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev2", "stranger's plan", user="U9")["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev3", "public plan", channel="C9")["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev4", "bot plan", bot_id="B1")["payload"]))
+    rows = [r[0] for r in b.conn.execute("SELECT payload FROM slack_inbox ORDER BY id")]
+    assert BOT not in "".join(rows) and "[REDACTED]" in rows[0]
+    assert not any(w in "".join(rows) for w in ("stranger", "public plan", "bot plan", "U9", "C9"))
+    assert [r["outcome"] for r in b.process()] == ["list", "ignored", "ignored", "ignored"]
+    b.receive(to_event("events_api", dm_envelope("Ev2", "redelivered", user="U9")["payload"]))
+    assert count(b.conn, "SELECT COUNT(*) FROM slack_inbox") == 4                        # dedup key kept
+
+
+def test_r3_reconciliation_follows_cursor_pages_and_a_capped_lookup_stays_unknown(repo, monkeypatch):
+    b, web, run_id, qid = real_bridge(repo, page=1)
+    key = outbox(b.conn)[0]["item_key"]
+    lose_response(web)
+    b.flush()
+    for i in range(3):                                   # newer messages push it to a later page
+        web.chat_postMessage(channel="D0", text="noise", metadata={"event_type": "maestro_item",
+                                                                    "event_payload": {"item_key": f"noise:{i}"}})
+    monkeypatch.setattr(slack_bridge, "FIND_MAX_PAGES", 2)
+    b.flush()
+    assert outbox(b.conn, key)["state"] == "unknown" and web.per_key()[key] == 1   # not proven absent: no repost
+    monkeypatch.setattr(slack_bridge, "FIND_MAX_PAGES", 10)
+    assert b.flush()["sent"] == 1 and web.per_key()[key] == 1
+    history = [kw for name, kw in web.calls if name == "conversations_history"]
+    assert history[-1]["cursor"] == "3" and float(history[-1]["oldest"]) <= float(web.posted[0]["ts"])
+
+
+def test_r4_an_unknown_reply_is_reconciled_in_the_thread_it_was_sent_to(repo, monkeypatch):
+    monkeypatch.setattr(slack_bridge, "UNKNOWN_GRACE_S", 0)
+    b, web, run_id, qid = real_bridge(repo)
+    b.flush()
+    parent = web.posted[0]["ts"]
+    b.recover("s1")
+    lose_response(web)
+    b.flush()
+    reask = next(r for r in outbox(b.conn) if r["kind"] == "reask")
+    assert reask["state"] == "unknown" and reask["thread_ts"] == parent and reask["channel"] == "D0"
+    b.conn.execute("UPDATE questions SET slack_ts='1.000001' WHERE run_id=?", (run_id,))   # the question moved on
+    b.flush()
+    assert outbox(b.conn, reask["item_key"])["state"] == "sent" and web.per_key()[reask["item_key"]] == 1
+
+
+def test_r5_an_empty_lookup_right_after_a_timeout_does_not_repost(repo):
+    b, web, run_id, qid = real_bridge(repo)
+    key = outbox(b.conn)[0]["item_key"]
+    web.fail = TimeoutError()                            # the request may still be in flight
+    b.flush()
+    web.fail = None
+    b.flush()
+    assert outbox(b.conn, key)["state"] == "unknown" and web.per_key()[key] == 1
+    b.conn.execute("UPDATE slack_outbox SET unknown_at=unknown_at-? WHERE item_key=?",
+                   (slack_bridge.UNKNOWN_GRACE_S + 1, key))
+    assert b.flush()["sent"] == 1 and web.per_key()[key] == 2
+
+
+def test_r6_flush_acks_inbound_events_between_posts_and_stops_on_sigterm(repo):
+    b = bridge(repo, store.connect(repo.root / ".maestro"))
+    with store.tx(b.conn):
+        for k in ("k1", "k2"):
+            slack_bridge.enqueue(b.conn, k, None, None, "status", k)
+    web = FakeWeb()
+    sock = FakeSocket(b.conn)
+    real = web.chat_postMessage
+
+    def slow_post(**kw):
+        for listener in sock.socket_mode_request_listeners:   # an event arrives while posting
+            listener(sock, SocketModeRequest.from_dict(dm_envelope("Ev5", "status?")))
+        signal.raise_signal(signal.SIGTERM)
+        return real(**kw)
+    web.chat_postMessage = slow_post
+    lines = []
+    serve(repo.root, b.conn, web, sock, SocketModeResponse, once=True, emit=lambda **kv: lines.append(kv))
+    assert [a[0] for a in sock.acks] == ["env-Ev5"] and len(sock.acks[0][1]) == 1   # persisted, then ACKed
+    assert web.per_key() == {"k1": 1} and outbox(b.conn, "k2")["state"] == "pending"
+    assert lines[-1]["reason"] == "signal"
+
+
+def test_r7_a_rate_limit_defers_every_call_and_once_reports_it(repo):
+    b, web, run_id, qid = real_bridge(repo)
+    web.fail = api_error("ratelimited", 429, headers={"Retry-After": "30"})
+    out = b.flush()
+    assert out["pending"] == 1 and 25 <= out["deferred_s"] <= 30
+    web.fail, n = None, len(web.calls)
+    assert b.flush()["sent"] == 0 and len(web.calls) == n           # nothing before Retry-After passes
+    b.hold_until = 0
+    assert b.flush()["sent"] == 1
+
+    web2 = FakeWeb()
+    web2.fail = api_error("ratelimited", 429, headers={"Retry-After": "30"})
+    b.recover("s2")
+    lines = []
+    assert serve(repo.root, b.conn, web2, FakeSocket(b.conn), SocketModeResponse, once=True,
+                 emit=lambda **kv: lines.append(kv)) == 1
+    assert lines[-1]["status"] == "stopped" and lines[-1]["ok"] is False
+    assert lines[-1]["pending"] >= 1 and lines[-1]["deferred_s"] > 0
+
+
+def test_r8_a_rejected_item_fails_alone_and_auth_errors_stop_serve(repo):
+    b = bridge(repo, store.connect(repo.root / ".maestro"))
+    with store.tx(b.conn):
+        for k in ("k1", "k2"):
+            slack_bridge.enqueue(b.conn, k, None, None, "status", k)
+    web = FakeWeb()
+    real = web.chat_postMessage
+
+    def post(**kw):
+        if kw["metadata"]["event_payload"]["item_key"] == "k1":
+            web.calls.append(("chat_postMessage", kw))
+            raise api_error("invalid_blocks")
+        return real(**kw)
+    web.chat_postMessage = post
+    lines = []
+    assert serve(repo.root, b.conn, web, FakeSocket(b.conn), SocketModeResponse, once=True,
+                 emit=lambda **kv: lines.append(kv)) == 0
+    assert {"status": "failed", "item_key": "k1", "error": "invalid_blocks"} in lines
+    assert (outbox(b.conn, "k1")["state"], outbox(b.conn, "k1")["error"]) == ("failed", "invalid_blocks")
+    assert outbox(b.conn, "k2")["state"] == "sent"
+    b.t = SlackTransport(web)
+    assert b.flush()["sent"] == 0 and web.per_key()["k1"] == 1                       # never retried
+
+    with store.tx(b.conn):
+        slack_bridge.enqueue(b.conn, "k3", None, None, "status", "k3")
+    web.fail = api_error("invalid_auth")
+    with pytest.raises(MaestroError) as e:
+        serve(repo.root, b.conn, web, FakeSocket(b.conn), SocketModeResponse, once=True, emit=lambda **kv: None)
+    assert e.value.details["slack_error"] == "invalid_auth" and outbox(b.conn, "k3")["state"] == "pending"
+
+
+@pytest.mark.parametrize("dm", [{"id": "C0", "is_im": False, "is_channel": True},
+                                {"id": "D0", "is_im": True, "user": "U9"}])
+def test_r9_serve_refuses_a_dm_channel_that_is_not_the_approvers_dm(repo, dm):
+    b = bridge(repo, store.connect(repo.root / ".maestro"))
+    web = FakeWeb()
+    web.dm = dm
+    sock = FakeSocket(b.conn)
+    with pytest.raises(MaestroError) as e:
+        serve(repo.root, b.conn, web, sock, SocketModeResponse, once=True, emit=lambda **kv: None)
+    assert e.value.code == "slack_config_invalid" and web.calls == [("conversations_info", {"channel": "D0"})]
+    assert sock.closed
+
+
+def test_r10_tracebacks_are_redacted_in_logs(caplog):
+    log = slack_bridge._logger()
+    with caplog.at_level(logging.ERROR, logger="maestro.slack"):
+        try:
+            raise RuntimeError(f"auth failed for {BOT}")
+        except RuntimeError:
+            log.exception("connect failed")
+        log.error("with stack %s", APP, stack_info=True)
+    assert BOT not in caplog.text and APP not in caplog.text
+    assert "RuntimeError: auth failed for [REDACTED]" in caplog.text and "Stack (most recent call last)" in caplog.text

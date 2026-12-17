@@ -1,10 +1,14 @@
 """P6 fake Slack bridge: event fixtures, durable inbox/outbox, one apply path (no Slack, no tokens)."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from maestro import MaestroError, questions, reviews, store
+from maestro.cli import main
 from maestro.slack_bridge import Bridge, FakeTransport
 
 from test_questions import (DELEGATE, HUMAN, answer, ask, budget_exhausted_run, classify_as, committed_decision,
@@ -189,7 +193,7 @@ def test_disconnect_terminal_answer_then_reconnect_does_not_ask_again(repo):
     answer(repo, run_id, q["question_id"], {"choice": "A"})
     b.t.connected = True
     out = b.flush()
-    assert out == {"sent": 0, "cancelled": 1, "pending": 0} and b.t.messages == []
+    assert out == {"sent": 0, "cancelled": 1, "failed": [], "deferred_s": 0, "pending": 0} and b.t.messages == []
 
 
 def test_reconnect_reasks_in_the_same_thread(repo):
@@ -220,3 +224,25 @@ def test_approver_config_inside_the_repo_is_refused(repo):
     with pytest.raises(MaestroError) as e:
         bridge(repo, conn, where=repo.root / "slack.json")
     assert e.value.code == "slack_config_in_repo"
+
+
+# --- without slack_sdk (a base install) -----------------------------------------------------------
+def test_missing_slack_sdk_is_a_clear_error(repo, monkeypatch, capsys):
+    bridge(repo, store.connect(repo.root / ".maestro"))
+    monkeypatch.setitem(sys.modules, "slack_sdk", None)
+    capsys.readouterr()
+    assert main(["slack", "serve", "--once"]) == 1
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert err["code"] == "slack_sdk_missing" and "maestro-runtime[slack]" in err["message"]
+
+
+def test_slack_test_modules_collect_without_slack_sdk():
+    """Review #11: the SDK-dependent module is skipped, not a collection error, on a base install."""
+    tests = Path(__file__).parent
+    code = ("import sys, pytest; sys.modules['slack_sdk'] = None; sys.exit(pytest.main(["
+            "'test_slack_real_transport.py', 'test_slack_live.py', 'test_slack_bridge.py',"
+            " '-q', '-p', 'no:cacheprovider', '--collect-only', '-rs']))")
+    r = subprocess.run([sys.executable, "-c", code], cwd=tests, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "test_slack_real_transport.py:" in r.stdout and "could not import 'slack_sdk'" in r.stdout
+    assert "test_missing_slack_sdk_is_a_clear_error" in r.stdout

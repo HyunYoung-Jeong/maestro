@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,10 +38,15 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
   question_id TEXT,
   kind TEXT NOT NULL,                  -- question | reask | ack | resumed | stale | confirm | clarify | status | list | report
   text TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('pending','sending','unknown','sent','cancelled')),
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','unknown','sent','cancelled','failed')),
   option_version INTEGER,              -- question posts: the option set this message shows
   slack_ts TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
+  channel TEXT,                        -- where the last post attempt went; an unknown outcome is
+  thread_ts TEXT,                      --   reconciled there, not in the question's current thread
+  first_attempt_at REAL,               -- epoch of the first post attempt: `oldest` for reconciliation
+  unknown_at REAL,                     -- epoch the outcome became unknown (grace before a repost)
+  error TEXT,                          -- Slack's error code of a definite rejection (state failed)
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -48,10 +54,19 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
 SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
+UNKNOWN_GRACE_S = 60    # an unknown post may still be in flight: no repost before this, even if `find` is empty
+FIND_MAX_PAGES = 10     # reconciliation reads at most this many pages; beyond that the outcome stays unknown
+FIND_SKEW_S = 300       # `oldest` margin below the first attempt (local clock vs Slack's ts)
+RATELIMIT_DEFAULT_S = 30  # a 429 without Retry-After
+AUTH_ERRORS = frozenset({"invalid_auth", "account_inactive", "token_revoked", "not_authed", "missing_scope"})
 
 
 class Disconnected(Exception):
-    """The transport is down: nothing was sent; items stay pending."""
+    """The transport is down: nothing was sent; items stay pending. `retry_after` (s): rate limited."""
+
+    def __init__(self, retry_after: float | None = None):
+        super().__init__()
+        self.retry_after = retry_after
 
 
 class Unknown(Exception):
@@ -78,19 +93,27 @@ class SlackTransport:
                                 for b in buttons[:25]]}]
         return self._call(True, self.web.chat_postMessage, **kw)["ts"]
 
-    def find(self, channel: str, item_key: str, thread_ts: str | None = None) -> str | None:
-        """Recent messages (or the thread's replies) whose metadata carries `item_key`."""
-        if thread_ts:
-            resp = self._call(False, self.web.conversations_replies, channel=channel, ts=thread_ts,
-                              include_all_metadata=True, limit=200)
-        else:  # ponytail: newest 200 only; an unknown post older than that is reposted
-            resp = self._call(False, self.web.conversations_history, channel=channel, include_all_metadata=True,
-                              limit=200)
-        for m in resp.get("messages") or []:
-            meta = m.get("metadata") or {}
-            if meta.get("event_type") == "maestro_item" and (meta.get("event_payload") or {}).get("item_key") == item_key:
+    def find(self, channel: str, item_key: str, thread_ts: str | None = None, oldest: str | None = None) -> str | None:
+        """The message (history, or the thread's replies) whose metadata carries `item_key`; None only when
+        every page was read. A lookup that cannot finish raises Unknown (page cap) or Disconnected."""
+        for m in self.messages(channel, thread_ts, oldest):
+            if item_key_of(m) == item_key:
                 return m["ts"]
         return None
+
+    def messages(self, channel: str, thread_ts: str | None = None, oldest: str | None = None):
+        """Every message (with metadata) since `oldest`, following `next_cursor` for up to FIND_MAX_PAGES."""
+        method = self.web.conversations_replies if thread_ts else self.web.conversations_history
+        kw = {"channel": channel, "include_all_metadata": True, "limit": 200,
+              **({"ts": thread_ts} if thread_ts else {}), **({"oldest": oldest} if oldest else {})}
+        for _ in range(FIND_MAX_PAGES):
+            resp = self._call(False, method, **kw)
+            yield from resp.get("messages") or []
+            cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                return
+            kw["cursor"] = cursor
+        raise Unknown()  # not every page was read: absence is not proven
 
     @staticmethod
     def _call(may_post: bool, method, **kw):
@@ -108,7 +131,13 @@ class SlackTransport:
             except Exception:  # noqa: BLE001  a non-JSON body
                 err = None
             if err == "ratelimited" or status == 429:
-                raise Disconnected() from None
+                headers = getattr(e.response, "headers", None) or {}
+                after = next((headers[k] for k in ("Retry-After", "retry-after") if k in headers), None)
+                try:
+                    after = float(after)
+                except (TypeError, ValueError):
+                    after = RATELIMIT_DEFAULT_S
+                raise Disconnected(after) from None
             if isinstance(status, int) and status >= 500:
                 raise maybe() from None
             raise MaestroError(f"Slack API error: {err or status}", code="slack_api_error",
@@ -139,10 +168,25 @@ class FakeTransport(SlackTransport):
             raise Unknown()
         return ts
 
-    def find(self, channel, item_key, thread_ts=None):
+    def find(self, channel, item_key, thread_ts=None, oldest=None):
         if not self.connected:
             raise Disconnected()
         return next((m["ts"] for m in self.messages if m["key"] == item_key), None)
+
+
+def item_key_of(message: dict) -> str | None:
+    meta = message.get("metadata") or {}
+    return (meta.get("event_payload") or {}).get("item_key") if meta.get("event_type") == "maestro_item" else None
+
+
+def _redact_obj(obj):
+    if isinstance(obj, str):
+        return redact(obj)
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    return obj
 
 
 def load_identity(root: Path) -> dict:
@@ -193,14 +237,22 @@ class Bridge:
     def __init__(self, root: Path, conn, transport: SlackTransport):
         self.root, self.conn, self.t = root, conn, transport
         self.id = load_identity(root)
+        self.hold_until = 0.0  # epoch: no outbound call before this (Slack's Retry-After)
 
     # --- inbound -------------------------------------------------------------------------------
     def receive(self, event: dict) -> dict:
-        """Persist, then ACK. Redelivery and double clicks hit the same key."""
+        """Persist, then ACK. Redelivery and double clicks hit the same key. Tokens are redacted before
+        anything is stored; an event that can never count (bot, edit, other workspace/DM/user) keeps only
+        its outcome, never its body."""
         key = _dedup_key(event)
+        try:
+            gate = self._gate(event)
+        except (KeyError, TypeError, AttributeError):  # malformed: stored (redacted), marked invalid by process
+            gate = None
+        payload = {"type": event.get("type"), "stub": gate} if gate else _redact_obj(event)
         with store.tx(self.conn):
             new = self.conn.execute("INSERT OR IGNORE INTO slack_inbox (dedup_key, payload, state, created_at)"
-                                    " VALUES (?,?, 'received', ?)", (key, json.dumps(event), store.now())).rowcount
+                                    " VALUES (?,?, 'received', ?)", (key, json.dumps(payload), store.now())).rowcount
         return {"ack": True, "dedup_key": key, "duplicate": not new}
 
     def process(self) -> list[dict]:
@@ -210,6 +262,8 @@ class Bridge:
                 result = self._handle(json.loads(row["payload"]), row["dedup_key"])
             except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
                 result = {"outcome": "invalid", "reason": f"malformed event: {type(e).__name__}: {e}"}
+            if result is None:  # its question post is still being reconciled: keep it for a later pass
+                continue
             with store.tx(self.conn):
                 self.conn.execute("UPDATE slack_inbox SET state='done', result=? WHERE id=?",
                                   (json.dumps(result, ensure_ascii=False), row["id"]))
@@ -224,7 +278,17 @@ class Bridge:
                                 " AND state='sent' AND slack_ts=?", (ts,)).fetchone()
         return dict(row) if row else None
 
-    def _handle(self, ev: dict, key: str) -> dict:
+    def _unresolved(self, run_id: str | None = None, qid: str | None = None) -> bool:
+        """A question post whose outcome is not known yet (being posted, or unknown): Slack may have
+        published it, so a click or reply on it can arrive before we learn its ts."""
+        sql = "SELECT 1 FROM slack_outbox WHERE kind='question' AND state IN ('sending','unknown')"
+        args = ()
+        if run_id is not None:
+            sql, args = sql + " AND run_id=? AND question_id=?", (run_id, qid)
+        return self.conn.execute(sql + " LIMIT 1", args).fetchone() is not None
+
+    def _gate(self, ev: dict) -> dict | None:
+        """The outcome of an event that can never count, or None."""
         who = _sender(ev)
         if who["bot"]:
             return {"outcome": "ignored", "reason": "bot"}
@@ -233,6 +297,15 @@ class Bridge:
         if (who["team"], who["channel"], who["user"]) != (self.id["workspace_id"], self.id["dm_channel"],
                                                           self.id["approver_id"]):
             return {"outcome": "ignored", "reason": "not the registered workspace/DM/approver"}
+        return None
+
+    def _handle(self, ev: dict, key: str) -> dict | None:
+        """The outcome, or None: defer (the question post it refers to is still unresolved)."""
+        if "stub" in ev:  # stored by `receive` without its body
+            return ev["stub"]
+        if (gate := self._gate(ev)) is not None:
+            return gate
+        who = _sender(ev)
         evidence = {"user": who["user"], "channel": who["channel"], "dedup_key": key}
         if ev.get("type") == "block_actions":
             act = ev["actions"][0]
@@ -242,6 +315,8 @@ class Bridge:
             except (ValueError, KeyError, AttributeError):
                 return {"outcome": "invalid", "reason": "malformed action value"}
             posted = self._posted((ev.get("message") or {}).get("ts"))
+            if posted is None and self._unresolved(run_id, qid):
+                return None
             if posted is None or (posted["run_id"], posted["question_id"]) != (run_id, qid):
                 return {"outcome": "ignored", "reason": "button is not on a posted message of this question"}
             if posted["option_version"] != ov:
@@ -257,6 +332,8 @@ class Bridge:
         if any(s in text.lower() for s in STATUS_QUERIES):
             return self._status(key)
         posted = self._posted(msg.get("thread_ts"))
+        if posted is None and msg.get("thread_ts") and self._unresolved():
+            return None
         if posted is None:
             return self._list(key)
         q = questions._q(self.conn, posted["run_id"], posted["question_id"])
@@ -341,17 +418,25 @@ class Bridge:
                              f"{q['question_id']}: 연결이 끊긴 동안 답을 놓쳤을 수 있습니다. 다시 답해 주세요.")
         return n
 
-    def flush(self) -> dict:
+    def flush(self, between=None) -> dict:
+        """Post pending items, reconcile unknown ones. `between()` runs before each item (serve: persist and
+        ACK inbound events); it returns True to stop posting. After a 429 nothing is called before
+        Retry-After passes (`deferred_s`)."""
         sent = cancelled = 0
+        failed = []
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=SENDING_LEASE_S)).isoformat(timespec="seconds")
         with store.tx(self.conn):  # a claim older than the lease: its flusher died mid-post -> reconcile by key
-            self.conn.execute("UPDATE slack_outbox SET state='unknown', updated_at=? WHERE state='sending' AND"
-                              " updated_at<?", (store.now(), cutoff))
-        for item in self.conn.execute("SELECT * FROM slack_outbox WHERE state IN ('pending','unknown')"
-                                      " ORDER BY created_at, rowid").fetchall():
+            self.conn.execute("UPDATE slack_outbox SET state='unknown', unknown_at=0, updated_at=? WHERE"
+                              " state='sending' AND updated_at<?", (store.now(), cutoff))
+        items = [] if time.time() < self.hold_until else self.conn.execute(
+            "SELECT * FROM slack_outbox WHERE state IN ('pending','unknown') ORDER BY created_at, rowid").fetchall()
+        for item in items:
+            if between is not None and between():
+                break
             with store.tx(self.conn):  # claim first: a concurrent flusher can never post the same item
-                if not self.conn.execute("UPDATE slack_outbox SET state='sending', updated_at=? WHERE item_key=? AND"
-                                         " state=?", (store.now(), item["item_key"], item["state"])).rowcount:
+                if not self.conn.execute("UPDATE slack_outbox SET state='sending', first_attempt_at=COALESCE("
+                                         "first_attempt_at, ?), updated_at=? WHERE item_key=? AND state=?",
+                                         (time.time(), store.now(), item["item_key"], item["state"])).rowcount:
                     continue
                 q = (self.conn.execute("SELECT * FROM questions WHERE run_id=? AND question_id=?",
                                        (item["run_id"], item["question_id"])).fetchone() if item["question_id"] else None)
@@ -361,27 +446,58 @@ class Bridge:
                                       (store.now(), item["item_key"]))
                     cancelled += 1
                     continue
-            thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
+                if item["state"] == "unknown" and item["channel"]:  # reconcile where the lost attempt went
+                    channel, thread = item["channel"], item["thread_ts"]
+                else:
+                    channel = self.id["dm_channel"]
+                    thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
+                    self.conn.execute("UPDATE slack_outbox SET channel=?, thread_ts=? WHERE item_key=?",
+                                      (channel, thread, item["item_key"]))
             buttons = _buttons(q, item) if item["kind"] == "question" else None
+            first = item["first_attempt_at"]
+            posting = False
             try:
-                ts = self.t.find(self.id["dm_channel"], item["item_key"], thread) if item["state"] == "unknown" else None
-                ts = ts or self.t.post(self.id["dm_channel"], item["text"], thread, item["item_key"], buttons)
-            except Disconnected:
+                ts = None
+                if item["state"] == "unknown":
+                    ts = self.t.find(channel, item["item_key"], thread,
+                                     f"{first - FIND_SKEW_S:.6f}" if first else None)
+                    if ts is None and time.time() - (item["unknown_at"] or 0) < UNKNOWN_GRACE_S:
+                        self._set(item, "unknown")  # the lost request may still land: look again later
+                        continue
+                if ts is None:
+                    posting = True
+                    ts = self.t.post(channel, item["text"], thread, item["item_key"], buttons)
+            except Disconnected as e:
                 self._set(item, item["state"])  # back to where it was; nothing was sent
+                if e.retry_after:
+                    self.hold_until = time.time() + e.retry_after
                 break
             except Unknown:
-                self._set(item, "unknown")
+                self._set(item, "unknown", unknown_at=time.time() if posting else None)
+                continue
+            except MaestroError as e:
+                err = e.details.get("slack_error") if e.code == "slack_api_error" else None
+                if e.code != "slack_api_error" or err in AUTH_ERRORS:
+                    self._set(item, item["state"])  # nothing posted; stop serving (auth/scope is not per item)
+                    raise
+                with store.tx(self.conn):  # a definite rejection of this item: never retried
+                    self.conn.execute("UPDATE slack_outbox SET state='failed', error=?, attempts=attempts+1,"
+                                      " updated_at=? WHERE item_key=?",
+                                      (str(err or e.details.get("status")), store.now(), item["item_key"]))
+                failed.append({"item_key": item["item_key"], "error": str(err or e.details.get("status"))})
                 continue
             self._set(item, "sent", ts)
             sent += 1
-        return {"sent": sent, "cancelled": cancelled,
+        return {"sent": sent, "cancelled": cancelled, "failed": failed,
+                "deferred_s": max(0, round(self.hold_until - time.time())),
                 "pending": self.conn.execute("SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown',"
                                              "'sending')").fetchone()[0]}
 
-    def _set(self, item, state: str, ts: str | None = None) -> None:
+    def _set(self, item, state: str, ts: str | None = None, unknown_at: float | None = None) -> None:
         with store.tx(self.conn):
             self.conn.execute("UPDATE slack_outbox SET state=?, slack_ts=COALESCE(?, slack_ts), attempts=attempts+1,"
-                              " updated_at=? WHERE item_key=?", (state, ts, store.now(), item["item_key"]))
+                              " unknown_at=COALESCE(?, unknown_at), updated_at=? WHERE item_key=?",
+                              (state, ts, unknown_at, store.now(), item["item_key"]))
             if state == "sent" and item["kind"] == "question":
                 self.conn.execute("UPDATE questions SET slack_ts=? WHERE run_id=? AND question_id=?",
                                   (ts, item["run_id"], item["question_id"]))
@@ -502,8 +618,18 @@ def _logger():
     import logging
 
     class Redact(logging.Filter):
+        """Redacts the whole record, the traceback included: the handler would otherwise format
+        `exc_info`/`stack_info` itself, after this filter, unredacted."""
         def filter(self, record):
-            record.msg, record.args = redact(record.getMessage()), ()
+            text = record.getMessage()
+            if record.exc_info:
+                text += "\n" + logging.Formatter().formatException(record.exc_info)
+            elif record.exc_text:
+                text += "\n" + record.exc_text
+            if record.stack_info:
+                text += "\n" + record.stack_info
+            record.msg, record.args = redact(text), ()
+            record.exc_info = record.exc_text = record.stack_info = None
             return True
     log = logging.getLogger("maestro.slack")
     if not log.filters:
@@ -522,10 +648,23 @@ def serve_cli(root: Path, conn, seconds: float | None, once: bool) -> int:
     return serve(root, conn, web, sm, Response, seconds, once)
 
 
+def check_dm(transport: SlackTransport, ident: dict) -> None:
+    """`dm_channel` must be the DM between the bot and the approver (`conversations.info`, scope im:read)."""
+    try:
+        ch = transport._call(False, transport.web.conversations_info, channel=ident["dm_channel"]).get("channel") or {}
+    except Disconnected:
+        raise MaestroError("could not check the Slack dm_channel (connection or rate limit)",
+                           code="slack_connect_failed") from None
+    if ch.get("is_im") is not True or ch.get("user") != ident["approver_id"]:
+        raise MaestroError("Slack approver config: dm_channel is not the direct message with approver_id",
+                           code="slack_config_invalid")
+
+
 def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None, once: bool = False,
           emit=None) -> int:
     """Socket Mode in -> durable inbox (ACK after persisting) -> process -> sync -> report tick -> flush.
-    A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed."""
+    A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed.
+    Returns 0; with `once`, 1 when outbox work is left (pending/unknown, or deferred by a rate limit)."""
     import queue
     import signal
     import time
@@ -537,8 +676,10 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     old = {sig: signal.signal(sig, lambda *_: stop.append(sig)) for sig in (signal.SIGINT, signal.SIGTERM)}
     end = time.monotonic() + seconds if seconds else None
     session, last_tick = None, None
+    flushed = {"pending": 0, "deferred_s": 0}
     try:
         b = Bridge(root, conn, SlackTransport(web))
+        check_dm(b.t, b.id)
         try:
             sm.connect()
         except Exception as e:  # noqa: BLE001  SlackApiError/OSError: report the kind, never the request
@@ -559,8 +700,16 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
                 for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"):
                     if (r := reporting.tick(root, conn, run_id)) is not None:
                         reports.append(f"{run_id}:{r['report_key']}")
-            flushed = b.flush()
-            if received or processed or synced or reports or flushed["sent"] or flushed["cancelled"]:
+            late = []
+
+            def between():  # a slow flush must not hold ACKs back (Slack's ~3 s) or outlive a stop signal
+                late.append(_drain(inbox, sm, b, response_cls, emit, 0))
+                return bool(stop)
+            flushed = b.flush(between)
+            received += sum(late)
+            for f in flushed["failed"]:
+                emit(status="failed", **f)
+            if received or processed or synced or reports or any(flushed[k] for k in ("sent", "cancelled", "failed")):
                 emit(status="tick", received=received, outcomes=[r.get("outcome") for r in processed],
                      queued=synced, reports=reports, connected=sm.is_connected(), **flushed)
             if once or stop or (end is not None and time.monotonic() >= end):
@@ -569,8 +718,10 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
         for sig, h in old.items():
             signal.signal(sig, h)
         sm.close()
-    emit(ok=True, status="stopped", reason="signal" if stop else "once" if once else "seconds")
-    return 0
+    left = once and bool(flushed["pending"] or flushed["deferred_s"])
+    emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else "seconds",
+         pending=flushed["pending"], deferred_s=flushed["deferred_s"])
+    return 1 if left else 0
 
 
 def _drain(inbox, sm, b: Bridge, response_cls, emit, wait: float) -> int:

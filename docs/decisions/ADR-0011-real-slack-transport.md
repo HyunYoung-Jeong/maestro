@@ -15,3 +15,16 @@
 
 ## Unverified until the real test
 The live payload fields: `team_id`, the DM `channel`, `thread_ts` on replies, and `container`/`message.ts` and `action_ts` on clicks. Also: that metadata is accepted and returned in a DM; that a click arrives as `interactive` with these field names; whether Slack redelivers events missed during a disconnect; and how rate limits behave on `conversations.history`/`replies` for this app.
+
+## Review fixes (independent Codex review, same day)
+Twelve findings, each with a regression test (`tests/test_slack_real_transport.py::test_r1`…`test_r10`, `test_slack_bridge.py::test_slack_test_modules_collect_without_slack_sdk`).
+- **Unresolved parent post.** A click or thread reply that refers to no known question message is kept `received` (not done) while a question post is `sending`/`unknown`. It is processed after reconciliation, with the usual authorization and version checks.
+- **Inbox.** Payload strings are redacted (`SECRET_PATTERNS`) before they are persisted. An event that can never count (bot, edit/delete, other workspace/DM/user) is stored as its dedup key plus its outcome only, with no body.
+- **Reconciliation.** `find` follows `next_cursor` for up to `FIND_MAX_PAGES` (10) pages, with `oldest` = first attempt − 300 s. A lookup that can't finish keeps the item `unknown` and is never treated as absent. Each outbox row records the `channel`/`thread_ts` of its send attempt, and reconciliation searches there. An empty lookup permits a repost only once the unknown outcome is older than `UNKNOWN_GRACE_S` (60 s); a lease-expired claim counts as old.
+- **Flush.** Before each outbound item, `serve` drains the inbound queue (persist + ACK) and checks the stop flag. A signal stops posting mid-batch. (Single thread, one SQLite connection; a slow single post can still delay an ACK.)
+- **Rate limits.** A 429 carries `Retry-After` (default 30 s), and no outbound call is made before it passes. `--once` exits 1 with `ok: false` when outbox items are left or a rate limit is pending. Its final `stopped` line always reports `pending` and `deferred_s`. The hold is per process and is not persisted.
+- **Definite rejections.** A non-retryable Slack error for one item marks it `failed` with Slack's error code and emits a `failed` status line; the loop continues. `invalid_auth`, `account_inactive`, `token_revoked`, `not_authed` and `missing_scope` still stop `serve` (the item returns to its prior state).
+- **DM check.** At startup `serve` calls `conversations.info` on `dm_channel`, and refuses (`slack_config_invalid`) unless `is_im` is true and `user` is `approver_id`.
+- **Logs.** The `maestro.slack` filter formats and redacts the traceback and stack itself, then clears `exc_info`/`exc_text`/`stack_info`.
+- **Schema v3** (`store.SCHEMA_VERSION`): outbox state `failed` and columns `channel`, `thread_ts`, `first_attempt_at`, `unknown_at`, `error`. An older state DB is refused (`schema_outdated`), as before.
+- **Tests.** The SDK test module uses `pytest.importorskip`; the missing-SDK CLI test moved to `test_slack_bridge.py`. The live test now counts messages per `maestro_item` key in Slack's own DM history and in the question's thread (**unverified** until the human runs it).
