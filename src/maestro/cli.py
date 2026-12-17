@@ -1,6 +1,6 @@
 """`maestro` CLI (`./dev/flow`): new, attach-request, attach-answer, submit, status, plan, models,
 context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
-cancel, start, doctor, demo, and the hidden `_run-job`.
+cancel, start, doctor, demo, drive, metrics, and the hidden `_run-job`.
 
 Every command prints one JSON object on stdout, except `watch` (one line per event). Failures
 print {"ok": false, "error": ...} and exit 1.
@@ -215,6 +215,7 @@ def status(p: Project, run_id: str) -> dict:
             "context_version": run["context_version"], "brief_version": run["brief_version"],
             "plan_version": run["plan_version"], "request_attached": has_request,
             "last_event_seq": store.last_seq(p.conn, run_id), "next_command": next_command,
+            "runtime": store.runtime_origin(),
             "review_jobs": [{k: j[k] for k in ("job_id", "round", "state", "review_slot_id", "result_ref")}
                             for j in jobs],
             "open_questions": [{k: q[k] for k in ("question_id", "state", "route", "slack_ts")} for q in
@@ -555,6 +556,10 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--real", action="store_true")
     s.add_argument("--execution", choices=("claude_lead", "codex_lead", "parallel"), default="claude_lead")
     s.add_argument("--dir")
+    s = sub.add_parser("drive", help="run a submitted run headlessly on its pinned adapters until a stop")
+    s.add_argument("run_id")
+    s.add_argument("--max-rounds", type=int)
+    sub.add_parser("metrics", help="regenerate and print metrics.json").add_argument("run_id")
     s = sub.add_parser("_run-job")
     s.add_argument("run_id")
     s.add_argument("job_id")
@@ -584,13 +589,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": {"code": e.code, "message": str(e), **e.details}},
                          ensure_ascii=False, default=str))
         return 1
-    # a demo that stops anywhere but `done` (needs_decision, an error) is not a success
-    ok = args.cmd != "demo" or out.get("final_state") == "done"
+    # a demo or drive that stops anywhere but `done` (needs_decision, an error) is not a success
+    ok = args.cmd not in ("demo", "drive") or (out.get("final_state") or out.get("state")) == "done"
     print(json.dumps({"ok": ok, **out}, ensure_ascii=False, default=str))
     return 0 if ok else 2
 
 
+# commands that can end a run: metrics.json is (re)written when they leave it done, cancelled or needs_decision
+METRICS_AFTER = ("respond", "decide", "cancel", "resume")
+
+
 def _dispatch(p: Project, args) -> dict:
+    from . import metrics
+    out = _dispatch_cmd(p, args)
+    if args.cmd in METRICS_AFTER and p.run(args.run_id)["state"] in metrics.WRITE_STATES:
+        try:  # the command itself succeeded; a metrics problem must not turn it into an error
+            metrics.write(p.root, p.conn, args.run_id)  # the command's own output stays as it was
+        except MaestroError as e:
+            out["metrics_error"] = {"code": e.code, "message": str(e)}
+    return out
+
+
+def _dispatch_cmd(p: Project, args) -> dict:
     c = args.cmd
     if c == "new":
         return new(p, args.topic, _read_input(args.request) if args.request else None)
@@ -648,6 +668,17 @@ def _dispatch(p: Project, args) -> dict:
     if c == "resume":
         p.run(args.run_id)
         return reviews.resume(p.root, p.conn, args.run_id, restart=args.restart, check=args.check)
+    if c == "drive":
+        from .drive import drive
+        p.run(args.run_id)
+        return drive(p.root, p.conn, args.run_id, args.max_rounds)
+    if c == "metrics":
+        from . import metrics
+        run = p.run(args.run_id)
+        doc = metrics.compute(p.root, p.conn, args.run_id)
+        written = run["state"] in metrics.WRITE_STATES
+        return {"path": str(metrics.write(p.root, p.conn, args.run_id)) if written else None,
+                "written": written, "metrics": doc}
     if c == "_run-job":
         p.run(args.run_id)
         return reviews.run_job(p.root, p.conn, args.run_id, args.job_id)

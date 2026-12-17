@@ -1,7 +1,7 @@
 """Stub claude/codex/agy good enough for `flow demo --real` and `probe_p8.py --dry-run` (no model is
 ever called).
 
-Leads write the demo's mean(): buggy unless the prompt names F-01. Reviewers read the packet's
+Leads write the demo's mean(): buggy unless the prompt names F-01 (mode C task T-2: shout()). Reviewers read the packet's
 candidate file and report F-01 while the empty-list guard is missing (STUB_MODE=always_find: always).
 Each call appends {"name", "argv" (prompt elided), "cwd", "env", "t"} to $STUB_LOG. A codex reviewer
 under the OS sandbox may not write outside its CODEX_HOME: it emits the record as a `stub.log` event
@@ -31,6 +31,10 @@ FINDING = {"id": "F-01", "criterion": "AC-2", "severity": "blocking", "location"
 
 
 def lead():
+    if "Task T-2:" in prompt:  # mode C: Codex builds shout() (calc/text.py)
+        Path("calc/text.py").write_text('"""Text helpers."""\n\n\ndef strip(s):\n    return s.strip()\n\n\n'
+                                        'def shout(s):\n    return s.upper() + "!"\n')
+        return
     guard = "    if not xs:\n        return 0.0\n" if "F-01" in prompt else ""
     Path("calc/stats.py").write_text(BASE + guard + "    return total(xs) / len(xs)\n")
 
@@ -38,7 +42,10 @@ def lead():
 def findings():
     if Path("document.md").exists():  # a document-gate review (P8): nothing to find
         return []
-    text = Path("candidate/files/calc/stats.py").read_text()
+    stats = Path("candidate/files/calc/stats.py")
+    if not stats.exists():  # mode C: a packet of the T-2 scope
+        return []
+    text = stats.read_text()
     return [FINDING] if os.environ.get("STUB_MODE") == "always_find" or "if not xs" not in text else []
 
 

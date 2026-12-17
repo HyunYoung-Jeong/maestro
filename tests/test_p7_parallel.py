@@ -431,8 +431,6 @@ def test_demo_parallel_runs_mode_c_end_to_end(tmp_path, capsys):
     assert [[f["id"] for f in r["findings"]] for r in out["rounds"]] == [["F-01"], []]
     assert out["rounds"][1]["ready_reused"] == {"T-1": False, "T-2": True}      # T-2's passing work reused
     assert out["invocations"]["codex_lead.implement"] == 1
-    assert main(["demo", "--real", "--execution", "parallel", "--dir", str(tmp_path / "e")]) == 1
-    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not_supported"
 
 
 @pytest.mark.parametrize("a,b,hit", [("pkg/a", "pkg/a/b.py", True), ("pkg/a/", "pkg/a/b.py", True),

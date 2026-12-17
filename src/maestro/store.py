@@ -4,13 +4,12 @@ and an append-only event log with monotonically increasing `seq`."""
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import MaestroError, __version__
+from . import MaestroError
 from .runs import transition
 
 SCHEMA = """
@@ -142,7 +141,9 @@ def now() -> str:
 
 
 def runtime_origin() -> dict:
-    return {"version": __version__, "dev_override": os.environ.get("MAESTRO_RUNTIME_DEV")}
+    """Install source of the running runtime (pin, or dev path + SHA + dirty): see install.origin."""
+    from .install import origin
+    return dict(origin())
 
 
 # Bump on any incompatible table change. Pre-alpha: no migrations; an older state DB is refused.

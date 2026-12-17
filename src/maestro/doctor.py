@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import MaestroError
 from . import context as ctx
-from . import memory_bridge, reviews, sandbox, spec, store
+from . import install, memory_bridge, reviews, sandbox, spec, store
 from . import model_registry as mr
 from .adapters import FINDINGS_SCHEMA
 from .adapters.base import _validator
@@ -115,6 +115,7 @@ def report(cwd: Path, auth: bool = False) -> dict:
                                                           "executable": sys.executable},
            "git": _run(["git", "--version"]),
            "sqlite": {"version": sqlite3.sqlite_version, "fts5_trigram": _fts5_trigram()},
+           "dev_override": store.runtime_origin()["dev_override"],
            "clis": {}, "capabilities": [{"capability": c, "status": s, "evidence": e} for c, s, e in CAPABILITIES]}
     for adapter, name in CLIS.items():
         path = shutil.which(name)
@@ -129,6 +130,7 @@ def report(cwd: Path, auth: bool = False) -> dict:
         out["project"] = {"status": "error", "error": str(e)}
         return out
     out["project"] = {"root": str(root), "status": "ok"}
+    out["runtime_pin"] = install.check_pin(root, out["runtime"])  # wrong pin/version/schema combination
     out["config"] = _check(lambda: {"adapters_mode": reviews.adapter_mode(root),
                                     "max_real_calls": reviews.config(root).get("review", {}).get(
                                         "max_real_calls", reviews.DEFAULT_MAX_REAL_CALLS),
