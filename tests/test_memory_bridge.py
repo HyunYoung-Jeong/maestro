@@ -202,3 +202,67 @@ def test_rejected_proposal_fails(repo):
     provider, _ = provider_for(repo, snap)
     out = mb.flush_outbox(conn, repo.root, provider, snap["project_id"])
     assert out[0]["state"] == "failed" and out[0]["error"] == "approval_required"
+
+
+def test_tree_provider_by_name_snapshot_and_packet(repo):
+    from fixtures.p4_ctx.helpers import HERE
+    policy_yaml = (HERE / "memory-policy.yaml").read_text().replace(
+        "provider: file", "provider: tree\ntree: {beam_width: 2, max_children: 4}")
+    run_id, conn, snap = make_run(repo, policy=False, extra_docs={"orchestration/memory-policy.yaml": policy_yaml})
+    assert snap["status"] == "ready" and snap["provider_id"] == "tree" and snap["fallback_reason"] is None
+    assert ":tree1:w2:d6:c4:" in snap["snapshot"]["index_version"]
+    r = get(repo, snap, run_id)  # destinations has no "tree" entry: the "file" list applies
+    assert r["status"] in ("complete", "partial") and "memory/knowledge/retry" in ids(r)
+    p = packets.build_packet(conn, repo.root, run_id, task_id="T-1", role="r", level="L2",
+                             destination="codex", memory=r, config=CFG)
+    assert "memory/docs/memory/knowledge/retry.md" in {i["path"] for i in p["items"]}
+
+
+def test_tree_policy_validation_and_fallback(repo):
+    repo.write("orchestration/memory-policy.yaml", "schema_version: 1\nprovider: tree\ntree: {bogus: 1}\n")
+    with pytest.raises(MaestroError) as e:
+        mb.load_policy(repo.root)
+    assert e.value.code == "invalid_memory_policy"
+    repo.write("orchestration/memory-policy.yaml", "schema_version: 1\nprovider: tree\ntree: {beam_width: 0}\n")
+    provider, info = mb.load_provider(repo.root, "p", "HEAD")
+    assert isinstance(provider, FileMemoryProvider) and info["provider_id"] == "file"
+    assert "tree: ValueError" in info["fallback_reason"]
+
+
+def test_fallback_never_widens_destinations(repo):
+    """Finding 3: a bad tree setting falls back to File, under tree's (empty) destination list."""
+    policy_yaml = ("schema_version: 1\nprovider: tree\ntree: {beam_width: 0}\n"
+                   "scopes: {default: [project], claude_lead: [project, research]}\n"
+                   "destinations: {tree: [], file: [codex]}\nseed: {scope: [project]}\n")
+    run_id, conn, snap = make_run(repo, policy=False, extra_docs={"orchestration/memory-policy.yaml": policy_yaml})
+    assert snap["status"] == "ready" and snap["provider_id"] == "file" and "tree: ValueError" in snap["fallback_reason"]
+    r = get(repo, snap, run_id, destination="codex")
+    assert r["status"] == "denied" and not r["items"]
+    provider, _ = provider_for(repo, snap)
+    state = provider._state(snap["project_id"], snap["snapshot"]["local_revision"])
+    assert state and all(rec["allowed_destinations"] == [] for rec in state.values())  # seeding too
+    policy = mb.load_policy(repo.root)
+    assert mb.destinations(policy, "tree") == [] and mb.destinations(policy, "file") == []
+    assert mb.destinations({**policy, "provider": "file"}, "file") == ["codex"]
+
+
+def test_tree_import_failure_falls_back_to_file(repo, monkeypatch):
+    """Finding 14: the tree module is imported lazily; failing to import it is a recorded fallback."""
+    import sys
+    monkeypatch.setitem(sys.modules, "semantic_memory.hierarchical_provider", None)
+    repo.write("orchestration/memory-policy.yaml", "schema_version: 1\nprovider: tree\n")
+    provider, info = mb.load_provider(repo.root, "p", "HEAD")
+    assert type(provider) is FileMemoryProvider and info["provider_id"] == "file"
+    assert "tree: ModuleNotFoundError" in info["fallback_reason"]  # an ImportError subclass
+
+
+@pytest.mark.parametrize("value", ["2026-01-01", "1.5", "-1", "true", "'3'"])
+def test_tree_values_are_typed(repo, value):
+    """Finding 18: non-integer (e.g. a YAML date) tree values are a policy error, not a hashing crash."""
+    repo.write("orchestration/memory-policy.yaml", f"schema_version: 1\nprovider: tree\ntree: {{max_depth: {value}}}\n")
+    with pytest.raises(MaestroError) as e:
+        mb.load_policy(repo.root)
+    assert e.value.code == "invalid_memory_policy"
+    repo.write("orchestration/memory-policy.yaml", "schema_version: 1\nprovider: tree\ntree: {fallback: 1}\n")
+    with pytest.raises(MaestroError):
+        mb.load_policy(repo.root)

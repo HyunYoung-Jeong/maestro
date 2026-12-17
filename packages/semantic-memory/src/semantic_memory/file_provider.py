@@ -120,6 +120,7 @@ class FileMemoryProvider:
     api_version = API_VERSION
     provider_id = "file"
     provider_version = "0.1.0"
+    _metric_defaults: dict = {}  # extra metric keys a subclass always reports
 
     def __init__(self, repos: Mapping[str, str | Path], state_dir: str | Path, *,
                  tokenizers: Iterable[str] = TOKENIZERS, short_term_prefix: bool = True,
@@ -239,6 +240,8 @@ class FileMemoryProvider:
         if missing:
             raise InvalidRequest(f"source record {record.get('source_id')!r}: missing {missing}")
         Trust(record["trust"])
+        if bad := [k for k in ("source_id", "kind", "title", "locator") if not isinstance(record[k], str)]:
+            raise InvalidRequest(f"source record {record['source_id']!r}: {bad} must be strings")
         meta = {k: v for k, v in record.items() if k not in ("content", "commit")}
         meta.setdefault("supersedes", None)
         links = meta.setdefault("links", [])
@@ -409,10 +412,7 @@ class FileMemoryProvider:
             if snap.index_version != self.index_version:
                 raise LookupError(f"snapshot is pinned to index_version {snap.index_version!r} but this "
                                   f"provider runs {self.index_version!r}; take a new snapshot")
-            hits, notes, trace = self._search(request.project_id, corpus, terms)
-            ranked = sorted(((sid, h["score"], h["reason"]) for sid, h in hits.items()),
-                            key=lambda x: (-x[1], TRUST_RANK[corpus[x[0]]["trust"]], x[0]))
-            return ranked, (lambda rec: hits.get(rec["source_id"], {}).get("score", 0.0)), notes, trace
+            return self._rank(request, snap, corpus, terms)
 
         no_query = (lambda: ([], lambda rec: 0.0, [], {}))
         return self._assemble(request, grant, visible, search if terms else no_query, [])
@@ -447,9 +447,24 @@ class FileMemoryProvider:
 
         return self._assemble(request, grant, visible, related, missing_seeds)
 
+    def _rank(self, request, snap, corpus: dict[str, dict], terms: list[str]):
+        """Ranking step of ``retrieve`` -> (ranked, score_of, notes, trace[, extra]); subclasses
+        replace it. ``extra`` may carry ``metrics``, ``fallback_reason`` and ``partial``."""
+        hits, notes, trace = self._search(request.project_id, corpus, terms)
+        return self._order(hits, corpus), (lambda rec: hits.get(rec["source_id"], {}).get("score", 0.0)), notes, trace
+
+    @staticmethod
+    def _order(hits: dict[str, dict], corpus: dict[str, dict]) -> list[tuple[str, float, str]]:
+        return sorted(((sid, h["score"], h["reason"]) for sid, h in hits.items()),
+                      key=lambda x: (-x[1], TRUST_RANK[corpus[x[0]]["trust"]], x[0]))
+
     def _search(self, project_id: str, visible: dict[str, dict], terms: list[str]):
         """FTS5 over an in-memory table holding ONLY the permitted chunks.
         Raises sqlite3.Error / LookupError when the derived index is unusable."""
+        return self._match(self._chunks(project_id, visible), terms)
+
+    def _chunks(self, project_id: str, visible: dict[str, dict]) -> list[tuple]:
+        """(source_id, anchor, title, heading, body) of every chunk of ``visible``, digest-checked."""
         idx = self._index()
         try:
             have = {(s, r): (h, d) for s, r, h, d in idx.execute(
@@ -468,6 +483,10 @@ class FileMemoryProvider:
                                   "run rebuild()")
         finally:
             idx.close()
+        return rows
+
+    def _match(self, rows: list[tuple], terms: list[str]):
+        """Term matching over ``rows`` = (key, anchor, title, heading, body): one hit per key."""
         mem = sqlite3.connect(":memory:")
         for tok in self.tokenizers:
             mem.execute(f"CREATE VIRTUAL TABLE q_{tok} USING fts5(title, heading, body, tokenize='{tok}')")
@@ -550,7 +569,7 @@ class FileMemoryProvider:
         missing = list(missing)
         notes: list[str] = []
         tokens = 0
-        ranked, score_of, trace, status, fallback = [], (lambda rec: None), {}, None, None
+        ranked, score_of, trace, status, fallback, extra = [], (lambda rec: None), {}, None, None, {}
         # 1. exact lookup + budget of required refs, before and independent of the index/ranking
         required = []
         for raw in dict.fromkeys(request.required_refs):
@@ -570,10 +589,13 @@ class FileMemoryProvider:
             status, tokens = RetrievalStatus.BLOCKED, 0
         else:
             try:
-                ranked, score_of, extra_notes, trace = search()
+                ranked, score_of, extra_notes, trace, *rest = search()
                 notes += extra_notes
+                extra = rest[0] if rest else {}
+                fallback = extra.get("fallback_reason")
             except (sqlite3.Error, LookupError) as e:
                 status, tokens = RetrievalStatus.UNAVAILABLE, 0
+                extra = {"metrics": getattr(e, "metrics", {})}  # work a subclass did before failing
                 fallback = f"index unavailable: {e}" if isinstance(e, LookupError) else \
                     f"index unavailable: {type(e).__name__}; run rebuild()"
         if status is None:
@@ -589,7 +611,7 @@ class FileMemoryProvider:
                     continue
                 refs.append(ref)
                 tokens += ref.token_estimate
-            status = RetrievalStatus.PARTIAL if dropped else RetrievalStatus.COMPLETE
+            status = RetrievalStatus.PARTIAL if dropped or extra.get("partial") else RetrievalStatus.COMPLETE
             if dropped:
                 notes.append(f"{dropped} candidate(s) dropped by budget")
             notes += self._conflicts({r.source_id: visible[r.source_id] for r in refs})
@@ -606,7 +628,8 @@ class FileMemoryProvider:
             request_id=request.request_id, snapshot_id=request.snapshot_id,
             provider_id=self.provider_id, provider_version=self.provider_version,
             refs=tuple(refs), status=status, required_missing=tuple(missing), trace_ref=trace_ref,
-            metrics={"candidates": len(ranked), "returned": len(refs), "tokens": tokens, "model_calls": 0},
+            metrics={"candidates": len(ranked), "returned": len(refs), "tokens": tokens, "model_calls": 0,
+                     **self._metric_defaults, **extra.get("metrics", {})},
             coverage_notes=tuple(notes), fallback_reason=fallback)
 
     def trace(self, trace_ref: str, grant: AccessGrant) -> dict | None:

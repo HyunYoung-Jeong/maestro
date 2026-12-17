@@ -6,21 +6,29 @@ The runtime is the only grant issuer; grants are short-lived and derived from ro
 `orchestration/memory-policy.yaml` (optional; absent = DEFAULT_POLICY):
 
     schema_version: 1
-    provider: file                 # "file" (FileMemoryProvider) | "fake" (in-memory, tests)
+    provider: file                 # "file" (FileMemoryProvider) | "tree" (HierarchicalMemoryProvider,
+                                   # ADR-0012) | "fake" (in-memory, tests)
+    tree:                          # optional, provider "tree" only; defaults shown
+      beam_width: 3
+      max_depth: 6
+      max_children: 8
+      max_visited: 64
+      fallback: true               # global lexical (File) ranking when the beam finds nothing
     grant_ttl_seconds: 300
     scopes:                        # role -> scopes its grants cover; "default" for other roles
       default: [project]
       claude_lead: [project, research]
     destinations:                  # provider -> destinations (CLI providers) its sources may go to
-      file: [claude, codex]
+      file: [claude, codex]        # "tree" uses the "file" list unless it has its own. After a
+                                   # fallback the requested provider's list ∩ the actual one's applies
     seed:                          # catalog_from_docs policy for the first seed
       scope: [project]
       scope_by_kind: {knowledge: [research]}   # optional per-kind override
       trust: {}                    # optional {kind: trust}; default "observed", never user_decision
 
-Unknown keys are rejected. A provider that cannot be loaded falls back to FileMemoryProvider
-(recorded); if that fails too, memory is "unavailable" and that is recorded as missing evidence,
-never as an empty result.
+Unknown keys (also inside `tree`) are rejected. A provider that cannot be loaded (including bad
+`tree` values) falls back to FileMemoryProvider (recorded); if that fails too, memory is
+"unavailable" and that is recorded as missing evidence, never as an empty result.
 """
 
 from __future__ import annotations
@@ -44,7 +52,7 @@ from . import store
 from .artifacts import canonical_json, migrate, pretty_json, sha256, write_once
 
 POLICY_PATH = Path("orchestration/memory-policy.yaml")
-PROVIDERS = ("file", "fake")
+TREE_KEYS = ("beam_width", "max_depth", "max_children", "max_visited", "fallback", "fallback_on")
 DEFAULT_POLICY = {
     "schema_version": 1,
     "provider": "file",
@@ -103,7 +111,7 @@ def load_policy(root: Path) -> dict:
     except yaml.YAMLError as e:
         _bad(f"not valid YAML: {e}")
     migrate(doc, "memory-policy.yaml", 1)
-    if unknown := sorted(set(doc) - set(DEFAULT_POLICY)):
+    if unknown := sorted(set(doc) - set(DEFAULT_POLICY) - {"tree"}):
         _bad(f"unknown keys {unknown}")
     policy = {**json.loads(json.dumps(DEFAULT_POLICY)), **doc}
     if not isinstance(policy["provider"], str):
@@ -116,6 +124,16 @@ def load_policy(root: Path) -> dict:
             _bad(f"{key} must be a mapping")
         for k, v in policy[key].items():
             _strlist(v, f"{key}.{k}")
+    tree = policy.get("tree", {})
+    if not isinstance(tree, dict) or set(tree) - set(TREE_KEYS):
+        _bad(f"tree must be a mapping of {list(TREE_KEYS)}")
+    for k, v in tree.items():  # ranges beyond >= 0 are the provider's (a bad one falls back to File)
+        if k == "fallback" and not isinstance(v, bool):
+            _bad("tree.fallback must be true or false")
+        if k == "fallback_on" and v not in ("empty", "uncovered"):
+            _bad("tree.fallback_on must be empty or uncovered")
+        if k not in ("fallback", "fallback_on") and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            _bad(f"tree.{k} must be an integer >= 0")
     seed = policy["seed"]
     if not isinstance(seed, dict) or set(seed) - {"scope", "scope_by_kind", "trust"}:
         _bad("seed allows only scope, scope_by_kind, trust")
@@ -128,15 +146,27 @@ def load_policy(root: Path) -> dict:
     return policy
 
 
+def destinations(policy: dict, provider_id: str) -> list:
+    """Destinations sources of `provider_id` may go to. When it is a fallback for the requested
+    provider, also only those the requested provider allows: a fallback never widens them."""
+    d = policy["destinations"]
+
+    def own(pid):
+        return d.get(pid, d.get("file", []) if pid == "tree" else [])
+
+    requested = own(policy["provider"])
+    return [x for x in own(provider_id) if provider_id == policy["provider"] or x in requested]
+
+
 def policy_hash(policy: dict) -> str:
     return sha256(canonical_json(policy))
 
 
-def _seed_records(root: Path, base_sha: str, policy: dict, project_id: str, with_content: bool):
+def _seed_records(root: Path, base_sha: str, policy: dict, project_id: str, with_content: bool,
+                  provider_id: str):
     seed = policy["seed"]
-    pid = policy["provider"] if policy["provider"] in PROVIDERS else "file"
     records = catalog_from_docs(root, base_sha, {
-        "scope": seed["scope"], "allowed_destinations": policy["destinations"].get(pid, []),
+        "scope": seed["scope"], "allowed_destinations": destinations(policy, provider_id),
         "trust": seed.get("trust") or {}, "project_id": project_id})
     for rec in records:
         rec["scope"] = list((seed.get("scope_by_kind") or {}).get(rec["kind"], rec["scope"]))
@@ -155,13 +185,16 @@ def load_provider(root: Path, project_id: str, base_sha: str, policy: dict | Non
     state_dir = root / ".maestro" / "memory"
     try:
         if policy["provider"] == "fake":
-            fixture = {"sources": _seed_records(root, base_sha, policy, project_id, True), "links": []}
+            fixture = {"sources": _seed_records(root, base_sha, policy, project_id, True, "fake"), "links": []}
             provider = FakeMemoryProvider(fixture)
+        elif policy["provider"] == "tree":
+            from semantic_memory.hierarchical_provider import HierarchicalMemoryProvider  # lazy: File needs none
+            provider = HierarchicalMemoryProvider({project_id: root}, state_dir, tree=policy.get("tree"))
         elif policy["provider"] == "file":
             provider = FileMemoryProvider({project_id: root}, state_dir)
         else:
             raise LookupError(f"unknown memory provider {policy['provider']!r}")
-    except (LookupError, OSError, sqlite3.Error, GitSourceError, MemoryProviderError, ValueError) as e:
+    except (ImportError, LookupError, OSError, sqlite3.Error, GitSourceError, MemoryProviderError, ValueError) as e:
         info["fallback_reason"] = f"{policy['provider']}: {type(e).__name__}: {e}"
         try:  # the approved fallback (spec 4.9)
             provider = FileMemoryProvider({project_id: root}, state_dir)
@@ -196,14 +229,15 @@ def ensure_seeded(conn, root: Path, provider, project_id: str, base_sha: str, po
         return row[0]
     if isinstance(provider, FileMemoryProvider):
         try:
-            rev = provider.seed(project_id, base_sha, _seed_records(root, base_sha, policy, project_id, False))
+            rev = provider.seed(project_id, base_sha,
+                                _seed_records(root, base_sha, policy, project_id, False, provider.provider_id))
         except MemoryProviderError as e:
             if "already seeded" not in str(e):
                 raise
             # ponytail: catalog survived but our row did not; revisions after 1 need re-approval
             rev = 1
     else:  # the fake is seeded on construction
-        rev = 1 if _seed_records(root, base_sha, policy, project_id, False) else 0
+        rev = 1 if _seed_records(root, base_sha, policy, project_id, False, provider.provider_id) else 0
     with store.tx(conn):
         conn.execute("INSERT OR IGNORE INTO memory_projects VALUES (?,?,?,?,?)",
                      (project_id, provider.provider_id, rev, base_sha, store.now()))
@@ -268,7 +302,7 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
     if snapshot.get("status") != "ready" or provider is None:
         return {**out, "status": "unavailable", "required_missing": list(required_refs),
                 "fallback_reason": snapshot.get("fallback_reason") or "memory provider unavailable"}
-    if destination not in policy["destinations"].get(snapshot["provider_id"], []):
+    if destination not in destinations(policy, snapshot["provider_id"]):
         return {**out, "status": "denied", "required_missing": list(required_refs),
                 "fallback_reason": f"destination {destination!r} not allowed for this provider"}
     grant = issue_grant(snapshot["project_id"], role, level, destination, policy, job_id=job_id,
@@ -386,7 +420,7 @@ def flush_outbox(conn, root: Path, provider, project_id: str, policy: dict | Non
         grant = issue_grant(project_id, RUNTIME, "L3", "local", policy, job_id=key, actions=("ingest",),
                             scopes=p["scope"], kinds=(p["kind"],))
         try:
-            if provider.provider_id == "file":
+            if provider.provider_id in ("file", "tree"):
                 provider.stage(record, commit)
             else:
                 provider.stage({**record, "content": data.decode("utf-8")})
