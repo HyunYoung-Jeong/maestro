@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-18
 
-- Real Slack transport: `maestro slack serve` (Socket Mode in, Web API out), optional extra `pip install 'maestro-runtime[slack]'`, tokens from the login Keychain or environment (ADR-0011). Verified with a phone round trip on a test workspace.
+- Real Slack transport: `maestro slack serve` (Socket Mode in, Web API out), optional extra `pip install 'maestro-runtime[slack]'`, tokens from the login Keychain or environment (ADR-0011). Verified with a phone round trip on a test workspace; an independent Codex review's 12 findings are fixed.
 - State DB schema v3 (Slack outbox columns and a `failed` state): an existing `.maestro/` state database fails with `schema_outdated` and must be recreated.
+- `maestro-template` v0.2.0 pins this release; its `AGENTS.md` now walks a coding agent through initializing a project, with example request/brief/plan files that a test submits on this runtime.
+- Template `[runtime] extras` (for example `["slack"]`): `./dev/bootstrap` installs and verifies the runtime's optional dependencies.
 
 ## 0.1.1 — 2026-12-18
 

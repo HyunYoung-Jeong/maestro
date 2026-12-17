@@ -52,7 +52,10 @@ def _wheel(directory, files):
     stem = f"{p['name'].replace('-', '_')}-{p['version']}"
     info = f"{stem}.dist-info"
     files[f"{info}/METADATA"] = (f"Metadata-Version: 2.1\\nName: {p['name']}\\nVersion: {p['version']}\\n"
-                                 + "".join(f"Requires-Dist: {d}\\n" for d in p.get("dependencies", []))).encode()
+                                 + "".join(f"Requires-Dist: {d}\\n" for d in p.get("dependencies", []))
+                                 + "".join(f"Provides-Extra: {x}\\n" + "".join(f'Requires-Dist: {d}; extra == "{x}"\\n'
+                                                                            for d in ds)
+                                           for x, ds in p.get("optional-dependencies", {}).items())).encode()
     files[f"{info}/WHEEL"] = b"Wheel-Version: 1.0\\nGenerator: maestro-test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
     name, record = f"{stem}-py3-none-any.whl", []
     with zipfile.ZipFile(Path(directory) / name, "w") as z:
@@ -143,7 +146,7 @@ def deps_dir(tmp_path_factory):
     """Wheels of the runtime's only dependencies, repacked from this interpreter's installed files."""
     from importlib import metadata
     d = tmp_path_factory.mktemp("wheels")
-    for name in ("PyYAML", "fastjsonschema"):
+    for name in ("PyYAML", "fastjsonschema", "slack_sdk"):  # slack_sdk: the [slack] extra
         dist = metadata.distribution(name)
         files = {f.as_posix(): Path(dist.locate_file(f)).read_bytes() for f in dist.files
                  if ".dist-info" not in f.as_posix() and "__pycache__" not in f.parts
@@ -372,3 +375,18 @@ def test_template_examples_submit(tmp_path, monkeypatch, capsys):
     for n in ("brief", "plan"):
         (tmp_path / f"{n}.json").write_text((ex / f"{n}.json").read_text().replace("REPLACE_WITH_RUN_ID", run_id))
     assert flow("submit", run_id, "--brief", tmp_path / "brief.json", "--plan", tmp_path / "plan.json")["state"] == "specified"
+
+
+def test_pin_extras_install_the_optional_dependencies(tmp_path, remote, deps_dir):
+    """[runtime] extras = ["slack"] installs maestro-runtime[slack] (slack_sdk) and bootstrap verifies it;
+    an extra the runtime does not have is a pin error; dropping the extra keeps a working install."""
+    d = derive(tmp_path, "app", remote, deps_dir, "v1")
+    d.config('schemas = {', 'extras = ["slack"]\nschemas = {')
+    d.bootstrap()
+    tool = d.root / ".maestro" / "toolenv" / "bin" / "python"
+    assert run([tool, "-I", "-c", "import slack_sdk"], d.root, check=False).returncode == 0
+    assert "already installed" in d.bootstrap().stderr  # the extra is part of the installed pin
+    d.config('extras = ["slack"]', 'extras = ["nosuch"]')
+    p = d.bootstrap(check=False)
+    assert p.returncode == 5 and "no extra 'nosuch'" in p.stderr, p.stderr
+    assert run([tool, "-I", "-c", "import slack_sdk"], d.root, check=False).returncode == 0  # previous install kept
