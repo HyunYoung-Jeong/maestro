@@ -91,7 +91,7 @@ def git(root, *args):
 
 @pytest.fixture(scope="module")
 def remote(tmp_path_factory):
-    """A runtime repo made from this working tree, with commits v1 (as is) and v2 (version 0.2.0)."""
+    """A runtime repo made from this working tree, with commits v1 (as is) and v2 (version 9.9.9)."""
     src = tmp_path_factory.mktemp("remote") / "maestro"
     listed = run(["git", "ls-files", "-co", "--exclude-standard", "-z"], MAESTRO).stdout.split("\0")
     for rel in filter(None, listed):  # git-ignored files (private specs, .venv) are never copied
@@ -100,7 +100,7 @@ def remote(tmp_path_factory):
             shutil.copy2(MAESTRO / rel, src / rel)
     for sub in PROJECTS:
         pp = src / sub / "pyproject.toml"
-        text, n = re.subn(r'requires = \["setuptools>=61"\]\nbuild-backend = "setuptools.build_meta"',
+        text, n = re.subn(r'requires = \["setuptools[^"]*"\]\nbuild-backend = "setuptools.build_meta"',
                           'requires = []\nbuild-backend = "backend"\nbackend-path = ["_build"]', pp.read_text())
         assert n == 1, pp
         pp.write_text(text)
@@ -112,9 +112,10 @@ def remote(tmp_path_factory):
     run(["git", "commit", "-q", "-m", "v1"], src, env=env)
     v1 = git(src, "rev-parse", "HEAD")
     pp = src / "pyproject.toml"
-    pp.write_text(pp.read_text().replace('version = "0.1.0"', 'version = "0.2.0"', 1))
+    cur = re.search(r'^version = "([^"]+)"$', pp.read_text(), re.M).group(1)  # the runtime's own version
+    pp.write_text(pp.read_text().replace(f'version = "{cur}"', 'version = "9.9.9"', 1))
     run(["git", "commit", "-q", "-am", "v2"], src, env=env)
-    return {"path": src, "url": src.as_uri(), "v1": (v1, "0.1.0"), "v2": (git(src, "rev-parse", "HEAD"), "0.2.0")}
+    return {"path": src, "url": src.as_uri(), "v1": (v1, cur), "v2": (git(src, "rev-parse", "HEAD"), "9.9.9")}
 
 
 def make_wheel(directory: Path, name: str, version: str, files: dict, requires=()) -> Path:
@@ -226,9 +227,17 @@ def test_flow_doctor_without_install_prints_install_command(tmp_path):
     assert "./dev/bootstrap" in p.stderr
 
 
+
+def placeholder_pin(root):
+    """Reset a copied template's pin to the all-zeros placeholder (the real template is pinned)."""
+    cfg = root / "orchestration" / "config.toml"
+    cfg.write_text(re.sub(r'^rev = "[0-9a-f]{40}"', 'rev = "' + "0" * 40 + '"', cfg.read_text(), count=1, flags=re.M))
+
+
 def test_placeholder_pin_is_a_pin_error(tmp_path):
     root = tmp_path / "p"
     shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro"))
+    placeholder_pin(root)
     p = run([root / "dev" / "bootstrap"], root, check=False, env=offline_env(tmp_path))
     assert p.returncode == 5 and "pin error" in p.stderr and "40-hex" in p.stderr
     assert not (root / ".maestro" / "toolenv").exists()

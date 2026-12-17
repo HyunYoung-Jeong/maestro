@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from maestro import install
-from test_p9_template import TEMPLATE, Derived, derive, deps_dir, offline_env, remote, run  # noqa: F401 (fixtures)
+from test_p9_template import TEMPLATE, Derived, derive, deps_dir, offline_env, placeholder_pin, remote, run  # noqa: F401 (fixtures)
 
 needs_template = pytest.mark.skipif(
     not (TEMPLATE / "dev" / "bootstrap").is_file(),
@@ -40,6 +40,7 @@ def site_packages(d: Derived, env="toolenv") -> Path:
 def test_bootstrap_interpreter_ignores_pythonpath_and_the_dev_dir(tmp_path):
     root = tmp_path / "p"
     shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro"))
+    placeholder_pin(root)
     marker = tmp_path / "ran"
     plant = f"import pathlib\npathlib.Path({str(marker)!r}).write_text(__name__)\n"
     pp = tmp_path / "pythonpath"

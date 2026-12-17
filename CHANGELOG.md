@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — 2026-12-18
+
+- Licensed under the MIT License (`LICENSE`); `license = "MIT"` in all three packages (PEP 639, build requirement `setuptools>=77`).
+- No functional changes from 0.1.0. `maestro-template` v0.1.1 pins this release and carries the same license.
+
 ## 0.1.0 — 2026-12-18
 
 First tagged release of the Maestro runtime (`maestro-runtime`, `maestro-memory-interface`, `maestro-semantic-memory`, all 0.1.0). Pre-alpha: interfaces and state may change, and there is no state migration yet (an older `.maestro/` state database fails with `schema_outdated` and must be recreated). New projects start from [maestro-template](https://github.com/HyunYoung-Jeong/maestro-template), which pins this release.

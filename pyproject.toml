@@ -1,12 +1,13 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestro-runtime"
-version = "0.1.0"
+version = "0.1.1"
 description = "Maestro multi-LLM orchestration runtime"
 requires-python = ">=3.11"
+license = "MIT"
 # The two memory packages live in this repo (packages/); install them from there for now:
 #   pip install -e . -e packages/memory-interface -e packages/semantic-memory
 dependencies = ["PyYAML", "fastjsonschema", "maestro-memory-interface", "maestro-semantic-memory"]
