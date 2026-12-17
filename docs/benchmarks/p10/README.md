@@ -28,4 +28,6 @@ Reproduce (about 15 min for all three on an M-series Mac):
 - Caveats: the synthetic queries contain a unique key term of their target, which favours lexical search;
   the tree's splits are alphabetical, not semantic (ADR-0012 amendment); group A (whole corpus) fits the
   budget only on the fixture.
+- The status counts in the three summaries predate ADR-0012 T13 (more results are now `partial`); recall,
+  precision, safety and cost are unaffected.
 - Decision: the File provider stays the default. `provider: tree` is available for experiments.
