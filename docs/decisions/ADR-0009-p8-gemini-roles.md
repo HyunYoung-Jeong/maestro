@@ -35,3 +35,20 @@
 
 ## Process
 Codex reviewed P8 twice: 36 findings, then a check of those fixes (16 partial, 1 unfixed, 15 new). All are fixed with regression tests except the accepted semantic gap above and the ADR-0008 default-allow sandbox.
+
+## Amendment (2026-12-17): final review round
+A third Codex check found no high-severity issues; its edge cases are fixed with regression tests in `tests/test_p8_final_fixes.py`:
+- Drafts: Unicode digits and numerals are refused, text is NFKC-normalised, the whole minus/hyphen class counts as a sign, and the fully rendered text gets the link and path check too.
+- Markdown sections: a fence closes only on a bare fence line; multi-line setext titles count; ATX headings are parsed in linear time.
+- A question's task scope follows only delegations under the current plan; unrecorded workers are refused.
+- The secret scan also reads the fully escape-decoded text. Inherited timeouts must be finite.
+- A job's call timeout is frozen on its claim row and its lease derives from it (state schema version 2).
+- A failure before any model call rolls the job claim back, so it never blocks completion.
+- The classifier's recommendation follows the runtime option renumbering, or is dropped. Parking does not depend on the review policy. Repeated approvals re-bind each fallback on its own and record skipped ones.
+- The adapter-independence check uses only the latest review per reviewer.
+
+**Accepted limits:**
+- A placeholder's runtime label can still sit in a misleading sentence; a person reads the rendered report.
+- Literal dates and versions in drafts are refused by design; use the runtime placeholders.
+- No state migration before alpha; older `.maestro` state fails with `schema_outdated` and must be recreated.
+- A blocking document review that lands after the run reached `done` is recorded and turns the gate `failed`, but the run stays `done` (terminal states never reopen). Making completion wait for in-flight reviews is deferred.

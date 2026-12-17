@@ -1,10 +1,10 @@
-# Handoff — bootstrap (P7 done → P8)
+# Handoff — bootstrap (P8 done → P9)
 
 - Task: Maestro MVP after the approved P5–P9 re-plan (IMPLEMENTATION_PLAN §7).
-- Done: P0–P4 (fake), P5 (real): `effort_map`, real-call cap, runtime commit with scope check, `flow doctor`, `flow demo --real`. Modes A and B completed on real CLIs (ADR-0006). P6 (fake): question box, fake Slack bridge, reports, `watch`, `cancel`, `start` (ADR-0007). P7 (fake, isolation real): mode C, risk-based multi-phase blind review, OS-level reviewer isolation (ADR-0008).
-- Verified: `docs/TEST_RESULTS.md` — 532 tests on Python 3.12 and 3.14; real A/B runs `done`; Codex reviews after P3, P4 and P5, all accepted findings fixed with regression tests.
-- Not verified: real Slack transport (stub), iTerm2 `-CC` GUI, a scheduler that calls `reporting.tick`, Gemini roles (agy is now 1.5.32, measured on 1.5.31), mode C, Slack, iTerm2. Codex never reports cost or the model actually used.
-- Open: real calls used 45; the human relaxed the budget (ADR-0001 amendment); ADR-0008 trade-off on worker attribution ties; provisional items in ADR-0003/0004/0005 await confirmation. The P5 real-call budget (~20) is used up; P8/P9 need their own approval. Maestro working dirs must not be under `~/.claude/` when Claude leads.
-- Lessons: `grep` in this shell is a wrapper (use `/usr/bin/grep`); run long jobs as tracked background tasks; zsh aborts a `&&` chain on an unmatched glob.
+- Done: P0–P4 (fake), P5 (real): adapters, `flow doctor`, `flow demo --real` A/B (ADR-0006). P6 (fake): question box, fake Slack, reports, `watch`, `cancel`, `start` (ADR-0007). P7 (fake, isolation real): mode C, risk-based blind review, reviewer `sandbox-exec` isolation (ADR-0008). P8 (real): Neon/Carbon/Hydrogen via agy, placeholder drafts, quote-checked document routes, the two-reviewer document gate, bound fallbacks (ADR-0009).
+- Verified: `docs/TEST_RESULTS.md` — 673 tests on Python 3.12 and 3.14; every `scripts/step0/probe_p8.py` step passed on real CLIs; three Codex reviews of P8, all findings fixed or accepted.
+- Not verified: real Slack transport, iTerm2 `-CC` GUI, a scheduler that calls `reporting.tick`, a real mode C run, Gemini roles above effort low. Codex and agy never report cost; agy never reports the model it used.
+- Open: real calls used 113 under the relaxed budget (ADR-0001 amendment). agy is flaky (sign-in lapse, model list failing to load, a 5 min timeout); retries recovered each time. State DBs now carry a schema version and older `.maestro` state must be recreated. The test suite hung twice in long sessions (cause unknown; run with `-o faulthandler_timeout=120`).
+- Lessons: `grep` in this shell is a wrapper (use `/usr/bin/grep`); run long jobs as tracked background tasks; zsh aborts a `&&` chain on an unmatched glob; Maestro working dirs must not be under `~/.claude/` when Claude leads.
 
-**Next action:** With the human's go-ahead, start P8 (Gemini roles Neon/Carbon/Hydrogen via agy, ~10 real calls; probe agy 1.5.32 first, including reviewer isolation) per IMPLEMENTATION_PLAN §7.2.
+**Next action:** With the human's approval to create the public `maestro-template` repo, start P9 (template extraction and evaluation, including a real mode C run) per IMPLEMENTATION_PLAN §7.2.

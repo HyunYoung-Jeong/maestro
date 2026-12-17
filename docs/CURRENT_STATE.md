@@ -1,6 +1,6 @@
 # Current State
 
-_Derived summary. Last updated 2026-12-16._
+_Derived summary. Last updated 2026-12-17._
 
 | Phase | Status |
 |---|---|
@@ -12,9 +12,9 @@ _Derived summary. Last updated 2026-12-16._
 | P5 real adapters + doctor | **done (real)**: A and B finish on real Claude/Codex CLIs; 285 tests; ADR-0006 |
 | P6 HITL (question box, fake Slack, terminal) | **done (fake)**: 362 tests; ADR-0007; Codex review (30 findings) fixed |
 | P7 mode C + risk-based review + reviewer OS isolation | **done (fake; isolation real)**: 532 tests; ADR-0008; 4 Codex reviews, all findings fixed or accepted |
-| P8 Gemini roles | **next** (~10 real calls planned) |
-| P7–P9 | approved order; P8/P9 real-call budgets need separate approval |
+| P8 Gemini roles (Neon, Carbon, Hydrogen via agy) | **done (real)**: every probe step passed on real agy/Claude/Codex; 673 tests; ADR-0009; 3 Codex reviews, all findings fixed or accepted |
+| P9 maestro-template + evaluation | **next**: creating the public `maestro-template` repo needs approval |
 
-**Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** none (needs approval).
+**Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; P8 commits not pushed yet).
 
-**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon at high effort, network denial as a sandbox property, Slack.
+**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, a real mode C run, network denial as a sandbox property, Slack.
