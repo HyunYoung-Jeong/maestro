@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 — 2026-12-18
+
+First tagged release of the Maestro runtime (`maestro-runtime`, `maestro-memory-interface`, `maestro-semantic-memory`, all 0.1.0). Pre-alpha: interfaces and state may change, and there is no state migration yet (an older `.maestro/` state database fails with `schema_outdated` and must be recreated). New projects start from [maestro-template](https://github.com/HyunYoung-Jeong/maestro-template), which pins this release.
+
+Every capability is labelled **real** (verified with the installed CLI or service), **fake** (fake adapter or fixture) or **unverified**; see `docs/MVP_ACCEPTANCE.md` and `docs/TEST_RESULTS.md`.
+
+### Runtime
+- Run state machine, frozen artifacts with hashes, write-once decisions committed by the runtime, brief v2 / plan v3 schemas (ADR-0003).
+- Review loop with independent review slots; modes A (Claude lead, Codex review) and B (Codex lead, Claude review) — **real** (ADR-0005, ADR-0006).
+- Mode C: parallel tasks in their own worktrees, `flow ready`, integration branch, cross review, worker scope checks, risk-based review policy, dual-perspective and two-pass blind review — **real** run of mode C; the policy features are **fake** (ADR-0008).
+- Reviewer OS isolation with `sandbox-exec` on macOS — **real** canary probes (ADR-0008).
+- Question box, decisions with exactly-once resume, reports, `watch`, `cancel`, `start` (tmux), fake Slack bridge — **fake**; real Slack is **unverified** (ADR-0007).
+- Gemini specialists via `agy`: Neon (question classification, report drafts), Carbon (advice, documents behind a Claude + Codex review gate), Hydrogen (operations, fallback) — **real** at effort `low` (ADR-0009).
+- `flow drive`: headless A/B/C runs, one drive per run, no repeated provider calls; `metrics.json` at terminal states with unmeasured values `null` plus a reason (ADR-0010).
+- `flow doctor`: CLI versions, capabilities, models, sandbox, install origin and pin checks; `--auth` checks the agy sign-in.
+
+### Memory
+- Provider API v1 and its contract suite; `FileMemoryProvider` with SQLite FTS5 (trigram + unicode61) including Korean search — **fake** with real SQLite (ADR-0004).
+
+### Install
+- Pinned install for derived projects through the template's `dev/bootstrap` (pin, `--dev`, `--release`), with verification, atomic switching, error classes and credential redaction — **real** install, upgrade and rollback from GitHub (ADR-0010).
+
+### Known gaps
+Real Slack round trip, iTerm2 `-CC` GUI, a scheduler for periodic reports, Gemini roles above effort `low`, model comparisons with repeated samples, Korean manuscript quality, and the memory extension (P10). Codex and agy report no cost; agy reports no observed model.
