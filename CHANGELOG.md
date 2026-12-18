@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `maestro start --run` on an existing session now adds a window for that run (named by its run id) and switches to it, instead of re-attaching panes that followed the previous run. Earlier windows, and a `drive` running in them, are left alone (ADR-0013 amendment).
+
 ## 0.3.0 — 2026-12-18
 
 - Live panes: `maestro tail RUN --adapter claude|codex` follows a provider's model calls in a run as they happen, and `maestro start --run RUN` shows Claude and Codex side by side (ADR-0013). Claude calls now use `--output-format stream-json --verbose`.
