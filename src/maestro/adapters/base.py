@@ -174,7 +174,7 @@ def run_cli(res: InvocationResult, name: str, args: list[str], prompt: str, prom
     argv = [*(wrap or []), exe, *args]
     res.argv = list(argv)
     (out / "prompt.txt").write_text(prompt, "utf-8")
-    (out / "adapter").write_text(name, "utf-8")  # lets `maestro tail` pick this provider's attempts
+    (out / "adapter").write_text(res.adapter, "utf-8")  # lets `maestro tail` pick this provider's attempts
     res.argv[prompt_index + 1 + len(wrap or [])] = f"<prompt: {out / 'prompt.txt'}>"
     res.env_keys = sorted(env)
     res.stdout_path, res.stderr_path = str(out / "stdout"), str(out / "stderr")

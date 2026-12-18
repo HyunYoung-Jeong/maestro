@@ -58,7 +58,7 @@ def attempt(run_dir, rel, adapter, stdout, mtime):
     (d / "prompt.txt").write_text("p")
     (d / "adapter").write_text(adapter)
     (d / "stdout").write_text(stdout)
-    os.utime(d / "prompt.txt", (mtime, mtime))
+    os.utime(d / "adapter", (mtime, mtime))
     return d
 
 
@@ -91,3 +91,56 @@ def test_follow_waits_for_a_running_attempt_then_stops_with_the_run(tmp_path):
 
     live.follow(run, "codex", finished, out=lines.append, poll_s=0)
     assert lines[-1] == "  done (812 output tokens)" and sum(l.startswith("──") for l in lines) == 1
+
+
+# --- regressions from the Codex review of this branch ---
+
+def test_only_the_last_stream_line_can_make_a_claude_call_succeed():
+    ok = json.loads(CLAUDE.splitlines()[-1])
+    res = new_result("claude", {}, "j", "A-3", Path("."))
+    assert claude_adapter._envelope(res, CLAUDE + '{"type": "result", "subtype": "err') is None and res.failure
+    sep = {**ok, "result": "line\u2028separator"}  # U+2028 inside a JSON string is not a line break
+    res = new_result("claude", {}, "j", "A-4", Path("."))
+    stream = CLAUDE.rsplit("\n", 2)[0] + "\n" + json.dumps(sep, ensure_ascii=False) + "\n"
+    assert claude_adapter._envelope(res, stream)["result"] == "line\u2028separator" and not res.failure
+
+
+def test_concurrent_attempts_lose_no_output(tmp_path):
+    run = tmp_path / "r-1"
+    a = attempt(run, "lead/T-1/attempts/A-1", "claude", J({"type": "system", "subtype": "init", "model": "m"}), 1)
+    b = attempt(run, "lead/T-2/attempts/A-2", "claude", "", 2)
+    polls, lines = [], []
+
+    def finished():
+        polls.append(1)
+        if len(polls) == 2:  # the older attempt finishes after the newer one started
+            with open(a / "stdout", "a") as f:
+                f.write(J({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1}))
+            with open(b / "stdout", "a") as f:
+                f.write(J({"type": "system", "subtype": "init", "model": "n"}))
+        return len(polls) >= 3
+
+    live.follow(run, "claude", finished, out=lines.append, poll_s=0)
+    assert "  done (1 turns)" in lines and "  session started (n)" in lines
+    assert lines.count("── claude · lead T-1 · A-1 ──") == 2  # switched back to show A-1's result
+
+
+def test_missing_files_and_odd_shapes_do_not_crash_the_pane(tmp_path):
+    run = tmp_path / "r-1"
+    d = attempt(run, "lead/T-1/attempts/A-1", "codex", "", 1)
+    (d / "stdout").unlink()
+    (run / "lead/T-1/attempts/A-2").mkdir(parents=True)
+    (run / "lead/T-1/attempts/A-2/stdout").write_text("x\n")  # no adapter marker: not this provider's
+    lines = []
+    live.follow(run, "codex", lambda: True, out=lines.append, once=True)
+    assert lines == ["── codex · lead T-1 · A-1 ──"]
+    assert live.render("claude", '{"type": "assistant", "message": "partial"}') == ['{"type": "assistant", "message": "partial"}']
+    assert live.render("codex", '{"type": "item.completed", "item": {"type": "agent_message", "text": null}}')
+
+
+def test_attempts_are_marked_with_the_adapter_name_not_the_executable(tmp_path):
+    from maestro.adapters import base
+    res = new_result("antigravity", {}, "j", "A-1", tmp_path)
+    base.run_cli(res, "python3", ["-c", "print(1)", "PROMPT"], "PROMPT", 2, tmp_path, {}, 30, tmp_path)
+    assert (tmp_path / "A-1" / "adapter").read_text() == "antigravity"
+    assert live.attempts(tmp_path, "antigravity") == []  # not under attempts/: only the marker matters here

@@ -52,17 +52,19 @@ def _parse(res: InvocationResult, stdout: str | None):
 
 
 def _result_event(stdout: str):
-    """The result object: the whole stdout (json mode) or the last `type: result` line (stream-json)."""
+    """The result object: the whole stdout (json mode), else the LAST non-empty line (stream-json).
+    Only that line counts: an earlier result followed by anything else is not a success. Events are
+    split on "\n" only (U+2028 inside a JSON string is not a line break)."""
+    if not stdout.strip():
+        return None
     try:
-        return json.loads(stdout) if stdout.strip() else None
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        pass
+    last = [line for line in stdout.split("\n") if line.strip()][-1]
+    try:
+        return json.loads(last)
     except json.JSONDecodeError as e:
-        for line in reversed(stdout.splitlines()):
-            try:
-                doc = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(doc, dict) and doc.get("type") == "result":
-                return doc
         return e
 
 

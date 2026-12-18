@@ -72,21 +72,37 @@ FORMATTERS = {"claude": _claude, "codex": _codex}
 
 
 def render(adapter: str, line: str) -> list[str]:
-    """One stdout line -> display lines (secrets redacted). Non-JSON lines are shown as they are."""
+    """One stdout line -> display lines (secrets redacted). Non-JSON lines, and events whose shape the
+    formatter does not expect, are shown as they are."""
     try:
         ev = json.loads(line)
     except json.JSONDecodeError:
         return [redact(_short(line))] if line.strip() else []
     fmt = FORMATTERS.get(adapter)
-    lines = fmt(ev) if fmt and isinstance(ev, dict) else [_short(line)]
+    try:
+        lines = fmt(ev) if fmt and isinstance(ev, dict) else [_short(line)]
+    except (AttributeError, TypeError, ValueError):
+        lines = [_short(line)]
     return [redact(x) for x in lines]
 
 
+def _started(d: Path) -> float | None:
+    try:
+        return (d / "adapter").stat().st_mtime
+    except OSError:
+        return None
+
+
 def attempts(run_dir: Path, adapter: str) -> list[Path]:
-    """This adapter's attempt dirs in the run, oldest first."""
-    found = [a.parent for a in run_dir.glob("**/attempts/*/adapter")
-             if a.read_text("utf-8").strip() == adapter]
-    return sorted(found, key=lambda d: (d / "prompt.txt").stat().st_mtime)
+    """This adapter's attempt dirs in the run, oldest first (files may vanish while we look)."""
+    found = []
+    for marker in run_dir.glob("**/attempts/*/adapter"):
+        try:
+            if marker.read_text("utf-8").strip() == adapter and (t := _started(marker.parent)) is not None:
+                found.append((t, str(marker.parent), marker.parent))
+        except OSError:
+            continue
+    return [d for _, _, d in sorted(found)]
 
 
 def label(run_dir: Path, attempt: Path) -> str:
@@ -98,37 +114,39 @@ def label(run_dir: Path, attempt: Path) -> str:
 
 
 def follow(run_dir: Path, adapter: str, finished, out=print, poll_s: float = 0.5, once: bool = False) -> None:
-    """Print every event of this adapter's attempts in order; keep following until `finished()` and
-    everything written is shown. `once`: show what exists now and return."""
-    done: set[Path] = set()
-    current, pos, buf = None, 0, b""
+    """Print every event of this adapter's attempts; keep following until `finished()` and everything
+    written is shown. Each attempt keeps its own read position, so concurrent attempts lose nothing;
+    a header marks each switch between attempts. `once`: show what exists now and return."""
+    pos: dict[Path, int] = {}
+    buf: dict[Path, bytes] = {}
+    shown = None
+
+    def emit(attempt: Path, lines: list[str]) -> None:
+        nonlocal shown
+        if attempt != shown:
+            out(f"── {adapter} · {label(run_dir, attempt)} · {attempt.name} ──")
+            shown = attempt
+        for text in lines:
+            out("  " + text)
+
     while True:
         stop = once or finished()  # read before the files, so nothing written before the end is lost
         for attempt in attempts(run_dir, adapter):
-            if attempt in done:
-                continue
-            if attempt != current:
-                current, pos, buf = attempt, 0, b""
-                out(f"── {adapter} · {label(run_dir, attempt)} · {attempt.name} ──")
-            stdout = attempt / "stdout"
-            if stdout.exists():
-                with open(stdout, "rb") as f:
-                    f.seek(pos)
+            new = attempt not in pos
+            try:
+                with open(attempt / "stdout", "rb") as f:
+                    f.seek(pos.get(attempt, 0))
                     chunk = f.read()
-                pos += len(chunk)
-                *complete, buf = (buf + chunk).split(b"\n")
-                for raw in complete:
-                    for text in render(adapter, raw.decode("utf-8", errors="replace")):
-                        out("  " + text)
-            newer = attempts(run_dir, adapter)
-            if newer[-1] != attempt or stop:  # a later attempt exists: this one is finished
-                if buf.strip():
-                    for text in render(adapter, buf.decode("utf-8", errors="replace")):
-                        out("  " + text)
-                done.add(attempt)
-                current, pos, buf = None, 0, b""
-            else:
-                break  # still running: wait for more output
+            except OSError:  # not created yet, or removed
+                chunk = b""
+            pos[attempt] = pos.get(attempt, 0) + len(chunk)
+            *complete, buf[attempt] = (buf.get(attempt, b"") + chunk).split(b"\n")
+            lines = [t for raw in complete for t in render(adapter, raw.decode("utf-8", errors="replace"))]
+            if stop and buf[attempt].strip():  # the run is over: an unfinished last line is shown too
+                lines += render(adapter, buf[attempt].decode("utf-8", errors="replace"))
+                buf[attempt] = b""
+            if lines or new:  # a new attempt gets its header as soon as it starts
+                emit(attempt, lines)
         if stop:
             return
         time.sleep(poll_s)
