@@ -20,5 +20,5 @@ The Maestro runtime (`src/maestro/`, planned) and its memory packages (`packages
 8. Before you end a work session, update `docs/CURRENT_STATE.md` and write or refresh a handoff in `docs/handoffs/` that ends with **one next action**.
 9. Keep the scope small: stdlib first, and add no new dependency without a reason recorded in an ADR.
 
-## Layout (planned)
-`src/maestro/` runtime · `packages/memory-interface/` provider API v1 · `packages/semantic-memory/` File/Tree providers · `scripts/step0/` CLI capability probes · `tests/`
+## Layout
+`src/maestro/` runtime · `packages/memory-interface/` provider API v1 · `packages/semantic-memory/` File/Tree providers · `scripts/step0/` CLI capability probes · `scripts/p9/` template/release checks · `scripts/p10/` memory benchmark · `tests/`

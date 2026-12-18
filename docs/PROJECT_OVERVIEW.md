@@ -21,4 +21,4 @@ Model names are initial preferences, not guarantees. Each one is verified agains
 MVP: A `claude_lead`, B `codex_lead`, C `parallel`. Later: D `independent`, E `competitive`.
 
 ## Memory
-The authoritative memory is the Git-tracked docs, decisions and handoffs, plus the runtime's evidence and events. The memory engine only provides a rebuildable index behind `MemoryProvider` API v1. It ships first as a File provider (M0/M1) and then as a Hierarchical provider (M2). Graph (M3), adaptive evolution (M4) and SABER (M6) come later.
+The authoritative memory is the Git-tracked docs, decisions and handoffs, plus the runtime's evidence and events. The memory engine only provides a rebuildable index behind `MemoryProvider` API v1. The File provider (M0/M1) is the default. A Hierarchical provider (M2) exists as an opt-in experiment (`provider: tree`): it passes the same contract, but on the P10 benchmark it did not beat File ([benchmarks/p10](benchmarks/p10/README.md)). Graph (M3), adaptive evolution (M4) and SABER (M6) come later.
