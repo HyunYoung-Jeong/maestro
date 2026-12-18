@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maestro-memory-interface"
-version = "0.2.0"
+version = "0.3.0"
 description = "Memory Provider API v1: types, protocol, errors, fake provider and a reusable contract suite"
 requires-python = ">=3.11"
 license = "MIT"
