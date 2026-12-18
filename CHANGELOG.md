@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 — 2026-12-19
 
 - `maestro start --run` on an existing session now adds a window for that run (named by its run id) and switches to it, instead of re-attaching panes that followed the previous run. Earlier windows, and a `drive` running in them, are left alone (ADR-0013 amendment).
 
