@@ -11,4 +11,6 @@
 
 - Released v0.3.0 (898d460): live panes + opt-in tree memory; `maestro-template` v0.3.0 (c3797f4) pins it. GitHub pre-release pages exist for both.
 
-**Next action:** The human runs stages 1–3 of the new-project test on a fresh template copy (setup by a coding agent, a real claude_lead run, a real codex_lead run) with `./dev/start --run` to watch; review their status and metrics with them.
+- The human's new-project test (stages 1–3) passed; its gaps are documented in the template. Released v0.3.1 (e867cfd): `start --run` gives each run its own tmux window; `maestro-template` v0.3.1 (001059a) pins it.
+
+**Next action:** Ask the human what to work on next: for example a stage with a brief that makes the reviewer find something (exercising the fix loop), `parallel` mode with both panes busy, or Slack questions during a real run.
