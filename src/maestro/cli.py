@@ -546,6 +546,10 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("run_id")
     s.add_argument("--once", action="store_true")
     s.add_argument("--from-seq", type=int, default=0)
+    s = sub.add_parser("tail", help="follow one provider's model calls in a run, live")
+    s.add_argument("run_id")
+    s.add_argument("--adapter", required=True, choices=("claude", "codex", "antigravity"))
+    s.add_argument("--once", action="store_true")
     s = sub.add_parser("start")
     s.add_argument("--run")
     s.add_argument("--dry-run", action="store_true")
@@ -586,6 +590,14 @@ def main(argv: list[str] | None = None) -> int:
             return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
         elif args.cmd == "watch":
             return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
+        elif args.cmd == "tail":
+            from .live import follow
+            p = Project(Path.cwd())
+            p.run(args.run_id)  # unknown run -> error
+            follow(reviews._run_dir(p.root, args.run_id), args.adapter,
+                   lambda: p.run(args.run_id)["state"] in TERMINAL, out=lambda s: print(s, flush=True),
+                   once=args.once)
+            return 0
         elif args.cmd == "start":
             from .terminal import start
             out = start(ctx.project_root(Path.cwd()), args.run, args.socket, args.dry_run,

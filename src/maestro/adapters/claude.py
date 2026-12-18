@@ -12,7 +12,9 @@ from .base import Budget, InvocationResult, Refusal, check_payload, new_result, 
 
 NAME = "claude"
 EFFORT_FLAGS = base.EFFORT_FLAGS[NAME]
-BASE = ["-p", "--output-format", "json"]
+# stream-json (requires --verbose with -p; ADR-0013): one event per line as the session works, so a
+# terminal pane can follow the attempt's stdout live; the last line is the same result object as json
+BASE = ["-p", "--output-format", "stream-json", "--verbose"]
 # Reviewer isolation (ADR-0002 matrix rows "Global user instructions blocked", "Read-only reviewer").
 REVIEW_ISO = ["--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
               "--disallowedTools", "Edit,Write,Bash,WebFetch,WebSearch", "--permission-mode", "dontAsk",
@@ -49,11 +51,23 @@ def _parse(res: InvocationResult, stdout: str | None):
         return None
 
 
-def _envelope(res: InvocationResult, stdout: str):
+def _result_event(stdout: str):
+    """The result object: the whole stdout (json mode) or the last `type: result` line (stream-json)."""
     try:
-        doc = json.loads(stdout) if stdout.strip() else None
+        return json.loads(stdout) if stdout.strip() else None
     except json.JSONDecodeError as e:
-        doc = e
+        for line in reversed(stdout.splitlines()):
+            try:
+                doc = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(doc, dict) and doc.get("type") == "result":
+                return doc
+        return e
+
+
+def _envelope(res: InvocationResult, stdout: str):
+    doc = _result_event(stdout)
     if not isinstance(doc, dict):
         if not res.failure:
             res.fail(*(("missing_result", "empty stdout") if doc is None

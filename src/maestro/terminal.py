@@ -1,5 +1,5 @@
 """`maestro start` (spec 5): one tmux session per repository with four areas
-(lead A, lead B, watch, status/questions). Re-running only attaches; opening or re-attaching
+(claude and codex calls followed live with `tail`, watch, status/questions). Re-running only attaches; opening or re-attaching
 never starts a model or worker. iTerm2 enters it with `tmux -CC attach -t <name>`.
 
 Only tmux options checked against `man tmux` of the installed 3.8a are used: -L, has-session -t,
@@ -41,8 +41,12 @@ def _panes(run_id: str | None) -> list[str]:
     watch = f"{f} watch {r}" if run_id else "echo " + shlex.quote(f"watch: {FLOW} watch RUN_ID")
     status = f"{f} status {r} && {f} questions {r}" if run_id else \
         "echo " + shlex.quote(f"status: {FLOW} status RUN_ID; {FLOW} questions RUN_ID")
-    return ["echo 'lead A: start the lead session here'", "echo 'lead B: start the lead session here'",
-            watch, status]
+    if not run_id:
+        return ["echo " + shlex.quote(f"claude: {FLOW} tail RUN_ID --adapter claude"),
+                "echo " + shlex.quote(f"codex: {FLOW} tail RUN_ID --adapter codex"), watch, status]
+    # opening the session never starts a call: the run is driven by `drive`, these panes only follow it
+    return [f"{f} tail {r} --adapter claude", f"{f} tail {r} --adapter codex", watch,
+            f"{status} && echo " + shlex.quote(f"drive it: {FLOW} drive {run_id}")]
 
 
 def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_run: bool = False,
