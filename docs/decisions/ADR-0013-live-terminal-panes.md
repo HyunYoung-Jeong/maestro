@@ -33,3 +33,14 @@ carries the isolation, scope and budget checks.
 - Not covered: Gemini (agy) output is shown as raw lines; interactive controllers stay unverified.
 - A demo repository under `~/.claude/` makes Claude Code refuse every edit as a sensitive path: run
   real tests from a normal folder.
+
+## Amendment (2026-12-18): one window per run
+`start --run` on an existing session used to re-attach panes that still followed the previous run.
+Killing and recreating the session would also kill a `drive` running in it, so each run now gets its
+own window, named by its run id (`main` without one): `start --run NEW` adds NEW's window with the four
+panes and selects it; earlier windows and their processes are left alone; starting an existing run's
+window again only selects it. Run from inside tmux, `start` does not attach (the window switch is
+enough). Added tmux 3.8a commands, checked against `man tmux`: `new-session -n`, `new-window -d -t
+<session>: -n -P -F` (an empty window part takes the next free index), `list-windows -t -F
+'#{window_name}'`, and `select-window -t <session>:=<name>` (exact name match). A name given at
+creation turns off automatic renaming for that window. Real: a test on a private tmux socket.
