@@ -7,7 +7,7 @@
 - Open: real calls used 127 under the relaxed budget (ADR-0001 amendment). The template pin must be bumped (`scripts/p9/set_pin.py`) after each runtime release. Released: `maestro` v0.1.0 (295c987) and v0.1.1 (03cbf2a, MIT license); `maestro-template` v0.1.1 pins v0.1.1. GitHub Release pages exist for all three tags (marked pre-release). Evaluation projects live locally in `~/Developer/personal/maestro-eval/` (not on GitHub).
 - Lessons: `grep` is a wrapper (use `/usr/bin/grep`); run long jobs under `caffeinate -i` as tracked background tasks; never type a SHA from memory, use `git rev-parse`; Maestro working dirs must not be under `~/.claude/` when Claude leads.
 
-- Live panes (branch `feat/live-panes`, ADR-0013): `maestro tail` follows each provider's calls; `start --run` shows them side by side; Claude uses stream-json. Real-call total 135.
+- Live panes (branch `feat/live-panes`, ADR-0013): `maestro tail` follows each provider's calls; `start --run` shows them side by side; Claude uses stream-json. Real-call total 139.
 
 - Released v0.3.0 (898d460): live panes + opt-in tree memory; `maestro-template` v0.3.0 (c3797f4) pins it. GitHub pre-release pages exist for both.
 
