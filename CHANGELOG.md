@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Live panes: `maestro tail RUN --adapter claude|codex` follows a provider's model calls in a run as they happen, and `maestro start --run RUN` shows Claude and Codex side by side (ADR-0013). Claude calls now use `--output-format stream-json --verbose`.
 - Memory M2: `HierarchicalMemoryProvider` (`provider: tree` in `memory-policy.yaml`, optional `tree:` settings), passing the same API v1 contract as the File provider (ADR-0012). The File provider stays the default: on the P10 benchmark the tree did not beat it.
 - Memory M5: comparison harness `scripts/p10/memory_bench.py` (whole corpus / File / Tree on a labelled fixture and synthetic 100–10000 corpora); results in `docs/benchmarks/p10/`.
 - File provider: metadata `source_id`, `kind`, `title` and `locator` must be strings.

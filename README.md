@@ -26,6 +26,9 @@ python3.12 -m venv .venv
 
 The demo creates a small example repo in a temp dir, runs implement → review (finds a planted bug) → fix → re-review → done, and prints a JSON summary. `maestro demo --real` does the same on the real CLIs and makes paid calls.
 
+## Watch the agents work
+`./dev/flow start --run <run_id>` opens a tmux session with four panes: Claude's and Codex's calls streamed live (`./dev/flow tail <run_id> --adapter claude|codex`), the run's events, and its status and questions. Opening it never starts anything; run `./dev/flow drive <run_id>` to drive the run.
+
 ## Slack (optional)
 `pip install 'maestro-runtime[slack]'` (or `extras = ["slack"]` in the template's `[runtime]` pin), then run `maestro slack serve` next to a run. It uses Socket Mode, reads its tokens from the macOS Keychain, and only accepts answers from the approver and DM you configure.
 

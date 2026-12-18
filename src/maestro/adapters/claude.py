@@ -12,7 +12,9 @@ from .base import Budget, InvocationResult, Refusal, check_payload, new_result, 
 
 NAME = "claude"
 EFFORT_FLAGS = base.EFFORT_FLAGS[NAME]
-BASE = ["-p", "--output-format", "json"]
+# stream-json (requires --verbose with -p; ADR-0013): one event per line as the session works, so a
+# terminal pane can follow the attempt's stdout live; the last line is the same result object as json
+BASE = ["-p", "--output-format", "stream-json", "--verbose"]
 # Reviewer isolation (ADR-0002 matrix rows "Global user instructions blocked", "Read-only reviewer").
 REVIEW_ISO = ["--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
               "--disallowedTools", "Edit,Write,Bash,WebFetch,WebSearch", "--permission-mode", "dontAsk",
@@ -49,11 +51,25 @@ def _parse(res: InvocationResult, stdout: str | None):
         return None
 
 
-def _envelope(res: InvocationResult, stdout: str):
+def _result_event(stdout: str):
+    """The result object: the whole stdout (json mode), else the LAST non-empty line (stream-json).
+    Only that line counts: an earlier result followed by anything else is not a success. Events are
+    split on "\n" only (U+2028 inside a JSON string is not a line break)."""
+    if not stdout.strip():
+        return None
     try:
-        doc = json.loads(stdout) if stdout.strip() else None
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        pass
+    last = [line for line in stdout.split("\n") if line.strip()][-1]
+    try:
+        return json.loads(last)
     except json.JSONDecodeError as e:
-        doc = e
+        return e
+
+
+def _envelope(res: InvocationResult, stdout: str):
+    doc = _result_event(stdout)
     if not isinstance(doc, dict):
         if not res.failure:
             res.fail(*(("missing_result", "empty stdout") if doc is None
