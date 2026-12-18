@@ -49,7 +49,47 @@ def findings():
     return [FINDING] if os.environ.get("STUB_MODE") == "always_find" or "if not xs" not in text else []
 
 
-if name == "claude":
+def tui():
+    """The interactive app (ADR-0014): one turn per message, the first from argv, the rest typed into
+    the pane. Each turn reads the prompt file the message names, does the lead's work, then signals
+    the way the real app does: Claude's Stop hook from --settings, Codex's notify program (after a
+    side turn for the title, as the real Codex sends)."""
+    import re, subprocess
+    global prompt
+    sid = args[args.index("--session-id") + 1] if "--session-id" in args else "thr-tui"
+    import itertools
+    for message in itertools.chain([args[-1]], (line.strip() for line in sys.stdin)):  # lazily: one turn per line
+        if not message:
+            continue
+        if os.environ.get("STUB_TUI") == "exit":
+            sys.exit(0)
+        m = re.search(r"Read the file (\S+) and", message)
+        prompt = Path(m.group(1)).read_text() if m else message
+        if "Read,Grep,Glob" in args or "danger-full-access" in args:  # a reviewer: findings as its last message
+            reply = json.dumps({"findings": findings()})
+            if os.environ.get("STUB_TUI") == "chatty" and m:  # prose first: the runtime asks again
+                reply = "I looked at the candidate and it seems fine."
+            elif os.environ.get("STUB_TUI") == "chatty":
+                reply = "Here you go:\n```json\n" + reply + "\n```"
+        else:
+            lead()
+            reply = "edited"
+        if name == "claude":
+            hook = json.loads(args[args.index("--settings") + 1])["hooks"]["Stop"][0]["hooks"][0]["command"]
+            subprocess.run(["/bin/sh", "-c", hook], input=json.dumps(
+                {"hook_event_name": "Stop", "session_id": sid, "last_assistant_message": reply}), text=True)
+        else:
+            notify = json.loads(next(a for a in args if a.startswith("notify="))[len("notify="):])
+            for ev in ({"type": "agent-turn-complete", "thread-id": "title", "input-messages": ["Generate a title"],
+                        "last-assistant-message": "{}"},
+                       {"type": "agent-turn-complete", "thread-id": sid, "input-messages": [message],
+                        "last-assistant-message": reply}):
+                subprocess.run([*notify, json.dumps(ev)])
+
+
+if name in ("claude", "codex") and "-p" not in args and args[:1] != ["exec"]:
+    tui()
+elif name == "claude":
     doc = {"type": "result", "subtype": "success", "is_error": False, "session_id": "s-1", "result": "edited",
            "usage": {"input_tokens": 10, "output_tokens": 5}, "total_cost_usd": 0.01,
            "modelUsage": {"stub-sonnet": {"canonicalModel": "stub-sonnet-canonical"}}}

@@ -1,0 +1,292 @@
+"""Interactive controller (ADR-0014): a task's lead and its reviews run in the real Claude Code / Codex
+app, in the studio's claude or codex pane, instead of headless calls. Same contract as the headless
+adapters (`implement` / `review` return an InvocationResult; the runtime then checks the real diff,
+commits, validates findings and decides exactly as for headless calls).
+
+- Launch: `respawn-pane -k` starts the app with a one-line message pointing at the prompt file. The
+  same task's later lead rounds are typed into the running app (`send-keys -l`), so the human watches
+  one conversation. A review, another task or another run starts a fresh app. A lock per pane keeps
+  a second job from replacing an app that is mid-turn (it waits its turn).
+- Done signal, appended as one JSON line per finished turn to the launch's signal file (the launching
+  attempt's `stdout`): Claude's Stop hook (`--settings`; verified on 2.1.352) and Codex's `notify`
+  program (verified on 0.177.4). Codex also notifies for side turns (title generation), so its turn
+  is matched by the `[maestro:<attempt>:<n>]` marker in the message; Claude's by its session id.
+- The app runs with the human's own CLI setup (their folder trust; Codex's own config), unlike the
+  isolated headless calls. Claude gets `--setting-sources project`, no MCP servers, no slash
+  commands (`--safe-mode` would disable the Stop hook too). Claude's dollar cap (`--max-budget-usd`)
+  exists only with `-p`: interactive calls are limited by `[review] interactive_timeout_seconds` and
+  the run's call and round caps instead.
+- A reviewer runs in its packet dir (under the system temp dir's maestro-studio folder: trusted once)
+  with the same OS sandbox as headless reviewers and read-only tools; its findings are the JSON in
+  its last message, checked against the schema (one follow-up asks again if it is not valid JSON).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .. import MaestroError, terminal
+from .. import sandbox as sb
+from .base import Budget, EFFORT_FLAGS, InvocationResult, Refusal, check_payload, new_result, resolve_model
+
+DEFAULT_TIMEOUT_S = 1800
+POLL_S = 1.0
+LEAD_TOOLS = "Read,Edit,Write,Glob,Grep"   # as the headless lead (ADR-0006): no Bash, the runtime runs checks
+REVIEW_TOOLS = "Read,Grep,Glob"            # as the headless reviewer (claude.REVIEW_ISO)
+PROMPT = "prompt.txt"
+SIGNAL = "stdout"   # the launching attempt's stdout: base.run_cli's name, writable under the sandbox profile
+
+
+def _state_dir(root: Path) -> Path:
+    return root / ".maestro" / "studio"
+
+
+def _load(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def timeout_s(root: Path) -> float:
+    from ..reviews import config
+    t = config(root).get("review", {}).get("interactive_timeout_seconds", DEFAULT_TIMEOUT_S)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not t > 0:
+        raise MaestroError("[review] interactive_timeout_seconds must be a positive number", code="invalid_config")
+    return float(t)
+
+
+def _signal_lines(path: Path) -> list[dict]:
+    try:
+        text = Path(path).read_text("utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    for line in text.split("\n"):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            out.append(doc)
+    return out
+
+
+def last_json(text: str):
+    """The JSON object a reviewer's last message ends with: the whole text, a ```json fence, or the
+    last {...} block that parses. None if there is none."""
+    candidates = [text.strip()]
+    candidates += [m.group(1) for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, re.S)][::-1]
+    start = text.rfind("{")
+    while start != -1:
+        candidates.append(text[start:].strip())
+        start = text.rfind("{", 0, start)
+    for c in candidates:
+        try:
+            doc = json.loads(c)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+class Interactive:
+    """One provider's pane in the studio. `name` is the adapter ("claude" or "codex")."""
+
+    def __init__(self, root: Path, name: str, out=None):
+        self.root, self.name = Path(root), name
+        self.say = out or (lambda m: print(m, file=sys.stderr, flush=True))
+
+    # -- pane and app ------------------------------------------------------------------------------
+    def _studio(self) -> dict:
+        doc = _load(terminal.studio_file(self.root))
+        if doc and terminal._studio_panes(doc["session"], doc.get("socket"), self.root):
+            return doc
+        return terminal.studio(self.root, socket=doc.get("socket"), attach=False)
+
+    @contextmanager
+    def _pane_lock(self):
+        d = _state_dir(self.root)
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / f"{self.name}.lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes (also if this process dies)
+            yield
+
+    def _launch_cmd(self, argv: list[str], env: dict, signal: Path, launch: str) -> str:
+        exited = json.dumps({"maestro_exited": launch})
+        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+        return (f"{'/usr/bin/env ' + envs + ' ' if envs else ''}{shlex.join(argv)}; "
+                f"printf '%s\\n' {shlex.quote(exited)} >> {shlex.quote(str(signal))}; "
+                f"echo; echo {shlex.quote('[maestro] ' + self.name + ' session ended')}; exec \"${{SHELL:-/bin/sh}}\"")
+
+    def _argv(self, role_cfg: dict, signal: Path, session: str, workdir: Path, attempt: Path,
+              message: str, review: bool) -> list[str]:
+        model, flags = resolve_model(role_cfg, self.name, EFFORT_FLAGS[self.name])
+        exe = shutil.which(self.name)
+        if exe is None:
+            raise Refusal("unconfigured", f"{self.name!r} not found on PATH")
+        if self.name == "claude":
+            hook = f"/bin/cat >> {shlex.quote(str(signal))}; echo >> {shlex.quote(str(signal))}"
+            settings = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": hook}]}]}})
+            mode = ["--permission-mode", "default", "--tools", REVIEW_TOOLS] if review else \
+                   ["--permission-mode", "acceptEdits", "--tools", LEAD_TOOLS]
+            return [exe, "--session-id", session, "--model", model, *flags, "--setting-sources", "project",
+                    "--strict-mcp-config", "--disable-slash-commands", *mode, "--add-dir", str(attempt),
+                    "--settings", settings, message]
+        script = f"printf '%s\\n' \"$1\" >> {shlex.quote(str(signal))}"
+        notify = json.dumps(["/bin/sh", "-c", script, "sh"])  # codex appends the event JSON as the last argument
+        # a reviewer: Codex's own sandbox cannot start inside the OS profile (ADR-0008), which is the boundary
+        sandbox = ["-s", "danger-full-access"] if review else ["-s", "workspace-write"]
+        return [exe, "-m", model, *flags, *sandbox, "-a", "never", "-c", f"notify={notify}",
+                "-C", str(workdir), message]
+
+    # -- one turn ----------------------------------------------------------------------------------
+    def _turn(self, res: InvocationResult, role_cfg: dict, key: str, workdir: Path, prompt: str,
+              out_dir: Path, timeout: float, *, review: bool = False, isolation: sb.Spec | None = None,
+              continue_only: bool = False) -> str | None:
+        """Send `prompt` (via its file) to the app for `key`, launching it if needed; wait for the turn.
+        Returns the app's last message, or None after recording a failure on `res`."""
+        attempt = Path(out_dir) / res.attempt_id
+        attempt.mkdir(parents=True, exist_ok=True)
+        (attempt / "adapter").write_text(self.name, "utf-8")
+        n = len(list(attempt.glob(f"{PROMPT}*")))
+        pfile = attempt / (PROMPT if n == 0 else f"{PROMPT}.{n}")
+        pfile.write_text(prompt, "utf-8")
+        marker = f"[maestro:{res.attempt_id}:{n}]"
+        # a follow-up into a running sandboxed app is typed in full: its profile allows only the files of its launch
+        message = f"{' '.join(prompt.split())} {marker}" if continue_only else \
+            f"Read the file {pfile} and do exactly what it says. {marker}"
+        studio = self._studio()
+        pane, sock = studio["panes"][self.name], studio.get("socket")
+        state_file = _state_dir(self.root) / f"{self.name}.json"
+        with self._pane_lock():
+            state = _load(state_file)
+            signal = Path(state.get("signal") or attempt / SIGNAL)
+            alive = bool(state.get("launch")) and not any(
+                d.get("maestro_exited") == state["launch"] for d in _signal_lines(signal))
+            start = len(_signal_lines(signal)) if alive else 0
+            res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            t0 = time.monotonic()
+            if state.get("key") == key and alive:
+                terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
+                terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
+                res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
+                res.extra["continued"] = True
+            elif continue_only:
+                res.fail("aborted", f"the {self.name} app of this turn is no longer running")
+                return None
+            else:
+                signal, start = attempt / SIGNAL, 0
+                signal.touch()
+                state = {"key": key, "session": str(uuid.uuid4()) if self.name == "claude" else "",
+                         "launch": uuid.uuid4().hex[:12], "signal": str(signal)}
+                try:
+                    argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
+                    if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
+                        write_only = [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")] \
+                            if self.name == "codex" else None
+                        names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
+                        argv = [*sb.wrapper(isolation, attempt, write_only, io=tuple(names)), *argv]
+                        res.extra["sandbox"] = "outer_seatbelt"
+                except Refusal as r:
+                    res.fail(r.kind, r.detail)
+                    return None
+                except sb.Unavailable as e:
+                    res.fail("isolation_unavailable", str(e))
+                    return None
+                env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
+                terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
+                              self._launch_cmd(argv, env, signal, state["launch"]))
+                state_file.write_text(json.dumps(state), "utf-8")
+                res.argv = [*argv[:-1], f"<prompt: {pfile}>"]
+                res.env_keys = sorted(env)
+            res.cwd, res.session_id = str(workdir), state["session"] or None
+            res.stdout_path = str(signal)
+            res.extra.update(controller="interactive", pane=pane, key=key)
+            hinted = False
+            while True:
+                for doc in _signal_lines(signal)[start:]:
+                    if doc.get("maestro_exited") == state["launch"]:
+                        res.duration_s = round(time.monotonic() - t0, 3)
+                        res.fail("aborted", f"the {self.name} app exited before finishing the turn")
+                        return None
+                    if (self.name == "claude" and doc.get("hook_event_name") == "Stop"
+                            and doc.get("session_id") == state["session"]):
+                        res.duration_s = round(time.monotonic() - t0, 3)
+                        return doc.get("last_assistant_message") or ""
+                    if (self.name == "codex" and doc.get("type") == "agent-turn-complete"
+                            and marker in "\n".join(map(str, doc.get("input-messages") or []))):
+                        if doc.get("thread-id") and doc["thread-id"] != state["session"]:
+                            state = {**state, "session": doc["thread-id"]}
+                            state_file.write_text(json.dumps(state), "utf-8")
+                        res.session_id = state["session"] or None
+                        res.duration_s = round(time.monotonic() - t0, 3)
+                        return doc.get("last-assistant-message") or ""
+                if time.monotonic() - t0 >= timeout:
+                    res.duration_s = round(time.monotonic() - t0, 3)
+                    res.fail("timeout", f"no finished turn from the {self.name} app after {timeout:.0f}s "
+                             "(the app is left open in its pane)")
+                    return None
+                if not hinted and time.monotonic() - t0 > 5:
+                    screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False).lower()
+                    if "trust" in screen and ("folder" in screen or "project" in screen):
+                        self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there")
+                        hinted = True
+                time.sleep(POLL_S)
+
+    # -- the adapter contract ----------------------------------------------------------------------
+    def implement(self, worktree: Path, packet_dir: Path, role_cfg: dict, session: str | None = None, *,
+                  prompt: str, out_dir: Path, job_id: str, budget: Budget,
+                  attempt_id: str | None = None) -> InvocationResult:
+        res = new_result(self.name, role_cfg, job_id, attempt_id, worktree)
+        res.usage_reason = "interactive app: usage is not reported"
+        # one conversation per (run, task): out_dir is .maestro/runs/<run>/lead/<task>/attempts
+        key = f"lead:{Path(out_dir).parent}"
+        text = self._turn(res, role_cfg, key, Path(worktree), prompt, out_dir, timeout_s(self.root))
+        if text is not None:
+            res.exit_code = 0
+            res.payload = {"result": text}
+        return res
+
+    def review(self, packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
+               out_dir: Path, job_id: str, attempt_id: str | None = None,
+               sandbox: sb.Spec | None = None) -> InvocationResult:
+        res = new_result(self.name, role_cfg, job_id, attempt_id, packet_dir)
+        res.usage_reason = "interactive app: usage is not reported"
+        schema_text = Path(schema).read_text("utf-8")
+        ask = (f"{prompt}\n\nYou cannot edit files here. When you are done, reply with ONLY one JSON object "
+               f"that matches this JSON Schema (no other text):\n{schema_text}\n")
+        key, timeout = f"review:{job_id}:{res.attempt_id}", timeout_s(self.root)
+        text = self._turn(res, role_cfg, key, Path(packet_dir), ask, out_dir, timeout,
+                          review=True, isolation=sandbox)
+        if text is None:
+            return res
+        doc = last_json(text)
+        if doc is None:  # one more turn in the same app, then a plain failure
+            text = self._turn(res, role_cfg, key, Path(packet_dir),
+                              "Your last reply was not a JSON object. Reply again with ONLY the JSON object that "
+                              "matches the JSON Schema at the end of the file you were asked to read.",
+                              out_dir, timeout, review=True, isolation=sandbox, continue_only=True)
+            if text is None:
+                return res
+            doc = last_json(text)
+            if doc is None:
+                return res.fail("malformed_json", f"no JSON object in the reviewer's reply: {text[-300:]!r}")
+        res.exit_code = 0
+        return check_payload(res, doc, schema)
+
+
+def adapter(root: Path, name: str) -> Interactive:
+    return Interactive(root, name)

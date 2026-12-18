@@ -103,3 +103,97 @@ def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_
     if attach and not dry_run:
         subprocess.run(out["attach"], cwd=root)
     return out
+
+
+# --- the studio: the real CLI apps side by side (ADR-0014) -------------------------------------------
+# One window `studio` per repository session: the conductor (agy, the human talks to it), the claude and
+# codex panes where interactive-controller tasks run the real apps, and a console where `drive` runs.
+# Extra tmux 3.8a commands (checked against `man tmux`): respawn-pane -k -c -t (shell-command),
+# send-keys -l (literal text), capture-pane -p -t, list-panes -t -F.
+STUDIO = "studio"
+STUDIO_PANES = ("conductor", "claude", "console", "codex")
+
+
+def studio_file(root: Path) -> Path:
+    return root / ".maestro" / "studio.json"
+
+
+def _tm(socket: str | None) -> list[str]:
+    return ["tmux", *(["-L", socket] if socket else [])]
+
+
+def tmux(socket: str | None, *args: str, cwd: Path | None = None, check: bool = True) -> str:
+    p = subprocess.run([*_tm(socket), *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise MaestroError(f"tmux {args[0]} failed: {p.stderr.strip()}", code="tmux_error")
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def conductor_command() -> str:
+    """agy in accept-edits mode (it asks the human before every shell command); no prompt, so opening
+    the studio makes no model call. agy reads AGENTS.md, which says what the conductor does."""
+    if shutil.which("agy") is None:
+        return "echo " + shlex.quote("conductor: agy is not installed; run ./dev/flow commands here yourself")
+    return "agy --mode accept-edits"
+
+
+def _studio_panes(name: str, socket: str | None, root: Path) -> dict | None:
+    """The recorded studio panes if every one still exists in this session's studio window."""
+    f = studio_file(root)
+    try:
+        doc = __import__("json").loads(f.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if doc.get("session") != name or doc.get("socket") != socket:
+        return None
+    live = set(tmux(socket, "list-panes", "-t", f"={name}:={STUDIO}", "-F", "#{pane_id}", check=False).split())
+    panes = doc.get("panes") or {}
+    return doc if set(STUDIO_PANES) <= set(panes) and set(panes.values()) <= live else None
+
+
+def studio(root: Path, socket: str | None = None, attach: bool | None = None, drive_run: str | None = None) -> dict:
+    """Open (or re-use) the studio window and select it. `drive_run`: type `drive RUN` into the console
+    (the one explicit way this command starts work). Returns the session, socket and pane ids."""
+    import json
+    if drive_run is not None and not RUN_ID_RE.match(drive_run):
+        raise MaestroError(f"invalid run id {drive_run!r}", code="unknown_run")
+    if shutil.which("tmux") is None:
+        raise MaestroError("tmux is not installed", code="tmux_missing")
+    name, tm = session_name(root), _tm(socket)
+    target = f"={name}"
+    exists = subprocess.run([*tm, "has-session", "-t", target], cwd=root, capture_output=True).returncode == 0
+    doc = _studio_panes(name, socket, root) if exists else None
+    created = doc is None
+    if created:
+        windows = tmux(socket, "list-windows", "-t", target, "-F", "#{window_name}", cwd=root).splitlines() if exists else []
+        if STUDIO in windows:
+            raise MaestroError("the studio window exists but its panes are not the recorded ones: close it "
+                               f"(tmux kill-window -t {name}:{STUDIO}) and run start again", code="tmux_error")
+        fmt = ["-P", "-F", "#{pane_id}"]
+        first = ["new-session", "-d", "-s", name, "-n", STUDIO] if not exists else \
+                ["new-window", "-d", "-t", f"{target}:", "-n", STUDIO]
+        a = tmux(socket, *first, *fmt, cwd=root)
+        b = tmux(socket, "split-window", "-h", "-t", a, *fmt, cwd=root)
+        c = tmux(socket, "split-window", "-v", "-t", a, *fmt, cwd=root)
+        d = tmux(socket, "split-window", "-v", "-t", b, *fmt, cwd=root)
+        tmux(socket, "select-layout", "-t", a, "tiled", cwd=root)
+        panes = dict(zip(STUDIO_PANES, (a, b, c, d)))
+        hint = shlex.quote
+        for role, cmd in (("conductor", conductor_command()),
+                          ("claude", "echo " + hint("claude: interactive tasks run Claude Code here")),
+                          ("codex", "echo " + hint("codex: interactive tasks run Codex here")),
+                          ("console", "echo " + hint(f"console: runs are driven here ({FLOW} drive RUN_ID)"))):
+            tmux(socket, "send-keys", "-t", panes[role], cmd, "Enter", cwd=root)
+        doc = {"schema_version": 1, "session": name, "socket": socket, "window": STUDIO, "panes": panes}
+        studio_file(root).parent.mkdir(parents=True, exist_ok=True)
+        studio_file(root).write_text(json.dumps(doc, indent=2) + "\n", "utf-8")
+    tmux(socket, "select-window", "-t", f"{target}:={STUDIO}", cwd=root)
+    if drive_run is not None:
+        tmux(socket, "send-keys", "-t", doc["panes"]["console"], f"{shlex.quote(FLOW)} drive {drive_run}",
+             "Enter", cwd=root)
+    out = {**doc, "created": created, "drive": drive_run, "attach": [*tm, "attach", "-t", target]}
+    if attach is None:
+        attach = sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("TMUX")
+    if attach:
+        subprocess.run(out["attach"], cwd=root)
+    return out

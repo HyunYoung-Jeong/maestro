@@ -555,12 +555,17 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--socket", help="tmux -L socket name (tests)")
     s.add_argument("--no-attach", action="store_true")
+    s.add_argument("--studio", action="store_true",
+                   help="the studio window: agy conductor, the claude and codex apps, a console (ADR-0014)")
+    s.add_argument("--drive", metavar="RUN_ID", help="with --studio: run `drive RUN_ID` in the console pane")
     s = sub.add_parser("demo")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--fake", action="store_true")
     g.add_argument("--real", action="store_true")
     s.add_argument("--execution", choices=("claude_lead", "codex_lead", "parallel"), default="claude_lead")
     s.add_argument("--dir")
+    s.add_argument("--interactive", action="store_true", help="with --real: leads run in the real apps (studio)")
+    s.add_argument("--socket", help="tmux -L socket name (tests)")
     s = sub.add_parser("drive", help="run a submitted run headlessly on its pinned adapters until a stop")
     s.add_argument("run_id")
     s.add_argument("--max-rounds", type=int)
@@ -584,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
             from .examples.demo import demo
             if not (args.fake or args.real):
                 raise MaestroError("choose `demo --fake` or `demo --real`", code="fake_required")
-            out = demo(args.execution, args.dir, real=args.real)
+            out = demo(args.execution, args.dir, real=args.real, interactive=args.interactive, socket=args.socket)
         elif args.cmd == "slack":  # like watch: one JSON line per pass
             p = Project(Path.cwd())
             return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
@@ -599,9 +604,16 @@ def main(argv: list[str] | None = None) -> int:
                    once=args.once)
             return 0
         elif args.cmd == "start":
-            from .terminal import start
-            out = start(ctx.project_root(Path.cwd()), args.run, args.socket, args.dry_run,
-                        False if args.no_attach else None)
+            from .terminal import start, studio
+            if args.drive and not args.studio:
+                raise MaestroError("--drive needs --studio", code="invalid_input")
+            if args.studio:
+                if args.run or args.dry_run:
+                    raise MaestroError("--studio takes no --run or --dry-run (use --drive RUN_ID)", code="invalid_input")
+                out = studio(ctx.project_root(Path.cwd()), args.socket, False if args.no_attach else None, args.drive)
+            else:
+                out = start(ctx.project_root(Path.cwd()), args.run, args.socket, args.dry_run,
+                            False if args.no_attach else None)
         elif args.cmd == "doctor":
             from .doctor import report
             out = report(Path.cwd(), args.auth)
