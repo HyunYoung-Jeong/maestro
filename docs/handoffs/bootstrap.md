@@ -9,4 +9,6 @@
 
 - Live panes (branch `feat/live-panes`, ADR-0013): `maestro tail` follows each provider's calls; `start --run` shows them side by side; Claude uses stream-json. Real-call total 135.
 
-**Next action:** Merge the `feat/live-panes` PR once the human approves, then tag a release and bump the template pin (`scripts/p9/set_pin.py`) so new projects get the live panes.
+- Released v0.3.0 (898d460): live panes + opt-in tree memory; `maestro-template` v0.3.0 (c3797f4) pins it. GitHub pre-release pages exist for both.
+
+**Next action:** The human runs stages 1–3 of the new-project test on a fresh template copy (setup by a coding agent, a real claude_lead run, a real codex_lead run) with `./dev/start --run` to watch; review their status and metrics with them.
