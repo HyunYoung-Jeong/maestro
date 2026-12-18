@@ -56,3 +56,35 @@ def test_real_tmux_creates_once_then_only_attaches(repo):
         assert again["existed"] and again["commands"] == [] and again["session"] == first["session"]
     finally:
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
+def test_real_tmux_gives_each_run_its_own_window_and_keeps_the_old_one(repo):
+    """The re-attach bug: `start --run NEW` on an existing session used to re-attach panes that still
+    followed the old run. Now NEW gets its own window; the old window and its processes stay."""
+    sock = f"maestro-test-{uuid.uuid4().hex[:8]}"
+    A, B = "r-aaaaaaaaaaaa", "r-bbbbbbbbbbbb"
+
+    def windows(session):
+        return subprocess.run(["tmux", "-L", sock, "list-windows", "-t", f"={session}", "-F",
+                               "#{window_active} #{window_name} #{window_panes}"],
+                              capture_output=True, text=True, check=True).stdout.split("\n")[:-1]
+
+    def panes(session, window):
+        return subprocess.run(["tmux", "-L", sock, "list-panes", "-t", f"={session}:={window}", "-F", "#{pane_id}"],
+                              capture_output=True, text=True, check=True).stdout.split()
+    try:
+        first = repo.flow("start", "--socket", sock, "--no-attach", "--run", A)
+        s = first["session"]
+        assert first["created"] and first["window"] == A and windows(s) == [f"1 {A} 4"]
+        a_panes = panes(s, A)
+        second = repo.flow("start", "--socket", sock, "--no-attach", "--run", B)
+        assert second["existed"] and second["window_added"]
+        assert windows(s) == [f"0 {A} 4", f"1 {B} 4"] and panes(s, A) == a_panes  # A untouched
+        sends = [c[-2] for c in second["commands"] if c[3] == "send-keys"]  # tmux -L sock <verb>
+        assert f"./dev/flow tail {B} --adapter claude" in sends and not any(A in c for c in sends)
+        back = repo.flow("start", "--socket", sock, "--no-attach", "--run", A)
+        assert not back["window_added"] and windows(s) == [f"1 {A} 4", f"0 {B} 4"]
+        assert [c[3] for c in back["commands"]] == ["list-windows", "select-window"]
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
