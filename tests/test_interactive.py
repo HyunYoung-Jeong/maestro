@@ -326,3 +326,26 @@ f = open({str(state_dir / 'codex.lock')!r}, 'w'); fcntl.flock(f, fcntl.LOCK_EX);
         assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"  # left for the retry
     finally:
         holder.kill()
+
+
+@pytest.mark.parametrize("error, settled", [("can't find pane: %3", True), ("server exited unexpectedly", False)])
+def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, monkeypatch, error, settled):
+    from maestro import MaestroError
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1", "pane": "%3"}))
+
+    def tmux(*a, **k):
+        raise MaestroError(f"tmux display-message failed: {error}", code="tmux_error")
+    monkeypatch.setattr(interactive.terminal, "tmux", tmux)
+    if settled:
+        interactive.settle(tmp_path, attempt)
+        assert json.loads((state_dir / "codex.json").read_text()) == {}
+    else:
+        with pytest.raises(MaestroError) as e:
+            interactive.settle(tmp_path, attempt)
+        assert e.value.code == "attempt_state_unknown"
+        assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"

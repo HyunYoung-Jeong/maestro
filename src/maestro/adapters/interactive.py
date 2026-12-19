@@ -63,6 +63,8 @@ def _load(path: Path) -> dict:
 
 CONTROLLER_FILE = "controller"
 SETTLE_LOCK_S = 5
+SETTLE_TMUX_S = 10
+GONE_MARKS = ("can't find", "no server running", "error connecting")  # tmux: the pane or server is gone
 
 
 def is_interactive_attempt(attempt: Path) -> bool:
@@ -82,14 +84,18 @@ def settle(root: Path, attempt: Path) -> None:
                 state = _load(state_file)  # again, under the lock
                 if state.get("signal") != signal:
                     continue
-                started = terminal.tmux(state.get("socket"), "display-message", "-p", "-t", state["pane"],
-                                        "#{pane_start_command}", check=False)
-                if state.get("launch") and state["launch"] in started:
-                    terminal.tmux(state.get("socket"), "respawn-pane", "-k", "-t", state["pane"],
-                                  'exec "${SHELL:-/bin/sh}"', check=False)
+                try:  # bounded, and a failure is not "gone": only tmux saying so is
+                    started = terminal.tmux(state.get("socket"), "display-message", "-p", "-t", state["pane"],
+                                            "#{pane_start_command}", timeout=SETTLE_TMUX_S)
+                    if state.get("launch") and state["launch"] in started:
+                        terminal.tmux(state.get("socket"), "respawn-pane", "-k", "-t", state["pane"],
+                                      'exec "${SHELL:-/bin/sh}"', timeout=SETTLE_TMUX_S)
+                except MaestroError as e:
+                    if not any(m in str(e) for m in GONE_MARKS):
+                        raise MaestroError(f"could not stop the {state_file.stem} app of {Path(attempt).name}: {e}",
+                                           code="attempt_state_unknown", attempt_id=Path(attempt).name) from None
                 state_file.write_text("{}", "utf-8")
         except TimeoutError:
-            from .. import MaestroError
             raise MaestroError(f"the {state_file.stem} pane is busy; retry the restart", code="attempt_state_unknown",
                                attempt_id=Path(attempt).name) from None
 
@@ -439,10 +445,11 @@ class Interactive:
         t0 = time.monotonic()
         try:
             with self._pane_lock(t0 + timeout):  # no other job takes the pane before the follow-up
-                return self._review_turns(res, role_cfg, key, packet_dir, ask, schema, out_dir, timeout, sandbox)
+                self._review_turns(res, role_cfg, key, packet_dir, ask, schema, out_dir, timeout, sandbox)
         except TimeoutError as e:
-            res.duration_s = round(time.monotonic() - t0, 3)
-            return res.fail("timeout", str(e))
+            res.fail("timeout", str(e))
+        res.duration_s = round(time.monotonic() - t0, 3)  # the whole review, measured once
+        return res
 
     def _review_turns(self, res, role_cfg, key, packet_dir, ask, schema, out_dir, timeout, sandbox):
         text = self._turn(res, role_cfg, key, Path(packet_dir), ask, out_dir, timeout,
@@ -454,12 +461,10 @@ class Interactive:
             left = timeout - (res.duration_s or 0)
             if left <= 0:
                 return res.fail("timeout", f"no time left for a follow-up after {timeout:.0f}s")
-            first = res.duration_s or 0
             text = self._turn(res, role_cfg, key, Path(packet_dir),
                               "Your last reply was not a JSON object. Reply again with ONLY the JSON object that "
                               "matches the JSON Schema at the end of the file you were asked to read.",
                               out_dir, left, review=True, isolation=sandbox, continue_only=True)
-            res.duration_s = round(first + (res.duration_s or 0), 3)
             if text is None:
                 return res
             doc = last_json(text)

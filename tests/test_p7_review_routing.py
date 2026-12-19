@@ -112,9 +112,11 @@ def test_a_clean_dual_review_finishes_and_a_missing_phase_blocks_done(repo, spaw
     assert len(j) == 5 and store.get_run(conn, run_id)["state"] == "responding"
     conn.execute("DELETE FROM review_jobs WHERE job_id=?", (j[("R-2", "reconciliation")]["job_id"],))  # lost
     for k in (("R-1", "initial"), ("R-2", "initial"), ("R-3", "initial"), ("R-1", "reveal")):
-        out = reviews.respond(repo.root, conn, run_id, {"job_id": j[k]["job_id"], "scope_id": "T-1",
-                                                        "candidate_id": j[k]["candidate_id"], "responses": []})
-    assert out["state"] == "responding"                                      # required phase missing: never done
+        with pytest.raises(MaestroError) as e:  # a later phase that could judge them is missing: not final
+            reviews.respond(repo.root, conn, run_id, {"job_id": j[k]["job_id"], "scope_id": "T-1",
+                                                      "candidate_id": j[k]["candidate_id"], "responses": []})
+        assert e.value.code == "results_not_ready"
+    assert store.get_run(conn, run_id)["state"] == "responding"              # required phase missing: never done
 
 
 def test_every_phase_response_is_needed_for_done(repo, spawned):
