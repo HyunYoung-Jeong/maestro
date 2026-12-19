@@ -78,3 +78,18 @@ whole user prompt in its own `input-messages`, marker included, so a marker subs
 title reply (`{"title": ...}`) as the review. The turn is now the one with an input message equal to
 the message Maestro sent; the marker only keeps those messages unique. The same run showed that Claude
 asks for folder trust once per git repository, even inside an already trusted folder.
+
+## Amendment (2026-12-19): menus in an app pane, and asking for trust up front
+- **Menus.** After a real conductor run, Codex showed a rate-limit "switch model?" menu in its pane;
+  a probe also showed its "update available" menu. Text typed into the pane while such a menu is open
+  answers it instead of reaching the app. Before typing a follow-up, the runtime now reads the pane and,
+  while its last lines show a menu footer (`enter to confirm`, `enter select`, `enter continue`, `esc to
+  cancel`, `esc back`, `esc skip`), tells the human and waits, within the call's timeout. Launches are
+  not affected: the first message is an argument.
+- **Trust up front.** `start --studio` starts Claude Code and Codex idle (no prompt, so no model call)
+  in their panes at the project root. A new repository's trust prompt (Claude asks once per repository;
+  Codex once per folder, its worktrees included) then appears when the studio opens, while the human is
+  there, instead of holding up the first run's call. A run replaces the idle app. The reviewer folder
+  (`maestro-studio/` in the system temp dir) still asks once per machine. Trust is never answered by the
+  runtime: skipping the prompt (for example by editing the apps' trust settings) would remove a decision
+  that belongs to the human.
