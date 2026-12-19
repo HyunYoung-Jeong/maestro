@@ -22,3 +22,6 @@ all of it is data. Inline rather than a path to the packet dir, because:
   interactive adapter writes it to its prompt file.
 - What the lead sees is exactly the frozen, hash-checked packet, so a run's lead context is
   reproducible from `.maestro/runs/<run>/lead/<task>/<packet>/`.
+- Headless adapters pass the prompt as one argv element (ADR-0002). macOS limits the whole argv to about
+  1 MB, so a 24000-token packet fits; Linux limits one argument to 128 KB, which a large packet in a
+  multi-byte script could exceed. Lower `[packets] token_budget` there if a lead call fails to start.
