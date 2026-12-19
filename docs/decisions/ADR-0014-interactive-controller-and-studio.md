@@ -93,3 +93,14 @@ asks for folder trust once per git repository, even inside an already trusted fo
   (`maestro-studio/` in the system temp dir) still asks once per machine. Trust is never answered by the
   runtime: skipping the prompt (for example by editing the apps' trust settings) would remove a decision
   that belongs to the human.
+
+## Amendment (2026-12-19): usage limits, and parallel mode
+- **Usage limits.** In a real fix-loop test Codex stopped mid-turn with "You've hit your usage limit ...
+  try again at <time>" and never ended the turn, so the call would have waited for the full interactive
+  timeout. The runtime now reads the pane every 5 s during a turn and fails the call as `aborted` with
+  that line when it appears (text seen on codex-cli 0.177.4; Claude's wording is not yet observed). The
+  trust hint now also recognizes Claude's "Trust this repository?".
+- **Parallel mode (stub-tested).** Panes belong to providers, so a review replaces that provider's lead
+  app: in mode C, T-1's fix round starts a fresh Claude session because Claude's review of T-2 ran in
+  the claude pane meanwhile. Turns stay whole (pane lock) and the run finishes; only the continuity of
+  the lead's conversation is lost. One pane per task would keep it, at the cost of a larger studio.
