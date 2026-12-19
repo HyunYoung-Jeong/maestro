@@ -146,8 +146,13 @@ def deps_dir(tmp_path_factory):
     """Wheels of the runtime's only dependencies, repacked from this interpreter's installed files."""
     from importlib import metadata
     d = tmp_path_factory.mktemp("wheels")
-    for name in ("PyYAML", "fastjsonschema", "slack_sdk"):  # slack_sdk: the [slack] extra
-        dist = metadata.distribution(name)
+    for name in ("PyYAML", "fastjsonschema", "slack_sdk"):  # slack_sdk: the [slack] extra (optional here)
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            if name == "slack_sdk":
+                continue  # only the extras test needs it, and it skips without it
+            raise
         files = {f.as_posix(): Path(dist.locate_file(f)).read_bytes() for f in dist.files
                  if ".dist-info" not in f.as_posix() and "__pycache__" not in f.parts
                  and not f.as_posix().startswith("..") and Path(dist.locate_file(f)).is_file()}
@@ -380,6 +385,7 @@ def test_template_examples_submit(tmp_path, monkeypatch, capsys):
 def test_pin_extras_install_the_optional_dependencies(tmp_path, remote, deps_dir):
     """[runtime] extras = ["slack"] installs maestro-runtime[slack] (slack_sdk) and bootstrap verifies it;
     an extra the runtime does not have is a pin error; dropping the extra keeps a working install."""
+    pytest.importorskip("slack_sdk")  # its wheel is repacked from this interpreter
     d = derive(tmp_path, "app", remote, deps_dir, "v1")
     d.config('schemas = {', 'extras = ["slack"]\nschemas = {')
     d.bootstrap()

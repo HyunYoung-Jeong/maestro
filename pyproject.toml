@@ -27,4 +27,4 @@ maestro = ["schemas/*.json"]
 "maestro.examples" = ["*.json"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages"]

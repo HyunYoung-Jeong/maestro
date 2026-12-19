@@ -43,7 +43,7 @@ from .artifacts import canonical_json, pretty_json, sha256, write_once
 from . import model_registry as mr
 from .context import git
 from .runs import TERMINAL
-from .spec import SINGLE_LEAD_MODES
+from .spec import PHASES, SINGLE_LEAD_MODES
 
 FLOW = "./dev/flow"
 DEFAULT_WAIT = 60
@@ -1093,6 +1093,29 @@ def _findings(conn, root: Path, j) -> list[dict]:
     return _result(conn, root, j)["findings"]
 
 
+ACTION_SEVERITIES = ("blocking", "major")  # a minor finding is reported but does not force a fix round
+
+
+def _open_findings(conn, root: Path, j) -> list[dict]:
+    """The findings of job `j` that still need action: blocking or major, and not retracted. A later
+    phase of the round (reveal of the same slot, reconciliation of any slot) judges earlier records;
+    the latest phase that judged a finding decides, and it is retracted only if every verdict of
+    that phase says so."""
+    from .review_routing import _ref
+    rank = PHASES.index(j["phase"])
+    by_phase: dict = {}  # ref -> {phase rank: [verdicts]}
+    for x in conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND round=? AND state='done'",
+                          (j["run_id"], j["plan_version"], j["round"])).fetchall():
+        if PHASES.index(x["phase"]) > rank:
+            for v in _result(conn, root, x).get("verdicts", []):
+                by_phase.setdefault(v["ref"], {}).setdefault(PHASES.index(x["phase"]), []).append(v["verdict"])
+
+    def retracted(f):
+        phases = by_phase.get(_ref(j, f["id"]))
+        return bool(phases) and all(v == "retracted" for v in phases[max(phases)])
+    return [f for f in _findings(conn, root, j) if f["severity"] in ACTION_SEVERITIES and not retracted(f)]
+
+
 def respond(root: Path, conn, run_id: str, doc) -> dict:
     """`flow respond ID --file FILE`: {job_id, scope_id, candidate_id, responses: [...]}."""
     if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) for k in ("job_id", "scope_id", "candidate_id")) \
@@ -1107,7 +1130,8 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
     if (doc["scope_id"], doc["candidate_id"]) != (j["scope_id"], j["candidate_id"]):
         raise MaestroError("scope_id/candidate_id do not match the review job", code="response_mismatch",
                            expected={"scope_id": j["scope_id"], "candidate_id": j["candidate_id"]})
-    ids = [f["id"] for f in _findings(conn, root, j)]
+    ids = [f["id"] for f in _findings(conn, root, j)]  # any finding may be answered; open ones must be
+    required = [f["id"] for f in _open_findings(conn, root, j)]
     seen = []
     for r in doc["responses"]:
         if not isinstance(r, dict) or r.get("finding_id") not in ids or r.get("status") not in STATUSES:
@@ -1116,7 +1140,7 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
         if r["finding_id"] in seen:
             raise MaestroError(f"two responses for {r['finding_id']}", code="invalid_response")
         seen.append(r["finding_id"])
-    if missing := [i for i in ids if i not in seen]:
+    if missing := [i for i in required if i not in seen]:
         raise MaestroError(f"required responses missing for {missing}", code="missing_responses", missing=missing)
     run = store.get_run(conn, run_id)
     job_plan = _frozen_json(conn, root, run_id, f"plan-v{j['plan_version']}.json")
@@ -1163,7 +1187,9 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
     if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
         return  # a required result or response is missing
-    statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]]
+    open_ids = {j["job_id"]: {f["id"] for f in _open_findings(conn, root, j)} for j in jobs}
+    statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]
+                if r["finding_id"] in open_ids[j["job_id"]]]  # answers to minor or retracted ones change nothing
     max_rounds, _ = _limits(conn, run_id, plan)
     round_ = jobs[0]["round"]
     info = {"round": round_, "statuses": statuses}
@@ -1183,9 +1209,8 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
-        blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
         from . import specialists  # late: it imports this module
-        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
+        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] \
                 and not questions.open_blockers(conn, run_id) \
                 and not specialists.required_pending(root, conn, run):  # every open question and required document
             store.apply_transition(conn, run_id, "completion_verified",
@@ -1358,7 +1383,11 @@ def _settle_attempts(conn, root: Path, j) -> None:
     attempts = _job_dir(root, j) / "attempts"
     rows = conn.execute("SELECT id, attempt_id, created_at FROM invocations WHERE job_id=? AND ok IS NULL"
                         " AND adapter!=?", (j["job_id"], FakeAdapter.name)).fetchall()
+    from .adapters import interactive  # late: it imports this module
     for r in rows:
+        if interactive.is_interactive_attempt(attempts / r["attempt_id"]):  # an app in a pane, not a process group
+            interactive.settle(root, attempts / r["attempt_id"])
+            continue
         age = time.time() - datetime.fromisoformat(r["created_at"]).timestamp()
         if adapter_base.record_state(attempts / r["attempt_id"] / adapter_base.PGID_FILE) == "missing" \
                 and age < LAUNCH_GRACE_S:
@@ -1430,9 +1459,49 @@ def start_task(root: Path, conn, run_id: str, task_id: str) -> dict:
             "branch": wt["branch"], "next_command": f"{FLOW} review {run_id}"}
 
 
+def _failed_checks(conn, root: Path, run, task_id: str) -> list[dict]:
+    """Validations of this task's candidates (current plan) whose registered checks failed: each one
+    owes the lead a fix call. A check that could not run, or a modified tree, is not the lead's to fix.
+    Single-lead modes only (mode C validates through its ready records)."""
+    if not run["plan_version"] or plan_of(conn, root, run)["mode"] not in SINGLE_LEAD_MODES:
+        return []
+    rows = conn.execute(
+        "SELECT v.results FROM validations v JOIN candidates c ON c.run_id=v.run_id AND c.candidate_id=v.candidate_id"
+        " WHERE v.run_id=? AND c.plan_version=? AND c.task_id=? AND v.passed=0 ORDER BY v.id",
+        (run["run_id"], run["plan_version"], task_id)).fetchall()
+    out = []
+    for (results,) in rows:
+        failed = [c for c in json.loads(results) if c.get("status") == "failed" and c.get("check")]
+        if failed:
+            out.append({"failed": failed})
+    return out
+
+
+def _check_finding(root: Path, run_id: str, failed: list[dict]) -> dict:
+    """The latest failed checks as a finding the lead's prompt can carry (the log's tail as evidence)."""
+    def tail(c):
+        try:
+            return (_run_dir(root, run_id) / c["log"]).read_text("utf-8", "replace")[-1500:] if c.get("log") else ""
+        except OSError:
+            return ""
+    return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",
+            "location": ", ".join(c["check"] for c in failed),
+            "condition": "the runtime ran the project's registered checks on your last candidate",
+            "expected": "every check passes", "observed": "; ".join(
+                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})" for c in failed),
+            "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
+
+
 def _previous_findings(conn, root: Path, run, task_id: str) -> list[dict]:
     jobs = round_jobs(conn, run["run_id"], run["plan_version"]) if run["plan_version"] else []
-    return [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _findings(conn, root, j)]
+    found = [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _open_findings(conn, root, j)]
+    latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id) if run["plan_version"] else None
+    val = latest and conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? AND passed"
+                                  " IS NOT NULL ORDER BY id DESC LIMIT 1", (run["run_id"], latest["candidate_id"])
+                                  ).fetchone()
+    if val is not None and val[0] == 0 and (fc := _failed_checks(conn, root, run, task_id)):
+        found.append(_check_finding(root, run["run_id"], fc[-1]["failed"]))
+    return found
 
 
 def _git_env(wt: Path, *args: str, env: dict, input: bytes | None = None) -> str:
@@ -1536,7 +1605,8 @@ def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     pv = run["plan_version"]
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
                         (run["run_id"], pv, task_id)).fetchall()
-    slot = 1 + len({j["round"] for j in jobs if _findings(conn, root, j)})
+    # one more slot per review round with open findings and per candidate whose checks failed
+    slot = 1 + len({j["round"] for j in jobs if _open_findings(conn, root, j)}) + len(_failed_checks(conn, root, run, task_id))
     atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
     nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
     base = {"slot": slot, "attempt": nxt, "plan_version": pv}
@@ -1626,6 +1696,7 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
                 store.apply_transition(conn, run_id, "decision_required", {"reason": "real_call_cap", **e.details})
         raise MaestroError(str(e), code="real_call_cap", next_command=next_command(conn, run_id),
                            **e.details) from None
+    pre_head = git(wt, "rev-parse", "HEAD").strip()
     res = _invoke(root, name, cfg, "implement", n, job_id, attempt_id, wt,
                   lambda a: a.implement(wt, Path(st["packet_dir"]), cfg, prompt=prompt,
                                         out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
@@ -1647,6 +1718,14 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
         raise MaestroError("the lead changed files outside its owned paths", code="scope_violation",
                            violations=check["violations"])
     approved = sorted({c["path"] for c in check["uncommitted"]})
+    head = git(wt, "rev-parse", "HEAD").strip()
+    if not approved and head != pre_head:  # the lead committed its own work (in scope: checked above)
+        with store.tx(conn):
+            store.append_event(conn, run_id, "lead_committed", {"job_id": job_id, "task_id": task_id, "commit": head,
+                                                                "plan_version": run["plan_version"],
+                                                                "committed_by": "lead"})
+        return {**st, "job_id": job_id, "call": n, "commit": check["candidate_sha"],
+                "usage": res.usage, "usage_reason": res.usage_reason}
     if not approved:
         # a lead call that changed nothing must not buy another review of the same code
         with store.tx(conn):

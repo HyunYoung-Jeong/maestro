@@ -28,9 +28,9 @@ CAPABILITIES = (
     ("claude: --max-budget-usd as a hard cap", "unavailable", "ADR-0002 rule 2: soft; runtime caps real calls"),
     ("codex reviewer: read-only sandbox (-s read-only)", "enforced",
      "ADR-0002; but it reads outside its cwd: under OS isolation the outer seatbelt is the boundary"),
-    ("reviewer/specialist OS isolation: reads outside the packet denied (sandbox-exec seatbelt)", "unverified",
-     "ADR-0008 probes (claude 2.1.348, codex-cli 0.177.4) and agy 1.5.32 probes (P8); runtime wiring not yet "
-     "run against the real CLIs"),
+    ("reviewer/specialist OS isolation: the project, the run dir and other packets denied (sandbox-exec)",
+     "enforced", "ADR-0008 probes; real runs under it (TEST_RESULTS). The rest of the home dir and the network "
+     "stay reachable"),
     ("agy: reads anywhere without OS isolation", "unavailable",
      "P8 probe (agy 1.5.32): project and sibling canaries leaked; specialists run under the seatbelt"),
     ("codex: ~/.codex/AGENTS.md blocked by a temp CODEX_HOME", "enforced", "ADR-0002 rule 4"),
@@ -38,16 +38,17 @@ CAPABILITIES = (
     ("codex lead resume (exec resume) for writing", "unavailable", "ADR-0006: resumed threads run read-only"),
     ("codex lead: fresh exec -s workspace-write per round", "enforced", "ADR-0006"),
     ("agy read-only structured output (plan mode, sandbox, deny settings)", "enforced", "ADR-0006"),
-    ("Neon/Carbon/Hydrogen specialist calls through the runtime", "unverified",
-     "P8 fake tests only; agy 1.5.32 lists gemini-4-{neon,hydrogen}-{low..xhigh}, gemini-4-carbon-{low..high}"),
+    ("Neon/Carbon/Hydrogen specialist calls through the runtime at effort low", "enforced",
+     "P8 real calls (TEST_RESULTS); above effort low unverified"),
     ("observed model reported", "unverified", "ADR-0002: claude only; codex/agy unreported"),
     ("network denied as a sandbox property", "unverified", "ADR-0002"),
     ("subagent/worker event observation", "unverified", "ADR-0002"),
     ("interactive controllers: claude/codex leads and reviews in the studio's app panes", "enforced",
      "ADR-0014: end of turn from Claude's Stop hook / Codex's notify; agy runs only as the conductor"),
+    ("interactive fix round typed into the same live app session", "unverified", "ADR-0014: stub-tested only"),
     ("background completion notification", "unverified", "ADR-0002"),
     ("Agent Teams panes", "unverified", "ADR-0002"),
-    ("Slack", "unverified", "ADR-0002"),
+    ("Slack question round trip (Socket Mode)", "enforced", "ADR-0011; disconnect/redelivery unverified"),
     ("`<cli> --version` (used by this report)", "unverified", "not measured in ADR-0002"),
 )
 

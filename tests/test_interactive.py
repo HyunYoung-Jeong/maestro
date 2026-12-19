@@ -236,3 +236,43 @@ def test_a_reviewer_out_of_credits_fails_fast_instead_of_waiting_for_the_timeout
         (r,) = db.execute("SELECT result FROM invocations WHERE method='review'").fetchone()
     r = json.loads(r)
     assert r["failure"] == "aborted" and "usage limit" in r["failure_detail"]
+
+
+def test_screen_checks_ignore_code_and_prose_that_mention_the_words():
+    from maestro.adapters.interactive import modal
+    from maestro.adapters.interactive import limit_line
+    code = ('⏺ Reading src/maestro/adapters/interactive.py\n  LIMIT_MARKS = ("hit your usage limit",)\n'
+            "  # checks 'enter to confirm' in footer\n  Working on the fix...\n")
+    assert limit_line(code) is None and not modal(code)
+    assert not modal("⏺ The menu says enter select · esc back when it opens.\n❯ ")
+
+
+def test_a_menu_left_by_an_exited_app_does_not_hold_the_next_message(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    signal = tmp_path / "stdout"
+    signal.write_text(json.dumps({"maestro_exited": "L1"}) + "\n")
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda *a, **k: "  enter select · esc back\n[maestro] ended\n$")
+    it = interactive.Interactive(tmp_path, "codex")
+    t0 = time.monotonic()
+    assert it._wait_for_input(None, "%1", t0, 30, signal, "L1") == "exited"
+    assert time.monotonic() - t0 < 5
+
+
+def test_restart_settles_an_interactive_attempt_and_stops_its_app(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    (attempt / interactive.CONTROLLER_FILE).write_text("interactive")
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1",
+                                                      "pane": "%3", "socket": None}))
+    (state_dir / "claude.json").write_text(json.dumps({"signal": "/elsewhere/stdout", "launch": "L2", "pane": "%1"}))
+    calls = []
+    monkeypatch.setattr(interactive.terminal, "tmux",
+                        lambda sock, *a, **k: calls.append(a) or ("... L1 ..." if a[0] == "display-message" else ""))
+    assert interactive.is_interactive_attempt(attempt)
+    interactive.settle(tmp_path, attempt)
+    assert json.loads((state_dir / "codex.json").read_text()) == {}
+    assert json.loads((state_dir / "claude.json").read_text())["launch"] == "L2"  # another call's app: untouched
+    assert ("respawn-pane", "-k", "-t", "%3", 'exec "${SHELL:-/bin/sh}"') in calls

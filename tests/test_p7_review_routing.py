@@ -323,3 +323,28 @@ def test_detached_workers_run_every_phase(repo):
     assert store.get_run(conn, run_id)["state"] == "responding"
     assert {(j["review_slot_id"], j["phase"], j["state"]) for j in reviews.round_jobs(conn, run_id, 1)} == {
         ("R-1", "initial", "done"), ("R-3", "initial", "done"), ("R-1", "reveal", "done")}
+
+
+def test_a_finding_retracted_by_a_later_phase_needs_no_answer_and_no_fix(repo, spawned):
+    steps = [{"findings": [finding("F-01", "A")]}, {"findings": [finding("F-01", "B")]}, {"findings": []},
+             {"findings": [finding("F-02", "C")], "verdicts": [verdict("R-1/initial/F-01", "retracted", "not a bug")]},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "retracted", "agreed"),
+                                           verdict("R-1/reveal/F-02", "retracted", "the guard exists"),
+                                           verdict("R-2/initial/F-01", "needs_evidence", "no failing test yet")]}]
+    run_id, conn = dual_run(repo, steps)
+    drive(repo, run_id)
+    j = jobs_by(conn, run_id)
+    open_ = {k: [f["id"] for f in reviews._open_findings(conn, repo.root, v)] for k, v in j.items()}
+    assert open_ == {("R-1", "initial"): [], ("R-1", "reveal"): [], ("R-2", "initial"): ["F-01"],
+                     ("R-2", "reconciliation"): [], ("R-3", "initial"): []}
+    run = store.get_run(conn, run_id)
+    assert [f["evidence"] for f in reviews._previous_findings(conn, repo.root, run, "T-1")] == ["B"]
+    # a retracted finding needs no answer; the confirmed-pending one still does
+    r1 = j[("R-1", "initial")]
+    reviews.respond(repo.root, conn, run_id, {"job_id": r1["job_id"], "scope_id": "T-1",
+                                              "candidate_id": r1["candidate_id"], "responses": []})
+    r2 = j[("R-2", "initial")]
+    with pytest.raises(MaestroError) as e:
+        reviews.respond(repo.root, conn, run_id, {"job_id": r2["job_id"], "scope_id": "T-1",
+                                                  "candidate_id": r2["candidate_id"], "responses": []})
+    assert e.value.code == "missing_responses"

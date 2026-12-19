@@ -174,3 +174,70 @@ def test_real_mode_c_default_cap_parks_the_run(tmp_path, capsys, stub_clis):  # 
     assert code == 2 and out["final_state"] == "needs_decision"
     assert sum(out["invocations"].values()) == 6 and len(stub_clis()) == 6
     assert out["next_command"].startswith("./dev/flow decide") and Path(out["metrics"]).is_file()
+
+
+def _scenario(p, **steps):
+    path = p.root / "orchestration" / "fake-scenario.json"
+    doc = json.loads(path.read_text())
+    path.write_text(json.dumps({**doc, **steps}))
+    return doc
+
+
+def test_a_minor_finding_is_reported_but_does_not_force_a_fix_round(tmp_path):
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
+    minor = {**doc["codex_reviewer#1"]["findings"][0], "severity": "minor"}
+    _scenario(p, **{"claude_lead#1": doc["claude_lead#2"], "codex_reviewer#1": {"findings": [minor]}})
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["state"] == "done" and [[f["id"] for f in r["findings"]] for r in out["rounds"]] == [["F-01"]]
+    assert _calls(p.conn, run_id) == {"claude_lead.implement": 1, "codex_reviewer.review": 1}
+
+
+def test_failed_checks_send_the_lead_back_with_the_check_output(tmp_path, monkeypatch):
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
+    broken = {**doc["claude_lead#2"]["write"]}
+    broken["calc/stats.py"] = broken["calc/stats.py"].replace("return 0.0", "return 1.0")  # test_mean_empty fails
+    _scenario(p, **{"claude_lead#1": {"write": broken}, "codex_reviewer#1": {"findings": []}})
+    prompts = []
+    real = reviews.prompts.lead
+    monkeypatch.setattr(reviews.prompts, "lead", lambda pk, t, prev: prompts.append(prev) or real(pk, t, prev))
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["state"] == "done", out
+    assert _calls(p.conn, run_id) == {"claude_lead.implement": 2, "codex_reviewer.review": 1}
+    assert prompts[0] == [] and [f["id"] for f in prompts[1]] == ["CHECKS"]
+    assert "test_mean_empty" in prompts[1][0]["evidence"]  # the failing test's output reached the lead
+
+
+def test_failed_checks_stop_once_the_round_cap_is_spent(tmp_path):
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
+    broken = {**doc["claude_lead#2"]["write"]}
+    broken["calc/stats.py"] = broken["calc/stats.py"].replace("return 0.0", "return 1.0")
+    steps = {f"claude_lead#{i}": {"write": {**broken, "calc/stats.py": broken["calc/stats.py"] + f"# {i}\n"}}
+             for i in range(1, 6)}
+    _scenario(p, **steps)
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["outcome"]["stopped"] == "review_not_started" and out["outcome"]["reason"] == "checks_not_passed"
+    cap = reviews._limits(p.conn, run_id, reviews.plan_of(p.conn, p.root, store.get_run(p.conn, run_id)))[0]
+    assert _calls(p.conn, run_id) == {"claude_lead.implement": cap + 1}
+
+
+def test_a_lead_that_commits_its_own_work_is_accepted(tmp_path, monkeypatch):
+    import subprocess
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    real = reviews._invoke
+
+    def invoke_and_commit(root, name, cfg, method, n, job_id, attempt_id, cwd, call, **kw):
+        res = real(root, name, cfg, method, n, job_id, attempt_id, cwd, call, **kw)
+        if method == "implement":
+            subprocess.run(["git", "-C", str(cwd), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(cwd), "-c", "user.name=lead", "-c", "user.email=lead@example.invalid",
+                            "commit", "-qm", "lead's own commit"], check=True)
+        return res
+    monkeypatch.setattr(reviews, "_invoke", invoke_and_commit)
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["state"] == "done", out
+    ev = [json.loads(r[0]) for r in p.conn.execute(
+        "SELECT payload FROM events WHERE run_id=? AND type='lead_committed' ORDER BY seq", (run_id,))]
+    assert [e.get("committed_by") for e in ev] == ["lead", "lead"]
