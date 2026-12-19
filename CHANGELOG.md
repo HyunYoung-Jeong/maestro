@@ -6,6 +6,7 @@ Fixes from an independent review of v0.4.2 (Gemini via agy).
 
 - **Review loop (ADR-0015):** only `blocking` and `major` findings force a fix round; `minor` ones are reported. A finding retracted by a later review phase needs no answer or fix. When the registered checks fail, the lead gets a fix call with the failing output, instead of `drive` re-checking the same commit. A lead that commits its own in-scope work is accepted.
 - **Interactive controller:** a lead's round-2 prompt is readable by Claude (`--add-dir` covers the task's attempts); an end of turn that arrives while Maestro waits out a menu no longer completes the next turn; an app that exits while showing a menu fails the call at once; the menu and usage-limit checks match only real footer and banner lines, not code on screen; `drive` waits for interactive reviews by the interactive timeout, and a review's JSON follow-up shares its deadline; `resume --restart` settles an interrupted interactive review and stops its app.
+- **Upgrading:** finish or cancel runs in progress first; the lead slot count changed (ADR-0015 amendment).
 - **Tests and docs:** the template tests no longer need `slack_sdk`; `pytest` now runs the package tests too; `doctor` labels and the real-call total corrected (P1–P4's 31 calls had been left out).
 
 ## 0.4.2 — 2026-12-19

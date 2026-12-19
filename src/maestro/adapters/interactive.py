@@ -62,6 +62,7 @@ def _load(path: Path) -> dict:
 
 
 CONTROLLER_FILE = "controller"
+SETTLE_LOCK_S = 5
 
 
 def is_interactive_attempt(attempt: Path) -> bool:
@@ -74,15 +75,23 @@ def settle(root: Path, attempt: Path) -> None:
     is left alone."""
     signal = str(Path(attempt) / SIGNAL)
     for state_file in _state_dir(root).glob("*.json"):
-        state = _load(state_file)
-        if state.get("signal") != signal:
+        if _load(state_file).get("signal") != signal:
             continue
-        started = terminal.tmux(state.get("socket"), "display-message", "-p", "-t", state["pane"],
-                                "#{pane_start_command}", check=False)
-        if state.get("launch") and state["launch"] in started:
-            terminal.tmux(state.get("socket"), "respawn-pane", "-k", "-t", state["pane"],
-                          'exec "${SHELL:-/bin/sh}"', check=False)
-        state_file.write_text("{}", "utf-8")
+        try:  # under the pane lock, so no other call launches its app in between
+            with Interactive(root, state_file.stem)._pane_lock(time.monotonic() + SETTLE_LOCK_S):
+                state = _load(state_file)  # again, under the lock
+                if state.get("signal") != signal:
+                    continue
+                started = terminal.tmux(state.get("socket"), "display-message", "-p", "-t", state["pane"],
+                                        "#{pane_start_command}", check=False)
+                if state.get("launch") and state["launch"] in started:
+                    terminal.tmux(state.get("socket"), "respawn-pane", "-k", "-t", state["pane"],
+                                  'exec "${SHELL:-/bin/sh}"', check=False)
+                state_file.write_text("{}", "utf-8")
+        except TimeoutError:
+            from .. import MaestroError
+            raise MaestroError(f"the {state_file.stem} pane is busy; retry the restart", code="attempt_state_unknown",
+                               attempt_id=Path(attempt).name) from None
 
 
 def timeout_s(root: Path) -> float:
@@ -289,7 +298,7 @@ class Interactive:
                 told = True
             if time.monotonic() - t0 >= timeout:
                 return "timeout"
-            time.sleep(POLL_S)
+            time.sleep(max(0.0, min(POLL_S, t0 + timeout - time.monotonic())))
         return "ok"
 
     def _locked_turn(self, res, role_cfg, key, workdir, attempt, pfile, message, timeout, t0,
@@ -313,8 +322,19 @@ class Interactive:
                 else:
                     res.fail("timeout", f"the {self.name} app showed a menu until the timeout; answer it in its pane")
                 return None
-            # F-05: an end of turn that came while we waited (the human used the app) is not this turn's
-            start = len(_signal_lines(signal))
+            # one snapshot after the wait: the app may have exited meanwhile, and an end of turn that came
+            # while we waited (the human used the app) is not this turn's
+            lines = _signal_lines(signal)
+            if any(d.get("maestro_exited") == state["launch"] for d in lines):
+                res.duration_s = round(time.monotonic() - t0, 3)
+                res.fail("aborted", f"the {self.name} app exited before the message was sent")
+                state_file.write_text("{}", "utf-8")
+                return None
+            if time.monotonic() - t0 >= timeout:  # the menu cleared after the deadline
+                res.duration_s = round(time.monotonic() - t0, 3)
+                res.fail("timeout", f"no time left to send the message after {timeout:.0f}s")
+                return None
+            start = len(lines)
             terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
             terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
             res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
@@ -343,9 +363,9 @@ class Interactive:
                 res.fail("isolation_unavailable", str(e))
                 return None
             env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
+            state_file.write_text(json.dumps(state), "utf-8")  # before the launch: settle() can always attribute it
             terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
                           self._launch_cmd(argv, env, signal, state["launch"]))
-            state_file.write_text(json.dumps(state), "utf-8")
             res.argv = [*argv[:-1], f"<prompt: {pfile}>"]
             res.env_keys = sorted(env)
         res.cwd, res.session_id = str(workdir), state["session"] or None
@@ -434,10 +454,12 @@ class Interactive:
             left = timeout - (res.duration_s or 0)
             if left <= 0:
                 return res.fail("timeout", f"no time left for a follow-up after {timeout:.0f}s")
+            first = res.duration_s or 0
             text = self._turn(res, role_cfg, key, Path(packet_dir),
                               "Your last reply was not a JSON object. Reply again with ONLY the JSON object that "
                               "matches the JSON Schema at the end of the file you were asked to read.",
                               out_dir, left, review=True, isolation=sandbox, continue_only=True)
+            res.duration_s = round(first + (res.duration_s or 0), 3)
             if text is None:
                 return res
             doc = last_json(text)

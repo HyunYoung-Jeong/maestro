@@ -193,34 +193,69 @@ def test_a_minor_finding_is_reported_but_does_not_force_a_fix_round(tmp_path):
     assert _calls(p.conn, run_id) == {"claude_lead.implement": 1, "codex_reviewer.review": 1}
 
 
+def _broken(p, mark=""):
+    """claude_lead#n writes code whose test_mean_empty fails (printing `mark` on failure)."""
+    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
+    w = {**doc["claude_lead#2"]["write"]}
+    w["calc/stats.py"] = w["calc/stats.py"].replace("return 0.0", "return 1.0")
+    w["tests/test_stats.py"] = w["tests/test_stats.py"].replace(
+        "self.assertEqual(mean([]), 0.0)", f"self.assertEqual(mean([]), 0.0, {mark!r})")
+    return doc, w
+
+
+def _capture_prompts(monkeypatch):
+    rendered = []
+    real = reviews.prompts.lead
+    monkeypatch.setattr(reviews.prompts, "lead", lambda pk, t, prev: rendered.append(real(pk, t, prev)) or rendered[-1])
+    return rendered
+
+
 def test_failed_checks_send_the_lead_back_with_the_check_output(tmp_path, monkeypatch):
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
-    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
-    broken = {**doc["claude_lead#2"]["write"]}
-    broken["calc/stats.py"] = broken["calc/stats.py"].replace("return 0.0", "return 1.0")  # test_mean_empty fails
+    doc, broken = _broken(p, "MARK-visible")
     _scenario(p, **{"claude_lead#1": {"write": broken}, "codex_reviewer#1": {"findings": []}})
-    prompts = []
-    real = reviews.prompts.lead
-    monkeypatch.setattr(reviews.prompts, "lead", lambda pk, t, prev: prompts.append(prev) or real(pk, t, prev))
+    rendered = _capture_prompts(monkeypatch)
     out = drive.drive(p.root, p.conn, run_id)
     assert out["state"] == "done", out
     assert _calls(p.conn, run_id) == {"claude_lead.implement": 2, "codex_reviewer.review": 1}
-    assert prompts[0] == [] and [f["id"] for f in prompts[1]] == ["CHECKS"]
-    assert "test_mean_empty" in prompts[1][0]["evidence"]  # the failing test's output reached the lead
+    assert "CHECKS" not in rendered[0]
+    assert "unit failed (exit 1)" in rendered[1] and "test_mean_empty" in rendered[1] and "MARK-visible" in rendered[1]
 
 
-def test_failed_checks_stop_once_the_round_cap_is_spent(tmp_path):
+def test_check_output_with_a_canary_never_reaches_the_lead(tmp_path, monkeypatch):
     p, run_id = prepare("claude_lead", str(tmp_path / "d"))
-    doc = json.loads((p.root / "orchestration" / "fake-scenario.json").read_text())
-    broken = {**doc["claude_lead#2"]["write"]}
-    broken["calc/stats.py"] = broken["calc/stats.py"].replace("return 0.0", "return 1.0")
-    steps = {f"claude_lead#{i}": {"write": {**broken, "calc/stats.py": broken["calc/stats.py"] + f"# {i}\n"}}
-             for i in range(1, 6)}
-    _scenario(p, **steps)
+    cfg = p.root / "orchestration" / "config.toml"
+    cfg.write_text(cfg.read_text() + '\n[packets]\ncanaries = ["CANARY-LOG-7f3a"]\n')
+    doc, broken = _broken(p, "CANARY-LOG-7f3a")
+    _scenario(p, **{"claude_lead#1": {"write": broken}, "codex_reviewer#1": {"findings": []}})
+    rendered = _capture_prompts(monkeypatch)
+    drive.drive(p.root, p.conn, run_id)
+    assert "unit failed" in rendered[1] and "CANARY-LOG-7f3a" not in rendered[1] and "log withheld" in rendered[1]
+
+
+def test_failed_checks_stop_once_the_round_cap_is_spent_also_on_a_rerun(tmp_path):
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    doc, broken = _broken(p)
+    _scenario(p, **{f"claude_lead#{i}": {"write": {**broken, "calc/stats.py": broken["calc/stats.py"] + f"# {i}\n"}}
+                    for i in range(1, 8)})
     out = drive.drive(p.root, p.conn, run_id)
     assert out["outcome"]["stopped"] == "review_not_started" and out["outcome"]["reason"] == "checks_not_passed"
     cap = reviews._limits(p.conn, run_id, reviews.plan_of(p.conn, p.root, store.get_run(p.conn, run_id)))[0]
     assert _calls(p.conn, run_id) == {"claude_lead.implement": cap + 1}
+    again = drive.drive(p.root, p.conn, run_id)  # a rerun buys no more fix calls
+    assert again["outcome"]["stopped"] == "checks_not_passed"
+    assert _calls(p.conn, run_id) == {"claude_lead.implement": cap + 1}
+
+
+def test_checks_the_lead_cannot_fix_stop_without_looping(tmp_path):
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    cfg = p.root / "orchestration" / "config.toml"
+    text = cfg.read_text()
+    start = text.index("command = [", text.index("[checks.unit]"))
+    cfg.write_text(text[:start] + 'command = ["/nonexistent/tool"]' + text[text.index("\n", start):])
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["outcome"]["stopped"] == "review_not_started" and out["outcome"]["reason"] == "checks_not_passed"
+    assert _calls(p.conn, run_id) == {"claude_lead.implement": 1}
 
 
 def test_a_lead_that_commits_its_own_work_is_accepted(tmp_path, monkeypatch):
@@ -266,3 +301,19 @@ def test_the_lead_prompt_carries_the_whole_packet(tmp_path, monkeypatch):
     text = prompts.lead(extra, {"task_id": "T-1", "deliverable": "x", "owned_paths": ["calc/"]}, [])
     assert "<<<FILE context/docs/decisions/D-1.md (repository: decision)\nCANARY-DECISION use UTC\n" in text
     assert "CANARY-MEMORY retry twice" in text
+
+
+def test_an_empty_commit_by_the_lead_earns_no_review(tmp_path, monkeypatch):
+    import subprocess
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    _scenario(p, **{"claude_lead#1": {"write": {}}})
+    real = reviews._invoke
+
+    def invoke_and_commit_nothing(root, name, cfg, method, n, job_id, attempt_id, cwd, call, **kw):
+        res = real(root, name, cfg, method, n, job_id, attempt_id, cwd, call, **kw)
+        subprocess.run(["git", "-C", str(cwd), "-c", "user.name=lead", "-c", "user.email=lead@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "nothing"], check=True)
+        return res
+    monkeypatch.setattr(reviews, "_invoke", invoke_and_commit_nothing)
+    out = drive.drive(p.root, p.conn, run_id)
+    assert out["state"] == "needs_decision" and out["decision_reason"] == "lead_no_changes"

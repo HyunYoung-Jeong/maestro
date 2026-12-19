@@ -3,6 +3,7 @@
 import json
 import shutil
 import sqlite3
+import sys
 import time
 from pathlib import Path
 import subprocess
@@ -276,3 +277,52 @@ def test_restart_settles_an_interactive_attempt_and_stops_its_app(tmp_path, monk
     assert json.loads((state_dir / "codex.json").read_text()) == {}
     assert json.loads((state_dir / "claude.json").read_text())["launch"] == "L2"  # another call's app: untouched
     assert ("respawn-pane", "-k", "-t", "%3", 'exec "${SHELL:-/bin/sh}"') in calls
+
+
+def test_an_app_that_exits_while_its_menu_clears_gets_no_keys(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    it = interactive.Interactive(tmp_path, "codex")
+    signal = tmp_path / "stdout"
+    signal.write_text("")
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"key": "k", "launch": "L1", "signal": str(signal), "pane": "%3",
+                                                      "socket": None, "tmux_session": "s", "session": ""}))
+    monkeypatch.setattr(it, "_studio", lambda: {"panes": {"codex": "%3"}, "socket": None, "session": "s"})
+    monkeypatch.setattr(it, "_alive", lambda *a: True)
+
+    def wait(*a):  # the menu clears, but the app had exited
+        signal.write_text(json.dumps({"maestro_exited": "L1"}) + "\n")
+        return "ok"
+    monkeypatch.setattr(it, "_wait_for_input", wait)
+    sent = []
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda sock, *a, **k: sent.append(a) or "")
+    from maestro.adapters.base import new_result
+    res = new_result("codex", {"model_id": "m"}, "j", "A-1", tmp_path)
+    out = it._locked_turn(res, {}, "k", tmp_path, tmp_path, tmp_path / "p", "msg", 30, time.monotonic(),
+                          False, None, False)
+    assert out is None and res.failure == "aborted" and not [a for a in sent if a[0] == "send-keys"]
+
+
+def test_restart_does_not_touch_a_pane_another_call_holds(tmp_path, monkeypatch):
+    from maestro import MaestroError
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1", "pane": "%3"}))
+    monkeypatch.setattr(interactive, "SETTLE_LOCK_S", 0.3)
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda *a, **k: pytest.fail("touched a busy pane"))
+    holder = subprocess.Popen([sys.executable, "-c", f"""
+import fcntl, time
+f = open({str(state_dir / 'codex.lock')!r}, 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)"""],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(MaestroError) as e:
+            interactive.settle(tmp_path, attempt)
+        assert e.value.code == "attempt_state_unknown"
+        assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"  # left for the retry
+    finally:
+        holder.kill()

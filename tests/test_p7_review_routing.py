@@ -348,3 +348,19 @@ def test_a_finding_retracted_by_a_later_phase_needs_no_answer_and_no_fix(repo, s
         reviews.respond(repo.root, conn, run_id, {"job_id": r2["job_id"], "scope_id": "T-1",
                                                   "candidate_id": r2["candidate_id"], "responses": []})
     assert e.value.code == "missing_responses"
+
+
+def test_answers_wait_until_the_rounds_verdicts_are_final(repo, spawned, monkeypatch):
+    steps = [{"findings": [finding("F-01", "A")]}, {"findings": []}, {"findings": []},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "retracted", "not a bug")]},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "confirmed", "it is a bug")]}]
+    run_id, conn = dual_run(repo, steps)
+    no_advance(monkeypatch)  # initial results stored; reveal and reconciliation not started
+    drive(repo, run_id)
+    assert store.get_run(conn, run_id)["state"] == "reviewing"
+    r1 = jobs_by(conn, run_id)[("R-1", "initial")]
+    assert r1["state"] == "done"
+    with pytest.raises(MaestroError) as e:  # an empty answer now would miss a finding reopened later
+        reviews.respond(repo.root, conn, run_id, {"job_id": r1["job_id"], "scope_id": "T-1",
+                                                  "candidate_id": r1["candidate_id"], "responses": []})
+    assert e.value.code == "results_not_ready"

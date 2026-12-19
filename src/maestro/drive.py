@@ -142,7 +142,8 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
                           for f in reviews._open_findings(conn, root, j)]})
         if not resp.get("idempotent"):  # ponytail: event after respond's tx; the response note is authoritative
             _event(conn, run_id, "drive_findings_answered",
-                   {"job_id": j["job_id"], "policy": POLICY, "finding_ids": [f["id"] for f in findings]})
+                   {"job_id": j["job_id"], "policy": POLICY,
+                    "finding_ids": [f["id"] for f in reviews._open_findings(conn, root, j)]})
     cand = conn.execute("SELECT candidate_sha FROM candidates WHERE run_id=? AND candidate_id=?",
                         (run_id, jobs[0]["candidate_id"])).fetchone()
     out = {"round": jobs[0]["round"], "job_id": jobs[0]["job_id"], "candidate_sha": cand and cand[0],
@@ -202,10 +203,12 @@ def _drive(root: Path, conn, run_id: str, max_rounds: int | None, retry_failed_l
                 if req.get("integration_prepared"):  # integrator glue: a headless integrator adds none
                     req = reviews.request_review(root, conn, run_id)
                 if req["state"] != "reviewing":
-                    if req.get("reason") == "checks_not_passed" and all(  # the lead fixes them, within the round cap
-                            len(reviews._failed_checks(conn, root, store.get_run(conn, run_id), t))
-                            <= reviews._limits(conn, run_id, plan)[0] for t in tasks):
-                        continue
+                    run = store.get_run(conn, run_id)
+                    if req.get("reason") == "checks_not_passed" and any(  # failed checks the lead can fix, capped
+                            (n := reviews.checks_fixes_owed(conn, root, run, t)) is not None
+                            and n <= reviews._limits(conn, run_id, plan)[0]
+                            and reviews.lead_slot_status(root, conn, run, t)["status"] == "owed" for t in tasks):
+                        continue  # progress: the next pass makes a lead call (a missing tool or empty check list never loops)
                     outcome = {"stopped": "review_not_started", "state": req["state"], "reason": req.get("reason")}
                     break
                 started += 1
