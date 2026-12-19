@@ -357,13 +357,11 @@ class Interactive:
             try:
                 argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
                 if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
-                    # Codex writes only its home, and nothing there that steers later sessions (F-01)
-                    write_only = [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")] \
-                        if self.name == "codex" else None
+                    # Codex writes only its home, and nothing there that later sessions load or run (F-01)
                     names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
                     spec, readable, steering = sb.for_adapter(isolation, self.name, interactive=True)
-                    argv = [*sb.wrapper(spec, attempt, write_only, io=tuple(names), read_files=readable,
-                                        no_write=steering), *argv]
+                    argv = [*sb.wrapper(spec, attempt, [str(sb.codex_home())] if self.name == "codex" else None,
+                                        io=tuple(names), read_files=readable, no_write=steering), *argv]
                     res.extra["sandbox"] = "outer_seatbelt"
             except Refusal as r:
                 res.fail(r.kind, r.detail)
@@ -372,6 +370,8 @@ class Interactive:
                 res.fail("isolation_unavailable", str(e))
                 return None
             env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
+            if self.name == "codex" and isolation is not None:  # the home its profile protects, not the pane's
+                env["CODEX_HOME"] = str(sb.codex_home())
             state_file.write_text(json.dumps(state), "utf-8")  # before the launch: settle() can always attribute it
             terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
                           self._launch_cmd(argv, env, signal, state["launch"]))

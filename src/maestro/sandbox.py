@@ -75,9 +75,21 @@ def secret_paths() -> tuple[str, ...]:
     return tuple(str(home / p) for p in SECRET_HOME_PATHS)
 
 
-# What in ~/.codex would steer later Codex sessions (instructions, settings, rules, skills, hooks).
+# What in ~/.codex an interactive Codex reviewer may not write: everything later sessions load or run
+# (instructions, settings, rules, skills, plugins, memories, goals, plans, packages, tools). A denylist:
+# an allowlist of the session files (sessions, logs, state, caches) did not let codex-cli 0.177.4 start a
+# thread under the seatbelt, and which write it needed left no trace (ADR-0017).
 CODEX_STEERING = ("AGENTS.md", "AGENTS.override.md", "config.toml", "rules", "skills", "plugins", "prompts",
-                  "hooks", "hooks.json")
+                  "hooks", "hooks.json", "memories", "memories_1.sqlite", "memories_1.sqlite-wal",
+                  "memories_1.sqlite-journal", "goals_1.sqlite", "goals_1.sqlite-wal", "goals_1.sqlite-shm",
+                  "goals_1.sqlite-journal", "plans", "packages", "vendor_imports", "node_repl/repl", "computer-use",
+                  "code-review-plugin", "browser", "worktrees", "chrome-native-hosts-v2.json",
+                  "cloud-config-bundle-cache.json")
+
+
+def codex_home() -> Path:
+    """The human's Codex home, as the interactive app gets it (the pane inherits this environment)."""
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
 def for_adapter(spec: "Spec", adapter: str, interactive: bool = False) -> tuple["Spec", list[str], list[str]]:
@@ -86,13 +98,12 @@ def for_adapter(spec: "Spec", adapter: str, interactive: bool = False) -> tuple[
     - headless Codex: its CODEX_HOME is a temp dir, so ~/.codex is denied except auth.json;
     - interactive Codex: the app runs with the human's ~/.codex (with a fresh home the codex-cli 0.177.4
       TUI starts an app server that needs `ps`, which the seatbelt refuses), so ~/.codex stays readable and
-      writable for sessions, logs and state, but nothing that steers later sessions can be written (F-01);
+      writable, except CODEX_STEERING (F-01): the third value is that no-write list;
     - Claude: none of ~/.codex; ~/.claude stays readable (its settings and sign-in state)."""
     home = Path.home()
     claude = (str(home / ".claude"), str(home / ".claude.json"))
     if adapter == "codex" and interactive:
-        codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
-        return replace(spec, deny=(*spec.deny, *claude)), [], [str(codex_home / p) for p in CODEX_STEERING]
+        return replace(spec, deny=(*spec.deny, *claude)), [], [str(codex_home() / p) for p in CODEX_STEERING]
     if adapter == "codex":
         return replace(spec, deny=(*spec.deny, str(home / ".codex"), *claude)), [str(home / ".codex" / "auth.json")], []
     if adapter == "claude":
@@ -137,7 +148,7 @@ def profile(spec: Spec, write_only: list | None = None, io_files: list | None = 
     `read_files`: single files readable although a denied path holds them (Codex's auth.json)."""
     packet = _real(spec.packet)
     lines = ["(version 1)", "(allow default)"]
-    deny = [*spec.deny, *(p for p in secret_paths() if os.path.lexists(p))]  # realpath needs the path to exist
+    deny = [*spec.deny, *secret_paths()]  # also those created later: a missing path is denied as well
     lines += [f"(deny file-read* file-write* (subpath {_lit(p)}))" for p in deny]
     lines.append(f'(deny file-read* file-write* (regex #"/{PACKET_PREFIX}"))')  # every packet, wherever it lives
     if write_only is not None:
@@ -147,7 +158,7 @@ def profile(spec: Spec, write_only: list | None = None, io_files: list | None = 
     lines.append(f"(allow file-read* (subpath {_lit(packet)}))")  # ...but its own, read-only
     if read_files:
         lines.append("(allow file-read* " + " ".join(f"(literal {_lit(p)})" for p in read_files) + ")")
-    if no_write:  # last: the later rule wins over the write_only allowance
+    if no_write:  # after the write_only allowance: the later rule wins
         lines.append("(deny file-write* " + " ".join(f"(subpath {_lit(p)})" for p in no_write) + ")")
     if io_files:
         lines.append("(allow file-read* file-write* " + " ".join(f"(literal {_lit(p)})" for p in io_files) + ")")
