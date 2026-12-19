@@ -160,7 +160,8 @@ def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
     if mode not in MVP_MODES:
         _fail("plan", f"mode {mode!r} is not supported (supported: {list(MVP_MODES)})")
     if plan["specialist_jobs"]:
-        _fail("plan", "specialist_jobs are not supported yet; use []")
+        _fail("plan", "specialist_jobs must be []: submit specialist jobs with `flow specialists ID --submit FILE` "
+                      "(ADR-0009)")
 
     tasks = plan["tasks"]
     task_ids = [t["task_id"] for t in tasks]
@@ -217,7 +218,10 @@ def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
         _fail("plan", f"checks not registered in orchestration/config.toml: {unregistered}")
 
     b = plan["budget"]
-    per_round = 2 if mode == "parallel" else 1
+    # every phase of every required slot is a call (reviews.calls_per_round): fail at submit, not after the lead
+    per_round = max(2 if mode == "parallel" else 1,
+                    sum(len(s["phases"]) for s in plan["review_slots"] if s["required"]))
     if b["max_review_calls"] < b["max_review_rounds"] * per_round:
-        _fail("plan", f"budget: max_review_calls must be >= {per_round} per review round")
+        _fail("plan", f"budget: max_review_calls must be >= {per_round} per review round "
+                      f"(every phase of every required review slot)")
     return plan

@@ -89,6 +89,16 @@ def test_studio_is_reused_and_drive_is_typed_into_the_console(tmp_path, sock, mo
                                capture_output=True, text=True).stdout
     assert "agy is not installed" in conductor  # no agy on this PATH: the pane says so, nothing is started
     assert main(["start", "--studio", "--socket", sock, "--no-attach", "--drive", "nope"]) != 0
+    capsys.readouterr()
+    subprocess.run(["tmux", "-L", sock, "send-keys", "-t", first["panes"]["console"], "sleep 30", "Enter"])
+    time.sleep(0.5)  # F-22: a command still running in the console gets nothing typed into it
+    screen = lambda: subprocess.run(["tmux", "-L", sock, "capture-pane", "-p", "-t", first["panes"]["console"]],
+                                    capture_output=True, text=True).stdout
+    before = screen()
+    assert main(["start", "--studio", "--socket", sock, "--no-attach", "--drive", "r-0123456789ab"]) != 0
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "console_busy"
+    time.sleep(0.5)
+    assert screen() == before
 
 
 def test_last_json_takes_the_object_the_reply_ends_with():

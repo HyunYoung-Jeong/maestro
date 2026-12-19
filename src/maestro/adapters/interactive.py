@@ -38,7 +38,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import MaestroError, terminal
+from .. import MaestroError
+from .. import terminal
+from ..artifacts import replace_file
 from .. import sandbox as sb
 from .base import Budget, EFFORT_FLAGS, InvocationResult, Refusal, check_payload, new_result, resolve_model
 
@@ -94,7 +96,7 @@ def settle(root: Path, attempt: Path) -> None:
                     if not any(m in str(e) for m in GONE_MARKS):
                         raise MaestroError(f"could not stop the {state_file.stem} app of {Path(attempt).name}: {e}",
                                            code="attempt_state_unknown", attempt_id=Path(attempt).name) from None
-                state_file.write_text("{}", "utf-8")
+                replace_file(state_file, b"{}")
         except TimeoutError:
             raise MaestroError(f"the {state_file.stem} pane is busy; retry the restart", code="attempt_state_unknown",
                                attempt_id=Path(attempt).name) from None
@@ -324,7 +326,7 @@ class Interactive:
                 res.duration_s = round(time.monotonic() - t0, 3)
                 if waited == "exited":
                     res.fail("aborted", f"the {self.name} app exited while it showed a menu")
-                    state_file.write_text("{}", "utf-8")
+                    replace_file(state_file, b"{}")
                 else:
                     res.fail("timeout", f"the {self.name} app showed a menu until the timeout; answer it in its pane")
                 return None
@@ -334,7 +336,7 @@ class Interactive:
             if any(d.get("maestro_exited") == state["launch"] for d in lines):
                 res.duration_s = round(time.monotonic() - t0, 3)
                 res.fail("aborted", f"the {self.name} app exited before the message was sent")
-                state_file.write_text("{}", "utf-8")
+                replace_file(state_file, b"{}")
                 return None
             if time.monotonic() - t0 >= timeout:  # the menu cleared after the deadline
                 res.duration_s = round(time.monotonic() - t0, 3)
@@ -372,7 +374,7 @@ class Interactive:
             env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
             if self.name == "codex" and isolation is not None:  # the home its profile protects, not the pane's
                 env["CODEX_HOME"] = str(sb.codex_home())
-            state_file.write_text(json.dumps(state), "utf-8")  # before the launch: settle() can always attribute it
+            replace_file(state_file, json.dumps(state).encode())  # before the launch: settle() can always attribute it
             terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
                           self._launch_cmd(argv, env, signal, state["launch"]))
             res.argv = [*argv[:-1], f"<prompt: {pfile}>"]
@@ -386,7 +388,7 @@ class Interactive:
                 if doc.get("maestro_exited") == state["launch"]:
                     res.duration_s = round(time.monotonic() - t0, 3)
                     res.fail("aborted", f"the {self.name} app exited before finishing the turn")
-                    state_file.write_text("{}", "utf-8")
+                    replace_file(state_file, b"{}")
                     return None
                 if (self.name == "claude" and doc.get("hook_event_name") == "Stop"
                         and doc.get("session_id") == state["session"]):
@@ -397,7 +399,7 @@ class Interactive:
                         and any(str(m).strip() == message for m in doc.get("input-messages") or [])):
                     if doc.get("thread-id") and doc["thread-id"] != state["session"]:
                         state = {**state, "session": doc["thread-id"]}
-                        state_file.write_text(json.dumps(state), "utf-8")
+                        replace_file(state_file, json.dumps(state).encode())
                     res.session_id = state["session"] or None
                     res.duration_s = round(time.monotonic() - t0, 3)
                     return doc.get("last-assistant-message") or ""
@@ -406,7 +408,7 @@ class Interactive:
                 res.fail("timeout", f"no finished turn from the {self.name} app after {timeout:.0f}s "
                          "(the app is left open in its pane; the next call starts a fresh one)")
                 # never continue this session: its late end of turn would complete the next call
-                state_file.write_text("{}", "utf-8")
+                replace_file(state_file, b"{}")
                 return None
             if time.monotonic() - checked >= SCREEN_CHECK_S:
                 checked = time.monotonic()
@@ -414,7 +416,7 @@ class Interactive:
                 if line := limit_line(screen):  # the turn will not finish: fail now, not at the timeout
                     res.duration_s = round(time.monotonic() - t0, 3)
                     res.fail("aborted", f"the {self.name} app hit its usage limit: {line}")
-                    state_file.write_text("{}", "utf-8")
+                    replace_file(state_file, b"{}")
                     return None
                 low = screen.lower()
                 if not hinted and "trust" in low and any(w in low for w in ("folder", "project", "repository")):

@@ -295,9 +295,10 @@ def context_cmd(p: Project, args) -> dict:
             raise MaestroError(f"task {args.task!r} is not in the plan", code="unknown_task")
         slot = next((s for s in plan["review_slots"] if s["slot_id"] == req.get("slot_id")), None)
         dest = slot["reviewer"] if req.get("requester_role") == "reviewer" and slot else task["owner"]
-        mem = None
-        if req.get("level") in ("L2", "L3"):
-            mem = reviews._memory(p.conn, p.root, run, role=str(req.get("requester_role")), level=req["level"],
+        mem = None  # memory is retrieved (and a grant issued) only for a request that will be accepted (F-14)
+        if req.get("level") in ("L2", "L3") and \
+                context_routing.validate(p.conn, p.root, run_id, req)["status"] == "accepted":
+            mem = reviews._memory(p.conn, p.root, run, role=f"{dest}_{req['requester_role']}", level=req["level"],
                                   destination=dest, task_id=args.task, job_id=str(req.get("job_id")),
                                   query=str(req.get("purpose", "")))
         out = context_routing.handle(p.conn, p.root, run_id, req, destination=dest, memory=mem)
@@ -364,8 +365,12 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
 def reviews_cmd(p: Project, run_id: str) -> dict:
     p.run(run_id)
     reviews.reconcile(p.conn, run_id)
+    from . import metrics
     run = p.run(run_id)
     out = []
+    calls_by_job = {}
+    for c in metrics._invocations(p.conn, run_id):
+        calls_by_job.setdefault(c["job_id"], []).append(c)
     for j in p.conn.execute("SELECT * FROM review_jobs WHERE run_id=? ORDER BY plan_version, round, review_slot_id",
                             (run_id,)):
         job_plan = reviews._frozen_json(p.conn, p.root, run_id, f"plan-v{j['plan_version']}.json")
@@ -378,7 +383,8 @@ def reviews_cmd(p: Project, run_id: str) -> dict:
                     "stale": j["plan_version"] != run["plan_version"] or latest is None
                     or latest["candidate_id"] != j["candidate_id"],
                     "invocations": calls[0], "unfinished_invocations": calls[1] or 0,
-                    "responses": [dict(r) for r in resp], "cost": "unmeasured"})
+                    "responses": [dict(r) for r in resp],
+                    "cost_usd": metrics._usage(calls_by_job.get(j["job_id"], []))["cost_usd"]})
     return {"run_id": run_id, "state": run["state"], "jobs": out}
 
 

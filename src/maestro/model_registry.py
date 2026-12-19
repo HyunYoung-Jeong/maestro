@@ -54,6 +54,8 @@ def load_models(root: Path) -> dict:
     m = policy.get("max_attempts_per_job", 2)  # the primary plus at most one fallback, or one retry more
     if isinstance(m, bool) or not isinstance(m, int) or not 1 <= m <= 3:
         _bad("policy.max_attempts_per_job must be an integer from 1 to 3")
+    if policy.get("allow_unverified_effort", False) is not False:  # an effort is used only as effort_map sets it
+        _bad("policy.allow_unverified_effort must be false: Maestro never runs an unverified effort setting")
     return doc
 
 

@@ -295,3 +295,19 @@ def test_failed_dev_replacement_keeps_the_previous_override(tmp_path, remote, de
     p = d.bootstrap("--dev", broken, check=False)
     assert p.returncode != 0
     assert d.flow("doctor")["runtime"]["path"] == str(checkout.resolve())
+
+
+def test_check_pin_reports_a_declared_extra_that_is_not_installed(tmp_path, monkeypatch):  # F-17
+    real = install.metadata.distribution
+
+    def dist(name):
+        if name == "slack_sdk":
+            raise install.metadata.PackageNotFoundError(name)
+        return real(name)
+    monkeypatch.setattr(install.metadata, "distribution", dist)
+    cfg = pin_dir(tmp_path) / "orchestration" / "config.toml"
+    cfg.write_text(cfg.read_text() + 'extras = ["slack"]\n')
+    out = install.check_pin(tmp_path, pin_origin())
+    assert out["status"] == "mismatch" and any("slack_sdk" in p and "./dev/bootstrap" in p for p in out["problems"])
+    cfg.write_text(cfg.read_text().replace('["slack"]', '"slack"'))
+    assert install.check_pin(tmp_path, pin_origin())["status"] == "invalid_pin"

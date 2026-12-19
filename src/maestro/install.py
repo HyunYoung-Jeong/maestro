@@ -121,6 +121,29 @@ def supported_schemas() -> dict[str, list[int]]:
     return {k: sorted(v) for k, v in sorted(out.items())}
 
 
+def missing_extras(extras: list[str]) -> list[str]:
+    """Each declared `[runtime] extras` name whose packages are not installed (F-17)."""
+    if not extras:
+        return []
+    try:
+        reqs = metadata.distribution("maestro-runtime").requires or []
+    except metadata.PackageNotFoundError:
+        return []
+    out = []
+    for extra in extras:
+        names = [re.split(r"[\s;<>=!~\[]", r, maxsplit=1)[0] for r in reqs
+                 if re.search(rf"extra\s*==\s*[\"']{re.escape(extra)}[\"']", r)]
+        if not names:
+            out.append(f"extra {extra!r} is not an extra of maestro-runtime")
+            continue
+        for name in names:
+            try:
+                metadata.distribution(name)
+            except metadata.PackageNotFoundError:
+                out.append(f"extra {extra!r} needs {name}, which is not installed: run ./dev/bootstrap")
+    return out
+
+
 def check_pin(root: Path, org: dict | None = None) -> dict:
     """Compare the running runtime with the project's `[runtime]` pin. `problems` lists each wrong
     pin/version/schema combination with what to do; an empty list means the pin is honoured.
@@ -172,6 +195,11 @@ def check_pin(root: Path, org: dict | None = None) -> dict:
                             "run ./dev/bootstrap")
     elif org["source"] != "dev":
         problems.append("the runtime was not installed from the pin (no PEP 610 git origin): run ./dev/bootstrap")
+    extras = pin.get("extras", [])
+    if not isinstance(extras, list) or not all(isinstance(x, str) for x in extras):
+        invalid.append(f"pin extras must be a list of extra names such as [\"slack\"], not {extras!r}")
+    else:
+        problems += missing_extras(extras)
     out = {"pin": shown, "problems": [redact(p) for p in invalid + problems]}
     if invalid:
         return {"status": "invalid_pin", **out}

@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from . import MaestroError
+from .artifacts import replace_file
 from .artifacts import sha256
 from .context import git
 
@@ -112,6 +113,7 @@ def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_
 # send-keys -l (literal text), capture-pane -p -t, list-panes -t -F.
 STUDIO = "studio"
 STUDIO_PANES = ("conductor", "claude", "console", "codex")
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "-zsh", "-bash", "-sh"}
 
 
 def studio_file(root: Path) -> Path:
@@ -184,6 +186,11 @@ def studio(root: Path, socket: str | None = None, attach: bool | None = None, dr
         doc, created = _open_studio(root, socket, name, tm, target)
     tmux(socket, "select-window", "-t", f"{target}:={STUDIO}", cwd=root)
     if drive_run is not None:
+        busy = tmux(socket, "display-message", "-p", "-t", doc["panes"]["console"], "#{pane_current_command}",
+                    cwd=root)
+        if busy not in SHELLS:  # never type into a drive (or anything else) still running there
+            raise MaestroError(f"the console pane is busy ({busy or 'unknown'}): wait for it or stop it, then run "
+                               "start --drive again", code="console_busy", command=busy)
         tmux(socket, "send-keys", "-t", doc["panes"]["console"], f"{shlex.quote(FLOW)} drive {drive_run}",
              "Enter", cwd=root)
     out = {**doc, "created": created, "drive": drive_run, "attach": [*tm, "attach", "-t", target]}
@@ -226,5 +233,5 @@ def _open_studio(root: Path, socket: str | None, name: str, tm: list[str], targe
                       ("console", "echo " + hint(f"console: runs are driven here ({FLOW} drive RUN_ID)"))):
         tmux(socket, "send-keys", "-t", panes[role], cmd, "Enter", cwd=root)
     doc = {"schema_version": 1, "session": name, "socket": socket, "window": STUDIO, "panes": panes}
-    studio_file(root).write_text(json.dumps(doc, indent=2) + "\n", "utf-8")
+    replace_file(studio_file(root), (json.dumps(doc, indent=2) + "\n").encode())  # readers never see half of it
     return doc, True

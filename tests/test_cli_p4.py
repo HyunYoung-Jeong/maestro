@@ -41,6 +41,7 @@ def test_query_commands_and_context(repo):
     wait_done(repo, run_id, r["job_id"])
     jobs = repo.flow("reviews", run_id)["jobs"]
     assert len(jobs) == 1 and jobs[0]["state"] == "done" and jobs[0]["invocations"] == 1 and not jobs[0]["stale"]
+    assert jobs[0]["cost_usd"]["value"] is None and jobs[0]["cost_usd"]["reported_calls"] == 0  # F-22: as reported
     assert len(repo.flow("models", run_id)["invocations"]) == 2
     st = repo.flow("status", run_id)
     assert st["state"] == "responding" and st["next_command"] == f"./dev/flow respond {run_id} --file FILE"
@@ -103,3 +104,20 @@ def test_new_takes_memory_snapshot(repo):
     assert out["memory_snapshot"]["status"] == "ready"
     snap = json.loads((repo.root / ".maestro" / "runs" / out["run_id"] / "memory-snapshot-v1.json").read_text())
     assert snap["base_sha"] == out["base_sha"]
+
+
+def test_context_request_reads_memory_only_when_accepted_and_as_the_concrete_role(repo, monkeypatch):  # F-14
+    from maestro import reviews
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
+    repo.flow("context", run_id, "--task", "T-1")
+    snap_id = repo.flow("memory", "status", run_id)["snapshot_id"]
+    roles = []
+    real = reviews._memory
+    monkeypatch.setattr(reviews, "_memory", lambda *a, **kw: roles.append(kw["role"]) or real(*a, **kw))
+    req = {"requester_role": "lead", "job_id": "lead-T-1", "purpose": "look up retries", "snapshot_id": snap_id}
+    wide = repo.flow("context", "request", run_id, "--task", "T-1", "--file",
+                     repo.save("cr.json", {**req, "level": "L3"}))
+    assert wide["status"] == "rejected" and roles == []  # no grant for a request that is turned down
+    ok = repo.flow("context", "request", run_id, "--task", "T-1", "--file",
+                   repo.save("cr.json", {**req, "level": "L2"}))
+    assert ok["status"] == "accepted" and roles == ["claude_lead"]  # the role memory-policy scopes are keyed by

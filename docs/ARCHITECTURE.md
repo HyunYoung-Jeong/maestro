@@ -16,7 +16,7 @@
 ```
 
 ## Boundaries
-- **Runtime ↔ Memory:** the runtime depends only on `memory-interface`. It loads the provider by name from config and never imports `semantic-memory` directly. Providers have no approval, Slack, assignment or state-transition powers.
+- **Runtime ↔ Memory:** the runtime talks to providers through `memory-interface` and picks one by name from config. It also requires `semantic-memory`, whose File provider is the approved fallback and whose git-source helpers seed the memory (ADR-0001 C10 amendment). Providers have no approval, Slack, assignment or state-transition powers.
 - **Models ↔ Runtime:** models receive only hashed packets materialized by the runtime, never the database or credentials. Model output is data, not instructions.
 - **Source vs index:** Git docs, decisions and evidence are authoritative. Indexes and summaries are derived and can be rebuilt.
 - **Authority:** permission ceilings come from trusted role policy in code. Config can change models but cannot widen permissions.
