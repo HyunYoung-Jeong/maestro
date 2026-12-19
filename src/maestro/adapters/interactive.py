@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -63,8 +64,8 @@ def _load(path: Path) -> dict:
 def timeout_s(root: Path) -> float:
     from ..reviews import config
     t = config(root).get("review", {}).get("interactive_timeout_seconds", DEFAULT_TIMEOUT_S)
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or not t > 0:
-        raise MaestroError("[review] interactive_timeout_seconds must be a positive number", code="invalid_config")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not t > 0:
+        raise MaestroError("[review] interactive_timeout_seconds must be a positive finite number", code="invalid_config")
     return float(t)
 
 
@@ -85,10 +86,14 @@ def _signal_lines(path: Path) -> list[dict]:
 
 
 def last_json(text: str):
-    """The JSON object a reviewer's last message ends with: the whole text, a ```json fence, or the
-    last {...} block that parses. None if there is none."""
-    candidates = [text.strip()]
-    candidates += [m.group(1) for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, re.S)][::-1]
+    """The JSON object a reviewer's last message ENDS with: the whole text, a closing ```json fence,
+    or the shortest trailing {...} that parses. An earlier example in the reply is never taken.
+    None if the reply does not end with a JSON object."""
+    text = text.strip()
+    candidates = [text]
+    fence = re.search(r"```(?:json)?\s*\n(.*?)```\Z", text, re.S)
+    if fence:
+        candidates.append(fence.group(1))
     start = text.rfind("{")
     while start != -1:
         candidates.append(text[start:].strip())
@@ -109,6 +114,7 @@ class Interactive:
     def __init__(self, root: Path, name: str, out=None):
         self.root, self.name = Path(root), name
         self.say = out or (lambda m: print(m, file=sys.stderr, flush=True))
+        self._held = 0  # the pane lock is reentrant within this object (a review holds it across its turns)
 
     # -- pane and app ------------------------------------------------------------------------------
     def _studio(self) -> dict:
@@ -118,12 +124,32 @@ class Interactive:
         return terminal.studio(self.root, socket=doc.get("socket"), attach=False)
 
     @contextmanager
-    def _pane_lock(self):
+    def _pane_lock(self, deadline: float):
+        """Wait for the pane until `deadline` (monotonic), then raise TimeoutError. Released when the
+        file closes, also if this process dies."""
+        if self._held:
+            self._held += 1
+            try:
+                yield
+            finally:
+                self._held -= 1
+            return
         d = _state_dir(self.root)
         d.mkdir(parents=True, exist_ok=True)
         with open(d / f"{self.name}.lock", "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes (also if this process dies)
-            yield
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"the {self.name} pane stayed busy with another job") from None
+                    time.sleep(POLL_S)
+            self._held = 1
+            try:
+                yield
+            finally:
+                self._held = 0
 
     def _launch_cmd(self, argv: list[str], env: dict, signal: Path, launch: str) -> str:
         exited = json.dumps({"maestro_exited": launch})
@@ -169,84 +195,111 @@ class Interactive:
         # a follow-up into a running sandboxed app is typed in full: its profile allows only the files of its launch
         message = f"{' '.join(prompt.split())} {marker}" if continue_only else \
             f"Read the file {pfile} and do exactly what it says. {marker}"
+        res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        t0 = time.monotonic()  # the timeout covers waiting for the pane too
+        try:
+            with self._pane_lock(t0 + timeout):
+                return self._locked_turn(res, role_cfg, key, workdir, attempt, pfile, message, timeout, t0,
+                                         review, isolation, continue_only)
+        except TimeoutError as e:
+            res.duration_s = round(time.monotonic() - t0, 3)
+            res.fail("timeout", str(e))
+            return None
+
+    def _alive(self, state: dict, studio: dict, lines: list[dict]) -> bool:
+        """The recorded app is still the one running in this studio's pane: same tmux server, session
+        and pane, the pane was started with this launch's command, and no exit was recorded."""
+        launch = state.get("launch")
+        if not launch or any(d.get("maestro_exited") == launch for d in lines):
+            return False
+        if (state.get("socket"), state.get("tmux_session"), state.get("pane")) != \
+                (studio.get("socket"), studio["session"], studio["panes"][self.name]):
+            return False
+        started = terminal.tmux(studio.get("socket"), "display-message", "-p", "-t", state["pane"],
+                                "#{pane_start_command}", check=False)
+        return launch in started
+
+    def _locked_turn(self, res, role_cfg, key, workdir, attempt, pfile, message, timeout, t0,
+                     review, isolation, continue_only):
         studio = self._studio()
         pane, sock = studio["panes"][self.name], studio.get("socket")
         state_file = _state_dir(self.root) / f"{self.name}.json"
-        with self._pane_lock():
-            state = _load(state_file)
-            signal = Path(state.get("signal") or attempt / SIGNAL)
-            alive = bool(state.get("launch")) and not any(
-                d.get("maestro_exited") == state["launch"] for d in _signal_lines(signal))
-            start = len(_signal_lines(signal)) if alive else 0
-            res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            t0 = time.monotonic()
-            if state.get("key") == key and alive:
-                terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
-                terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
-                res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
-                res.extra["continued"] = True
-            elif continue_only:
-                res.fail("aborted", f"the {self.name} app of this turn is no longer running")
+        state = _load(state_file)
+        signal = Path(state.get("signal") or attempt / SIGNAL)
+        lines = _signal_lines(signal)  # one snapshot: liveness and the offset come from the same read
+        alive = self._alive(state, studio, lines)
+        start = len(lines)
+        if state.get("key") == key and alive:
+            terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
+            terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
+            res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
+            res.extra["continued"] = True
+        elif continue_only:
+            res.fail("aborted", f"the {self.name} app of this turn is no longer running")
+            return None
+        else:
+            signal, start = attempt / SIGNAL, 0
+            signal.touch()
+            state = {"key": key, "session": str(uuid.uuid4()) if self.name == "claude" else "",
+                     "launch": uuid.uuid4().hex[:12], "signal": str(signal), "socket": sock,
+                     "tmux_session": studio["session"], "pane": pane}
+            try:
+                argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
+                if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
+                    write_only = [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")] \
+                        if self.name == "codex" else None
+                    names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
+                    argv = [*sb.wrapper(isolation, attempt, write_only, io=tuple(names)), *argv]
+                    res.extra["sandbox"] = "outer_seatbelt"
+            except Refusal as r:
+                res.fail(r.kind, r.detail)
                 return None
-            else:
-                signal, start = attempt / SIGNAL, 0
-                signal.touch()
-                state = {"key": key, "session": str(uuid.uuid4()) if self.name == "claude" else "",
-                         "launch": uuid.uuid4().hex[:12], "signal": str(signal)}
-                try:
-                    argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
-                    if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
-                        write_only = [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")] \
-                            if self.name == "codex" else None
-                        names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
-                        argv = [*sb.wrapper(isolation, attempt, write_only, io=tuple(names)), *argv]
-                        res.extra["sandbox"] = "outer_seatbelt"
-                except Refusal as r:
-                    res.fail(r.kind, r.detail)
-                    return None
-                except sb.Unavailable as e:
-                    res.fail("isolation_unavailable", str(e))
-                    return None
-                env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
-                terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
-                              self._launch_cmd(argv, env, signal, state["launch"]))
-                state_file.write_text(json.dumps(state), "utf-8")
-                res.argv = [*argv[:-1], f"<prompt: {pfile}>"]
-                res.env_keys = sorted(env)
-            res.cwd, res.session_id = str(workdir), state["session"] or None
-            res.stdout_path = str(signal)
-            res.extra.update(controller="interactive", pane=pane, key=key)
-            hinted = False
-            while True:
-                for doc in _signal_lines(signal)[start:]:
-                    if doc.get("maestro_exited") == state["launch"]:
-                        res.duration_s = round(time.monotonic() - t0, 3)
-                        res.fail("aborted", f"the {self.name} app exited before finishing the turn")
-                        return None
-                    if (self.name == "claude" and doc.get("hook_event_name") == "Stop"
-                            and doc.get("session_id") == state["session"]):
-                        res.duration_s = round(time.monotonic() - t0, 3)
-                        return doc.get("last_assistant_message") or ""
-                    # the turn whose input IS our message: Codex's title turn quotes it inside its own prompt
-                    if (self.name == "codex" and doc.get("type") == "agent-turn-complete"
-                            and any(str(m).strip() == message for m in doc.get("input-messages") or [])):
-                        if doc.get("thread-id") and doc["thread-id"] != state["session"]:
-                            state = {**state, "session": doc["thread-id"]}
-                            state_file.write_text(json.dumps(state), "utf-8")
-                        res.session_id = state["session"] or None
-                        res.duration_s = round(time.monotonic() - t0, 3)
-                        return doc.get("last-assistant-message") or ""
-                if time.monotonic() - t0 >= timeout:
+            except sb.Unavailable as e:
+                res.fail("isolation_unavailable", str(e))
+                return None
+            env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"} if self.name == "claude" else {}
+            terminal.tmux(sock, "respawn-pane", "-k", "-c", str(workdir), "-t", pane,
+                          self._launch_cmd(argv, env, signal, state["launch"]))
+            state_file.write_text(json.dumps(state), "utf-8")
+            res.argv = [*argv[:-1], f"<prompt: {pfile}>"]
+            res.env_keys = sorted(env)
+        res.cwd, res.session_id = str(workdir), state["session"] or None
+        res.stdout_path = str(signal)
+        res.extra.update(controller="interactive", pane=pane, key=key)
+        hinted = False
+        while True:
+            for doc in _signal_lines(signal)[start:]:
+                if doc.get("maestro_exited") == state["launch"]:
                     res.duration_s = round(time.monotonic() - t0, 3)
-                    res.fail("timeout", f"no finished turn from the {self.name} app after {timeout:.0f}s "
-                             "(the app is left open in its pane)")
+                    res.fail("aborted", f"the {self.name} app exited before finishing the turn")
+                    state_file.write_text("{}", "utf-8")
                     return None
-                if not hinted and time.monotonic() - t0 > 5:
-                    screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False).lower()
-                    if "trust" in screen and ("folder" in screen or "project" in screen):
-                        self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there")
-                        hinted = True
-                time.sleep(POLL_S)
+                if (self.name == "claude" and doc.get("hook_event_name") == "Stop"
+                        and doc.get("session_id") == state["session"]):
+                    res.duration_s = round(time.monotonic() - t0, 3)
+                    return doc.get("last_assistant_message") or ""
+                # the turn whose input IS our message: Codex's title turn quotes it inside its own prompt
+                if (self.name == "codex" and doc.get("type") == "agent-turn-complete"
+                        and any(str(m).strip() == message for m in doc.get("input-messages") or [])):
+                    if doc.get("thread-id") and doc["thread-id"] != state["session"]:
+                        state = {**state, "session": doc["thread-id"]}
+                        state_file.write_text(json.dumps(state), "utf-8")
+                    res.session_id = state["session"] or None
+                    res.duration_s = round(time.monotonic() - t0, 3)
+                    return doc.get("last-assistant-message") or ""
+            if time.monotonic() - t0 >= timeout:
+                res.duration_s = round(time.monotonic() - t0, 3)
+                res.fail("timeout", f"no finished turn from the {self.name} app after {timeout:.0f}s "
+                         "(the app is left open in its pane; the next call starts a fresh one)")
+                # never continue this session: its late end of turn would complete the next call
+                state_file.write_text("{}", "utf-8")
+                return None
+            if not hinted and time.monotonic() - t0 > 5:
+                screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False).lower()
+                if "trust" in screen and ("folder" in screen or "project" in screen):
+                    self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there")
+                    hinted = True
+            time.sleep(POLL_S)
 
     # -- the adapter contract ----------------------------------------------------------------------
     def implement(self, worktree: Path, packet_dir: Path, role_cfg: dict, session: str | None = None, *,
@@ -271,6 +324,15 @@ class Interactive:
         ask = (f"{prompt}\n\nYou cannot edit files here. When you are done, reply with ONLY one JSON object "
                f"that matches this JSON Schema (no other text):\n{schema_text}\n")
         key, timeout = f"review:{job_id}:{res.attempt_id}", timeout_s(self.root)
+        t0 = time.monotonic()
+        try:
+            with self._pane_lock(t0 + timeout):  # no other job takes the pane before the follow-up
+                return self._review_turns(res, role_cfg, key, packet_dir, ask, schema, out_dir, timeout, sandbox)
+        except TimeoutError as e:
+            res.duration_s = round(time.monotonic() - t0, 3)
+            return res.fail("timeout", str(e))
+
+    def _review_turns(self, res, role_cfg, key, packet_dir, ask, schema, out_dir, timeout, sandbox):
         text = self._turn(res, role_cfg, key, Path(packet_dir), ask, out_dir, timeout,
                           review=True, isolation=sandbox)
         if text is None:

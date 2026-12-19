@@ -88,3 +88,51 @@ def test_studio_is_reused_and_drive_is_typed_into_the_console(tmp_path, sock, mo
                                capture_output=True, text=True).stdout
     assert "agy is not installed" in conductor  # no agy on this PATH: the pane says so, nothing is started
     assert main(["start", "--studio", "--socket", sock, "--no-attach", "--drive", "nope"]) != 0
+
+
+def test_last_json_takes_the_object_the_reply_ends_with():
+    from maestro.adapters.interactive import last_json
+    final = {"findings": []}
+    example = '```json\n{"findings": [{"id": "EXAMPLE"}]}\n```'
+    assert last_json(f"For example:\n{example}\nMy verdict:\n{json.dumps(final)}") == final
+    assert last_json(f"Verdict:\n```json\n{json.dumps(final)}\n```") == final
+    assert last_json(json.dumps(final)) == final
+    assert last_json(f"{example}\nso it looks fine to me.") is None  # not ending with JSON: asked again
+
+
+def test_interactive_timeout_must_be_finite(tmp_path, monkeypatch):
+    from maestro import MaestroError, reviews
+    from maestro.adapters import interactive
+    for bad in (float("inf"), 0, -1, True, "60"):
+        monkeypatch.setattr(reviews, "config", lambda root, b=bad: {"review": {"interactive_timeout_seconds": b}})
+        with pytest.raises(MaestroError):
+            interactive.timeout_s(tmp_path)
+
+
+def test_a_recorded_app_from_another_studio_is_not_continued(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    it = interactive.Interactive(tmp_path, "claude")
+    studio = {"socket": None, "session": "s", "panes": {"claude": "%1"}}
+    state = {"launch": "abc123", "socket": None, "tmux_session": "s", "pane": "%1"}
+    monkeypatch.setattr(terminal, "tmux", lambda *a, **k: "env claude ...; printf abc123 >> signal")
+    assert it._alive(state, studio, [])
+    assert not it._alive(state, studio, [{"maestro_exited": "abc123"}])
+    assert not it._alive({**state, "tmux_session": "old"}, studio, [])        # studio recreated
+    monkeypatch.setattr(terminal, "tmux", lambda *a, **k: "/bin/zsh")          # pane respawned since
+    assert not it._alive(state, studio, [])
+
+
+def test_a_busy_pane_fails_the_call_at_its_deadline(tmp_path, monkeypatch):
+    import fcntl
+    from maestro.adapters import interactive
+    from maestro.adapters.base import new_result
+    monkeypatch.setattr(interactive, "POLL_S", 0.05)
+    lock = tmp_path / ".maestro" / "studio" / "claude.lock"
+    lock.parent.mkdir(parents=True)
+    with open(lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # another job holds the pane
+        it = interactive.Interactive(tmp_path, "claude")
+        res = new_result("claude", {"role": "claude_lead"}, "job", None, tmp_path)
+        t0 = time.monotonic()
+        assert it._turn(res, {}, "k", tmp_path, "do it", tmp_path / "attempts", 0.3) is None
+    assert res.failure == "timeout" and "busy" in res.failure_detail and time.monotonic() - t0 < 2
