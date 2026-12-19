@@ -186,3 +186,28 @@ def test_the_studio_starts_the_apps_idle_so_trust_is_asked_up_front(monkeypatch)
     assert codex.endswith("&& codex") and "trust" in codex
     monkeypatch.setattr(shutil, "which", lambda n: None)
     assert "not installed" in terminal.app_command("claude")
+
+
+@needs_tmux
+@needs_seatbelt
+def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, stub_clis, sock, monkeypatch):
+    """T-1 (Claude) and T-2 (Codex) lead in their panes, then review each other's task in the same panes:
+    a review replaces the pane's lead app (the pane lock keeps turns whole), and the run still finishes."""
+    from maestro import reviews, store
+    # the stub lead needs a 2nd round (7 calls, as test_p9_drive's headless mode C); workers in-process for the cap
+    monkeypatch.setattr(reviews, "real_cap", lambda conn, root, run_id: 7)
+    monkeypatch.setattr(reviews, "spawn", lambda root, conn, run_id, job_id: reviews.run_job(
+        root, store.connect(root / ".maestro"), run_id, job_id))
+    d = tmp_path / "d"
+    rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", "parallel", "--dir", str(d)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["final_state"] == "done", out
+    with sqlite3.connect(d / ".maestro" / "state.sqlite3") as db:
+        rows = [json.loads(r) for (r,) in db.execute("SELECT result FROM invocations ORDER BY id")]
+    assert rows and all(r["failure"] is None and r["extra"]["controller"] == "interactive" for r in rows)
+    assert {r["adapter"] for r in rows} == {"claude", "codex"}
+    assert [[(f["scope_id"], f["id"]) for f in r["findings"]] for r in out["rounds"]] == [[("T-1", "F-01")], []]
+    leads = [r for r in rows if r["role"].endswith("_lead")]
+    assert [(r["role"], r["extra"].get("continued", False)) for r in leads] == \
+        [("claude_lead", False), ("codex_lead", False), ("claude_lead", False)]
+    # T-1's fix round could not continue its Claude session: Claude's review of T-2 had replaced it in the pane
