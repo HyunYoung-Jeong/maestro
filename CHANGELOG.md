@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 — 2026-12-20
 
 Fixes from an independent review of v0.4.2 (Gemini via agy).
 
