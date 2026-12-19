@@ -357,10 +357,13 @@ class Interactive:
             try:
                 argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
                 if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
+                    # Codex writes only its home, and nothing there that steers later sessions (F-01)
                     write_only = [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")] \
                         if self.name == "codex" else None
                     names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
-                    argv = [*sb.wrapper(isolation, attempt, write_only, io=tuple(names)), *argv]
+                    spec, readable, steering = sb.for_adapter(isolation, self.name, interactive=True)
+                    argv = [*sb.wrapper(spec, attempt, write_only, io=tuple(names), read_files=readable,
+                                        no_write=steering), *argv]
                     res.extra["sandbox"] = "outer_seatbelt"
             except Refusal as r:
                 res.fail(r.kind, r.detail)

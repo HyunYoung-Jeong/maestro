@@ -168,14 +168,22 @@ def test_a_menu_in_the_app_holds_the_typed_follow_up_until_answered(tmp_path, ca
                                     capture_output=True, text=True).stdout
             if "enter select" in screen:
                 menu = pane
-                time.sleep(2)  # the review and round 2 come meanwhile: the follow-up must wait
-                subprocess.run(["tmux", "-L", sock, "send-keys", "-t", pane, "2", "Enter"])
                 break
+    err = out_text = ""
+    for _ in range(240):  # the review and round 2 come meanwhile: answer only once the follow-up is waiting
+        cap = capsys.readouterr()
+        err, out_text = err + cap.err, out_text + cap.out
+        if "shows a menu" in err:
+            break
+        time.sleep(0.25)
+    if menu:
+        subprocess.run(["tmux", "-L", sock, "send-keys", "-t", menu, "2", "Enter"])
     t.join(120)
     assert menu and not t.is_alive()
     cap = capsys.readouterr()
-    assert "shows a menu" in cap.err  # the human was told
-    log = json.loads(cap.out.strip().splitlines()[-1])
+    err, out_text = err + cap.err, out_text + cap.out
+    assert "shows a menu" in err  # the human was told
+    log = json.loads(out_text.strip().splitlines()[-1])
     assert out["rc"] == 0 and log["final_state"] == "done", log
     assert (tmp_path / "calls.jsonl.menu").read_text() == "2"  # the menu got the human's answer, not the prompt
 

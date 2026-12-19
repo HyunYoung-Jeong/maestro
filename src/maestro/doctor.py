@@ -28,9 +28,12 @@ CAPABILITIES = (
     ("claude: --max-budget-usd as a hard cap", "unavailable", "ADR-0002 rule 2: soft; runtime caps real calls"),
     ("codex reviewer: read-only sandbox (-s read-only)", "enforced",
      "ADR-0002; but it reads outside its cwd: under OS isolation the outer seatbelt is the boundary"),
-    ("reviewer/specialist OS isolation: the project, the run dir and other packets denied (sandbox-exec)",
-     "enforced", "ADR-0008 probes; real runs under it (TEST_RESULTS). The rest of the home dir and the network "
-     "stay reachable"),
+    ("reviewer/specialist OS isolation: the project, the run dir, other packets, credential folders and the "
+     "other provider's settings denied (sandbox-exec)", "enforced",
+     "ADR-0008, ADR-0017; real runs under it (TEST_RESULTS). The network and the rest of the home dir stay "
+     "reachable"),
+    ("interactive codex reviewer: writes to ~/.codex instructions, config, rules, skills, hooks denied",
+     "enforced", "ADR-0017 (codex-cli 0.177.4 probes)"),
     ("agy: reads anywhere without OS isolation", "unavailable",
      "P8 probe (agy 1.5.32): project and sibling canaries leaked; specialists run under the seatbelt"),
     ("codex: ~/.codex/AGENTS.md blocked by a temp CODEX_HOME", "enforced", "ADR-0002 rule 4"),

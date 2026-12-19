@@ -107,7 +107,7 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
     wrap = None
     if sandbox is not None:  # reads outside the packet denied by the OS (writes stay default: ~/.claude)
         try:
-            wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id)
+            wrap = sb.wrapper(sb.for_adapter(sandbox, NAME)[0], Path(out_dir) / res.attempt_id)
         except sb.Unavailable as e:
             return res.fail("isolation_unavailable", str(e))
         res.extra["sandbox"] = "outer_seatbelt"

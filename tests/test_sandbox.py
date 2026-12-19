@@ -186,3 +186,58 @@ def test_real_seatbelt_codex_profile_denies_writes_outside_its_home(tmp_path, pa
 @seatbelt
 def test_doctor_runs_only_true_under_a_trivial_profile():
     assert sandbox.doctor() == {"available": True, "path": sandbox.SANDBOX_EXEC}
+
+
+@seatbelt
+def test_real_seatbelt_denies_credential_dirs_and_the_other_providers_settings(tmp_path, packets, monkeypatch):
+    """A stand-in home: ~/.ssh and ~/.aws are denied to every reviewer; a Codex reviewer reads only
+    auth.json in ~/.codex and none of ~/.claude; a Claude reviewer none of ~/.codex (F-01/F-04)."""
+    own, _ = packets
+    home = tmp_path / "home"
+    for rel, text in ((".ssh/id_test", "CANARY-SSH"), (".aws/credentials", "CANARY-AWS"),
+                      (".codex/auth.json", "AUTH"), (".codex/config.toml", "CANARY-CODEX-CONFIG"),
+                      (".claude/settings.json", "CANARY-CLAUDE")):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text(text + "\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    base = sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own))
+    spec, readable, _ = sandbox.for_adapter(base, "codex")
+    codexhome = tmp_path / "codexhome"
+    codexhome.mkdir()
+    wrap = sandbox.wrapper(spec, tmp_path / "a-codex", write_only=[codexhome], read_files=readable)
+    assert run(wrap, "/bin/cat", str(home / ".codex/auth.json")).stdout == "AUTH\n"
+    for denied in (".ssh/id_test", ".aws/credentials", ".codex/config.toml", ".claude/settings.json"):
+        out = run(wrap, "/bin/cat", str(home / denied))
+        assert out.returncode != 0 and "CANARY" not in out.stdout, denied
+    assert run(wrap, "/bin/sh", "-c", f"echo x > {home}/.codex/AGENTS.md").returncode != 0
+    assert not (home / ".codex/AGENTS.md").exists()
+    spec, readable, _ = sandbox.for_adapter(base, "claude")
+    wrap = sandbox.wrapper(spec, tmp_path / "a-claude", read_files=readable)
+    assert run(wrap, "/bin/cat", str(home / ".claude/settings.json")).stdout == "CANARY-CLAUDE\n"  # its own settings
+    for denied in (".ssh/id_test", ".codex/auth.json"):
+        assert "CANARY" not in run(wrap, "/bin/cat", str(home / denied)).stdout and \
+            run(wrap, "/bin/cat", str(home / denied)).returncode != 0, denied
+
+
+@seatbelt
+def test_real_seatbelt_interactive_codex_keeps_its_home_but_cannot_steer_later_sessions(tmp_path, packets,
+                                                                                        monkeypatch):
+    own, _ = packets
+    home = tmp_path / "home"
+    for rel in (".ssh/id_test", ".codex/config.toml", ".codex/sessions/s1.jsonl", ".claude/settings.json"):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("CANARY\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    spec, readable, steering = sandbox.for_adapter(sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own)),
+                                                   "codex", interactive=True)
+    wrap = sandbox.wrapper(spec, tmp_path / "a", write_only=[home / ".codex"], read_files=readable, no_write=steering)
+    assert run(wrap, "/bin/sh", "-c", f"echo x >> {home}/.codex/sessions/s1.jsonl").returncode == 0  # its own state
+    assert run(wrap, "/bin/cat", str(home / ".codex/config.toml")).stdout == "CANARY\n"           # its settings
+    for target in (".codex/AGENTS.md", ".codex/config.toml", ".codex/rules/x.rules", ".codex/skills/s/SKILL.md"):
+        before = (home / target).read_text() if (home / target).exists() else None
+        assert run(wrap, "/bin/sh", "-c", f"mkdir -p $(dirname {home / target}); echo POISON > {home / target}"
+                   ).returncode != 0, target
+        assert ((home / target).read_text() if (home / target).exists() else None) == before, target
+    for denied in (".ssh/id_test", ".claude/settings.json"):
+        assert run(wrap, "/bin/cat", str(home / denied)).returncode != 0, denied
