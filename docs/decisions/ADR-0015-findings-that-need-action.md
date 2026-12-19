@@ -25,3 +25,21 @@
   the round cap was spent.
 - Each fix call after failed checks is a real call and counts toward `max_real_calls`.
 - The lead slot formula is 1 + review rounds with findings that need action + failed validations.
+
+## Amendment (2026-12-19, after the Codex review of the branch)
+- **Answers wait for final verdicts.** `respond` refuses (`results_not_ready`) while the run is still
+  `reviewing` the current round: a later phase may retract or reopen a finding, so the set of required
+  answers is not final. `_evaluate` also refuses completion while any open finding lacks an answer.
+- **Fix calls after failed checks are capped wherever the lead is called**, including a rerun of `drive`
+  (`lead_implement` refuses with `checks_not_passed` past `max_review_rounds` failed validations).
+  `drive` loops back only when a fix call is actually owed, so checks the lead cannot fix (a missing tool,
+  no registered check, a modified tree) stop at once. A failed validation is recorded in the same
+  transaction as the move back to `implementing`; only validations of the current plan's submission count.
+- **Check output is untrusted.** The log tail in the `CHECKS` finding is withheld if it matches a secret
+  pattern or a configured canary, or if the log is not the runtime's own file.
+- **A lead's own commit counts only if it changes the tree**; an empty or message-only commit is still
+  `lead_no_changes`.
+- **Upgrading with runs in flight.** The lead slot formula changed, so a run started on 0.4.2 or earlier
+  that already had a minor-only or retracted-only round may compute a different slot. Finish or cancel
+  runs in progress before upgrading. Interactive attempts started before this change carry no
+  controller marker, so `resume --restart` treats them like headless ones (it waits out the launch grace).
