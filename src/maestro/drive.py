@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 from . import MaestroError, integration, questions, reviews, store
+from .adapters import interactive
 from .runs import TERMINAL
 
 POLICY = "answer_fixed"
@@ -54,8 +55,11 @@ def _wait_round(root: Path, conn, run_id: str) -> bool:
     jobs = reviews.round_jobs(conn, run_id, store.get_run(conn, run_id)["plan_version"])
     pending = [j["job_id"] for j in jobs if j["state"] != "done"]
     error = None
+    byid = {j["job_id"]: j for j in jobs}
     for job_id in pending:  # every job settles before a failure (review_job_failed / _interrupted) is raised
-        deadline = time.monotonic() + 2 * reviews._budget(root).timeout_s + 60
+        spec = json.loads(byid[job_id]["spec"]) if byid[job_id]["spec"] else {}
+        t = interactive.timeout_s(root) if reviews._interactive(spec) else reviews._budget(root).timeout_s
+        deadline = time.monotonic() + 2 * t + 60  # an interactive review may first wait for its pane
         try:
             while reviews.wait(root, conn, run_id, job_id)["state"] != "done":
                 if time.monotonic() > deadline:
@@ -134,10 +138,12 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
             continue  # already answered (by a person or an earlier drive): never answered twice
         resp = reviews.respond(root, conn, run_id, {
             "job_id": j["job_id"], "scope_id": j["scope_id"], "candidate_id": j["candidate_id"],
-            "responses": [{"finding_id": f["id"], "status": "fixed", "note": NOTE} for f in findings]})
+            "responses": [{"finding_id": f["id"], "status": "fixed", "note": NOTE}
+                          for f in reviews._open_findings(conn, root, j)]})
         if not resp.get("idempotent"):  # ponytail: event after respond's tx; the response note is authoritative
             _event(conn, run_id, "drive_findings_answered",
-                   {"job_id": j["job_id"], "policy": POLICY, "finding_ids": [f["id"] for f in findings]})
+                   {"job_id": j["job_id"], "policy": POLICY,
+                    "finding_ids": [f["id"] for f in reviews._open_findings(conn, root, j)]})
     cand = conn.execute("SELECT candidate_sha FROM candidates WHERE run_id=? AND candidate_id=?",
                         (run_id, jobs[0]["candidate_id"])).fetchone()
     out = {"round": jobs[0]["round"], "job_id": jobs[0]["job_id"], "candidate_sha": cand and cand[0],
@@ -197,6 +203,12 @@ def _drive(root: Path, conn, run_id: str, max_rounds: int | None, retry_failed_l
                 if req.get("integration_prepared"):  # integrator glue: a headless integrator adds none
                     req = reviews.request_review(root, conn, run_id)
                 if req["state"] != "reviewing":
+                    run = store.get_run(conn, run_id)
+                    if req.get("reason") == "checks_not_passed" and any(  # failed checks the lead can fix, capped
+                            (n := reviews.checks_fixes_owed(conn, root, run, t)) is not None
+                            and n <= reviews._limits(conn, run_id, plan)[0]
+                            and reviews.lead_slot_status(root, conn, run, t)["status"] == "owed" for t in tasks):
+                        continue  # progress: the next pass makes a lead call (a missing tool or empty check list never loops)
                     outcome = {"stopped": "review_not_started", "state": req["state"], "reason": req.get("reason")}
                     break
                 started += 1

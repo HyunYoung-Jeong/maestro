@@ -215,3 +215,13 @@ def test_path_problem():
         assert packets.path_problem(rel) == why, rel
     assert packets.has_secret("ghp_" + "a" * 36) and packets.has_secret("x CANARY y", ["CANARY"])
     assert not packets.has_secret("plain text")
+
+
+
+def test_a_canary_in_an_items_path_or_reason_keeps_it_out():
+    b = packets._Builder("claude_lead", "claude", {}, "0" * 40, ["CANARY-LOG-7f3a"])
+    kw = dict(ref="r", provenance="p", trust="repository", mandatory=False, min_level="L2")
+    b.add("docs/handoffs/CANARY-LOG-7f3a.md", "harmless", reason="handoff", **kw)
+    b.add("docs/handoffs/ok.md", "harmless", reason="retrieved for CANARY-LOG-7f3a", **kw)
+    b.add("docs/handoffs/fine.md", "harmless", reason="handoff", **kw)
+    assert [i["path"] for i in b.items] == ["docs/handoffs/fine.md"] and len(b.excluded) == 2

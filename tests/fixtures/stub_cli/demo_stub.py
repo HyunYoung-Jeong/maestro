@@ -67,6 +67,9 @@ def tui():
         if os.environ.get("STUB_TUI") == "exit":
             sys.exit(0)
         m = re.search(r"Read the file (\S+) and", message)
+        dirs = [Path.cwd(), *(Path(args[i + 1]) for i, a in enumerate(args) if a == "--add-dir")]
+        if m and name == "claude" and not any(Path(m.group(1)).resolve().is_relative_to(d.resolve()) for d in dirs):
+            sys.exit(f"stub claude: {m.group(1)} is outside the working directories")  # the real app asks for access
         prompt = Path(m.group(1)).read_text() if m else message
         if os.environ.get("STUB_TUI") == "limit" and "danger-full-access" in args:  # Codex out of credits
             print("■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage or try again at 7:07 PM.",

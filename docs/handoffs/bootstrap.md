@@ -25,4 +25,8 @@
 
 - Released v0.4.2 (a1b4481, PR #5): interactive calls fail fast on an app's usage limit; parallel-mode stub test. `maestro-template` v0.4.2 pins it. An external review prompt (fresh GitHub clone at v0.4.2, read-only, no model calls) was given to the human.
 
-**Next action:** After Codex's limit resets, rerun the real fix-loop test with a criterion the first candidate is likely to miss (not a "do it in two steps" request, which the lead ignored).
+- Branch `fix/gemini-review` (not pushed, 10 commits): fixes from the independent Gemini review of v0.4.2 and two Codex passes over them. ADR-0015 (which findings need action; failed checks go back to the lead) and ADR-0016 (the lead prompt carries its packet). Open: sandbox findings F-01 (interactive Codex reviewer can write `~/.codex`) and F-04 (reviewers can read the home dir and reach the network); smaller items F-14, F-15, F-17, F-19, F-20, F-21, F-22. The Gemini report is `docs/report-gemini.md` (untracked, keep it out of git).
+
+- Step 4 on the same branch (ADR-0017): reviewers are denied credential folders (even ones made later) and the other provider's settings; the interactive Codex reviewer keeps `~/.codex` but cannot write what later sessions load or run (a denylist: an allowlist kept codex-cli 0.177.4 from starting a thread). Bypass attempts (links, renames, case) are refused in real-seatbelt tests. Real sandboxed interactive Codex review works (13 s). Still open: the network, and the rest of `~/.codex` readable/writable for an interactive Codex reviewer.
+
+**Next action:** Ask the human to approve pushing `fix/gemini-review` and opening a PR to main; after that, the smaller findings F-14, F-15, F-17, F-19, F-20, F-21, F-22.

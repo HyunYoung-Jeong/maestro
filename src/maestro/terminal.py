@@ -122,8 +122,12 @@ def _tm(socket: str | None) -> list[str]:
     return ["tmux", *(["-L", socket] if socket else [])]
 
 
-def tmux(socket: str | None, *args: str, cwd: Path | None = None, check: bool = True) -> str:
-    p = subprocess.run([*_tm(socket), *args], cwd=cwd, capture_output=True, text=True)
+def tmux(socket: str | None, *args: str, cwd: Path | None = None, check: bool = True,
+         timeout: float | None = None) -> str:
+    try:
+        p = subprocess.run([*_tm(socket), *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise MaestroError(f"tmux {args[0]} timed out after {timeout}s", code="tmux_error") from None
     if check and p.returncode != 0:
         raise MaestroError(f"tmux {args[0]} failed: {p.stderr.strip()}", code="tmux_error")
     return p.stdout.strip() if p.returncode == 0 else ""

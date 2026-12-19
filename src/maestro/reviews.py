@@ -43,7 +43,7 @@ from .artifacts import canonical_json, pretty_json, sha256, write_once
 from . import model_registry as mr
 from .context import git
 from .runs import TERMINAL
-from .spec import SINGLE_LEAD_MODES
+from .spec import PHASES, SINGLE_LEAD_MODES
 
 FLOW = "./dev/flow"
 DEFAULT_WAIT = 60
@@ -855,10 +855,11 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         except subprocess.TimeoutExpired:
             out.append({**res, "status": "failed", "reason": "timeout", "exit_code": None})
             continue
-        log.write_bytes(proc.stdout + b"\n--- stderr ---\n" + proc.stderr)
+        data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
+        log.write_bytes(data)
         out.append({**res, "status": "passed" if proc.returncode == 0 else "failed",
                     "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
-                    "log": str(log.relative_to(_run_dir(root, run_id)))})
+                    "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)})
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -896,9 +897,11 @@ def _pinned(conn, run_id: str, versions: tuple, states=("validating",), cand: di
     return run
 
 
-def _validation_failed(conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None) -> dict:
+def _validation_failed(conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None, record=None) -> dict:
     with store.tx(conn):
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
+        if record:  # the failed result lands with the transition, or not at all (it owes the lead a fix call)
+            record()
         store.apply_transition(conn, run_id, "validation_failed", payload)
     return {"run_id": run_id, "state": "implementing", "job_id": None, **payload,
             "next_command": f"{FLOW} review {run_id}"}
@@ -991,8 +994,8 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     run_id = run["run_id"]
     checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
     passed = all(c["status"] == "passed" for c in checks)
-    with store.tx(conn):
-        _pinned(conn, run_id, versions)
+
+    def record():
         conn.execute("UPDATE validations SET passed=?, results=?, created_at=? WHERE id=?",
                      (int(passed), json.dumps(checks), store.now(), claim))
         store.append_event(conn, run_id, "validation_recorded",
@@ -1001,7 +1004,11 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
                                        for c in checks]})
     base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
     if not passed:
-        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard)
+        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
+                                  record=record)
+    with store.tx(conn):
+        _pinned(conn, run_id, versions)
+        record()
 
     max_rounds, max_calls = _limits(conn, run_id, plan)
     rounds_used, calls_used = _used(conn, run_id, versions[0])
@@ -1093,6 +1100,44 @@ def _findings(conn, root: Path, j) -> list[dict]:
     return _result(conn, root, j)["findings"]
 
 
+ACTION_SEVERITIES = ("blocking", "major")
+# one argv element: Linux caps it at 128 KiB (MAX_ARG_STRLEN); macOS caps the whole argv+env near 1 MiB
+ARGV_PROMPT_MAX = 128 * 1024 - 1 if sys.platform.startswith("linux") else 768 * 1024  # a minor finding is reported but does not force a fix round
+
+
+def _open_findings(conn, root: Path, j) -> list[dict]:
+    """The findings of job `j` that still need action: blocking or major, and not retracted. A later
+    phase of the round (reveal of the same slot, reconciliation of any slot) judges earlier records;
+    the latest phase that judged a finding decides, and it is retracted only if every verdict of
+    that phase says so."""
+    from .review_routing import _ref
+    rank = PHASES.index(j["phase"])
+    by_phase: dict = {}  # ref -> {phase rank: [verdicts]}
+    for x in conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND round=? AND state='done'",
+                          (j["run_id"], j["plan_version"], j["round"])).fetchall():
+        if PHASES.index(x["phase"]) > rank:
+            for v in _result(conn, root, x).get("verdicts", []):
+                by_phase.setdefault(v["ref"], {}).setdefault(PHASES.index(x["phase"]), []).append(v["verdict"])
+
+    def retracted(f):
+        phases = by_phase.get(_ref(j, f["id"]))
+        return bool(phases) and all(v == "retracted" for v in phases[max(phases)])
+    return [f for f in _findings(conn, root, j) if f["severity"] in ACTION_SEVERITIES and not retracted(f)]
+
+
+def _round_final(conn, root: Path, run_id: str, j) -> bool:
+    """Every planned phase of `j`'s round that comes after `j`'s own phase has a stored result (whatever
+    the run's state: an interrupted or parked review is not final either). With no later phase planned,
+    or for a job of an earlier round or plan: final."""
+    run = store.get_run(conn, run_id)
+    cur = round_jobs(conn, run_id, run["plan_version"])
+    if j["plan_version"] != run["plan_version"] or not cur or j["round"] != cur[0]["round"]:
+        return True
+    later = {(sl["slot_id"], ph) for sl in review_routing.required_slots(plan_of(conn, root, run))
+             for ph in sl["phases"] if PHASES.index(ph) > PHASES.index(j["phase"])}  # only these can judge j
+    return later <= {(x["review_slot_id"], x["phase"]) for x in cur if x["state"] == "done"}
+
+
 def respond(root: Path, conn, run_id: str, doc) -> dict:
     """`flow respond ID --file FILE`: {job_id, scope_id, candidate_id, responses: [...]}."""
     if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) for k in ("job_id", "scope_id", "candidate_id")) \
@@ -1104,10 +1149,16 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
         raise MaestroError(f"review job {j['job_id']} has no stored result (state {j['state']})",
                            code="results_not_ready", state=j["state"],
                            next_command=f"{FLOW} review {run_id} --wait --job {j['job_id']}")
+    if not _round_final(conn, root, run_id, j):
+        # a later phase may still retract or reopen a finding: which answers are required is not final yet
+        raise MaestroError("the round's review phases have not all finished; answer when they have",
+                           code="results_not_ready", state=store.get_run(conn, run_id)["state"],
+                           next_command=next_command(conn, run_id))
     if (doc["scope_id"], doc["candidate_id"]) != (j["scope_id"], j["candidate_id"]):
         raise MaestroError("scope_id/candidate_id do not match the review job", code="response_mismatch",
                            expected={"scope_id": j["scope_id"], "candidate_id": j["candidate_id"]})
-    ids = [f["id"] for f in _findings(conn, root, j)]
+    ids = [f["id"] for f in _findings(conn, root, j)]  # any finding may be answered; open ones must be
+    required = [f["id"] for f in _open_findings(conn, root, j)]
     seen = []
     for r in doc["responses"]:
         if not isinstance(r, dict) or r.get("finding_id") not in ids or r.get("status") not in STATUSES:
@@ -1116,7 +1167,7 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
         if r["finding_id"] in seen:
             raise MaestroError(f"two responses for {r['finding_id']}", code="invalid_response")
         seen.append(r["finding_id"])
-    if missing := [i for i in ids if i not in seen]:
+    if missing := [i for i in required if i not in seen]:
         raise MaestroError(f"required responses missing for {missing}", code="missing_responses", missing=missing)
     run = store.get_run(conn, run_id)
     job_plan = _frozen_json(conn, root, run_id, f"plan-v{j['plan_version']}.json")
@@ -1163,7 +1214,11 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
     if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
         return  # a required result or response is missing
-    statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]]
+    open_ids = {j["job_id"]: {f["id"] for f in _open_findings(conn, root, j)} for j in jobs}
+    if any(i not in {r["finding_id"] for r in resp[j["job_id"]]["responses"]} for j in jobs for i in open_ids[j["job_id"]]):
+        return  # an open finding without an answer (answered before its verdicts were final): never done
+    statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]
+                if r["finding_id"] in open_ids[j["job_id"]]]  # answers to minor or retracted ones change nothing
     max_rounds, _ = _limits(conn, run_id, plan)
     round_ = jobs[0]["round"]
     info = {"round": round_, "statuses": statuses}
@@ -1183,9 +1238,8 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
-        blocking = [f["id"] for j in jobs for f in _findings(conn, root, j) if f["severity"] == "blocking"]
         from . import specialists  # late: it imports this module
-        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] and not blocking \
+        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] \
                 and not questions.open_blockers(conn, run_id) \
                 and not specialists.required_pending(root, conn, run):  # every open question and required document
             store.apply_transition(conn, run_id, "completion_verified",
@@ -1358,7 +1412,11 @@ def _settle_attempts(conn, root: Path, j) -> None:
     attempts = _job_dir(root, j) / "attempts"
     rows = conn.execute("SELECT id, attempt_id, created_at FROM invocations WHERE job_id=? AND ok IS NULL"
                         " AND adapter!=?", (j["job_id"], FakeAdapter.name)).fetchall()
+    from .adapters import interactive  # late: it imports this module
     for r in rows:
+        if interactive.is_interactive_attempt(attempts / r["attempt_id"]):  # an app in a pane, not a process group
+            interactive.settle(root, attempts / r["attempt_id"])
+            continue
         age = time.time() - datetime.fromisoformat(r["created_at"]).timestamp()
         if adapter_base.record_state(attempts / r["attempt_id"] / adapter_base.PGID_FILE) == "missing" \
                 and age < LAUNCH_GRACE_S:
@@ -1430,9 +1488,85 @@ def start_task(root: Path, conn, run_id: str, task_id: str) -> dict:
             "branch": wt["branch"], "next_command": f"{FLOW} review {run_id}"}
 
 
+def _fixable(checks: list[dict]) -> bool:
+    """A failed validation the lead can fix: a registered check ran and failed, and nothing else went
+    wrong (no check that could not run, no modified tree)."""
+    return any(c.get("check") and c.get("status") == "failed" for c in checks) \
+        and not any(c.get("status") == "not_run" or not c.get("check") for c in checks)
+
+
+def _validations_in_plan(conn, run, task_id: str) -> list[dict]:
+    """validation_recorded payloads of this task's candidates since the current plan was submitted, in
+    order (a candidate id has no plan version: the same commit may be validated under several plans)."""
+    from .metrics import _plan_window  # late: metrics imports this module
+    events = conn.execute("SELECT seq, type, payload FROM events WHERE run_id=? ORDER BY seq",
+                          (run["run_id"],)).fetchall()
+    start, end = _plan_window(events, run["plan_version"])
+    mine = {r[0] for r in conn.execute("SELECT candidate_id FROM candidates WHERE run_id=? AND plan_version=?"
+                                       " AND task_id=?", (run["run_id"], run["plan_version"], task_id))}
+    return [p for e in events if start < e["seq"] < end and e["type"] == "validation_recorded"
+            for p in [json.loads(e["payload"])] if p.get("candidate_id") in mine]
+
+
+def _failed_checks(conn, root: Path, run, task_id: str) -> list[dict]:
+    """Fixable failed validations of this task under the current plan: each one owes the lead a fix
+    call. Single-lead modes only (mode C validates through its ready records)."""
+    if not run["plan_version"] or plan_of(conn, root, run)["mode"] not in SINGLE_LEAD_MODES:
+        return []
+    return [v for v in _validations_in_plan(conn, run, task_id) if not v["passed"] and _fixable(v["checks"])]
+
+
+def checks_fixes_owed(conn, root: Path, run, task_id: str) -> int | None:
+    """The number of fixable failed validations of this task if the LATEST validation of its latest
+    candidate is one of them (so the next lead call fixes it), else None."""
+    if not run["plan_version"] or plan_of(conn, root, run)["mode"] not in SINGLE_LEAD_MODES:
+        return None
+    latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    vals = [v for v in _validations_in_plan(conn, run, task_id) if latest and v["candidate_id"] == latest["candidate_id"]]
+    if not vals or vals[-1]["passed"] or not _fixable(vals[-1]["checks"]):
+        return None
+    return len(_failed_checks(conn, root, run, task_id))
+
+
+def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
+    """The latest candidate's failed checks as a finding the lead's prompt can carry. Logs are untrusted:
+    a log is used only if its bytes match the digest recorded when the check ran, and only if the
+    WHOLE log has no secret pattern or canary; then its tail is the evidence."""
+    latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    row = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed=0"
+                       " ORDER BY id DESC LIMIT 1", (run["run_id"], latest["candidate_id"])).fetchone()
+    failed = [c for c in json.loads(row[0]) if c.get("status") == "failed" and c.get("check")] if row else []
+    if not failed:
+        return None
+    rd = _run_dir(root, run["run_id"])
+    canaries = packets.load_config(root)["canaries"]
+
+    def tail(c):
+        if not c.get("log") or not c.get("log_sha256"):
+            return ""
+        try:
+            data = (rd / c["log"]).read_bytes()
+        except OSError:
+            return ""
+        if sha256(data) != c["log_sha256"]:
+            return "(log withheld: it changed after the check ran)"
+        text = data.decode("utf-8", "replace")
+        return "(log withheld: it matches a secret pattern or canary)" if packets.has_secret(text, canaries) \
+            else text[-1500:]
+    return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",
+            "location": ", ".join(c["check"] for c in failed),
+            "condition": "the runtime ran the project's registered checks on your last candidate",
+            "expected": "every check passes", "observed": "; ".join(
+                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})" for c in failed),
+            "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
+
+
 def _previous_findings(conn, root: Path, run, task_id: str) -> list[dict]:
     jobs = round_jobs(conn, run["run_id"], run["plan_version"]) if run["plan_version"] else []
-    return [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _findings(conn, root, j)]
+    found = [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _open_findings(conn, root, j)]
+    if checks_fixes_owed(conn, root, run, task_id) and (cf := _check_finding(root, conn, run, task_id)):
+        found.append(cf)
+    return found
 
 
 def _git_env(wt: Path, *args: str, env: dict, input: bytes | None = None) -> str:
@@ -1536,7 +1670,8 @@ def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     pv = run["plan_version"]
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
                         (run["run_id"], pv, task_id)).fetchall()
-    slot = 1 + len({j["round"] for j in jobs if _findings(conn, root, j)})
+    # one more slot per review round with open findings and per candidate whose checks failed
+    slot = 1 + len({j["round"] for j in jobs if _open_findings(conn, root, j)}) + len(_failed_checks(conn, root, run, task_id))
     atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
     nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
     base = {"slot": slot, "attempt": nxt, "plan_version": pv}
@@ -1608,16 +1743,29 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
         raise MaestroError(f"lead can implement only while implementing (state {st['state']})",
                            code="invalid_state")
     run = store.get_run(conn, run_id)
+
+    def fixes_capped(c):  # before the prompt, and again inside the reservation's transaction
+        fails = checks_fixes_owed(c, root, store.get_run(c, run_id), task_id)
+        if fails is not None and fails > _limits(c, run_id, plan)[0]:
+            raise MaestroError(f"the checks of {task_id} failed {fails} times; the round cap allows no more fix "
+                               "calls", code="checks_not_passed", next_command=next_command(c, run_id))
+    fixes_capped(conn)
     prompt = prompts.lead(packets.load_packet(conn, root, run_id, st["packet_id"]), task,
                           _previous_findings(conn, root, run, task_id))
+    if task.get("controller") != "interactive" and len(prompt.encode("utf-8")) > ARGV_PROMPT_MAX:
+        # headless CLIs take the prompt as one argv element (ADR-0016)
+        raise MaestroError(f"the lead prompt is {len(prompt.encode('utf-8'))} bytes, over the {ARGV_PROMPT_MAX}-byte"
+                           " argv limit; lower [packets] token_budget or trim the context documents",
+                           code="prompt_too_large")
     job_id = f"lead-{task_id}-{uuid.uuid4().hex[:8]}"
     reserve = _reserve_lead(root, run_id, task_id, plan_version, retry)
     cfg, wt = role_cfg(conn, root, run, st["role"]), Path(st["worktree"])
+    pre_tree = git(wt, "rev-parse", "HEAD^{tree}").strip()  # before the reservation: a git error reserves nothing
     name = _adapter_name(conn, root, run, st["role"])
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "implement", st["role"], name,
                                                   real_cap(conn, root, run_id),
-                                                  guard=lambda c: reserve(c, job_id))
+                                                  guard=lambda c: (fixes_capped(c), reserve(c, job_id)))
     except MaestroError as e:
         if e.code != "real_call_cap":
             raise
@@ -1647,6 +1795,15 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
         raise MaestroError("the lead changed files outside its owned paths", code="scope_violation",
                            violations=check["violations"])
     approved = sorted({c["path"] for c in check["uncommitted"]})
+    if not approved and git(wt, "rev-parse", f"{check['candidate_sha']}^{{tree}}").strip() != pre_tree:
+        # the lead committed its own work (in scope: checked above); an empty or message-only commit earns nothing
+        with store.tx(conn):
+            store.append_event(conn, run_id, "lead_committed", {"job_id": job_id, "task_id": task_id,
+                                                                "commit": check["candidate_sha"],
+                                                                "plan_version": run["plan_version"],
+                                                                "committed_by": "lead"})
+        return {**st, "job_id": job_id, "call": n, "commit": check["candidate_sha"],
+                "usage": res.usage, "usage_reason": res.usage_reason}
     if not approved:
         # a lead call that changed nothing must not buy another review of the same code
         with store.tx(conn):

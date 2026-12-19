@@ -140,7 +140,9 @@ def review(packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, pr
             if sandbox is not None:  # the package (maybe inside the denied project) is not readable: a copy
                 schema_arg = str(Path(env["CODEX_HOME"]) / "output-schema.json")
                 Path(schema_arg).write_bytes(Path(schema).read_bytes())
-                wrap = sb.wrapper(sandbox, Path(out_dir) / res.attempt_id, write_only=[env["CODEX_HOME"]])
+                spec, readable, _ = sb.for_adapter(sandbox, NAME)
+                wrap = sb.wrapper(spec, Path(out_dir) / res.attempt_id, write_only=[env["CODEX_HOME"]],
+                                  read_files=readable)
                 res.extra["sandbox"] = "outer_seatbelt"
             args = ["exec", "--json", *model, *iso, "--output-schema", schema_arg, safe_positional(prompt)]
             text = _parse(res, run_cli(res, NAME, args, prompt, len(args) - 1, Path(packet_dir), env,

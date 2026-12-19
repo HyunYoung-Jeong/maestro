@@ -112,9 +112,11 @@ def test_a_clean_dual_review_finishes_and_a_missing_phase_blocks_done(repo, spaw
     assert len(j) == 5 and store.get_run(conn, run_id)["state"] == "responding"
     conn.execute("DELETE FROM review_jobs WHERE job_id=?", (j[("R-2", "reconciliation")]["job_id"],))  # lost
     for k in (("R-1", "initial"), ("R-2", "initial"), ("R-3", "initial"), ("R-1", "reveal")):
-        out = reviews.respond(repo.root, conn, run_id, {"job_id": j[k]["job_id"], "scope_id": "T-1",
-                                                        "candidate_id": j[k]["candidate_id"], "responses": []})
-    assert out["state"] == "responding"                                      # required phase missing: never done
+        with pytest.raises(MaestroError) as e:  # a later phase that could judge them is missing: not final
+            reviews.respond(repo.root, conn, run_id, {"job_id": j[k]["job_id"], "scope_id": "T-1",
+                                                      "candidate_id": j[k]["candidate_id"], "responses": []})
+        assert e.value.code == "results_not_ready"
+    assert store.get_run(conn, run_id)["state"] == "responding"              # required phase missing: never done
 
 
 def test_every_phase_response_is_needed_for_done(repo, spawned):
@@ -323,3 +325,44 @@ def test_detached_workers_run_every_phase(repo):
     assert store.get_run(conn, run_id)["state"] == "responding"
     assert {(j["review_slot_id"], j["phase"], j["state"]) for j in reviews.round_jobs(conn, run_id, 1)} == {
         ("R-1", "initial", "done"), ("R-3", "initial", "done"), ("R-1", "reveal", "done")}
+
+
+def test_a_finding_retracted_by_a_later_phase_needs_no_answer_and_no_fix(repo, spawned):
+    steps = [{"findings": [finding("F-01", "A")]}, {"findings": [finding("F-01", "B")]}, {"findings": []},
+             {"findings": [finding("F-02", "C")], "verdicts": [verdict("R-1/initial/F-01", "retracted", "not a bug")]},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "retracted", "agreed"),
+                                           verdict("R-1/reveal/F-02", "retracted", "the guard exists"),
+                                           verdict("R-2/initial/F-01", "needs_evidence", "no failing test yet")]}]
+    run_id, conn = dual_run(repo, steps)
+    drive(repo, run_id)
+    j = jobs_by(conn, run_id)
+    open_ = {k: [f["id"] for f in reviews._open_findings(conn, repo.root, v)] for k, v in j.items()}
+    assert open_ == {("R-1", "initial"): [], ("R-1", "reveal"): [], ("R-2", "initial"): ["F-01"],
+                     ("R-2", "reconciliation"): [], ("R-3", "initial"): []}
+    run = store.get_run(conn, run_id)
+    assert [f["evidence"] for f in reviews._previous_findings(conn, repo.root, run, "T-1")] == ["B"]
+    # a retracted finding needs no answer; the confirmed-pending one still does
+    r1 = j[("R-1", "initial")]
+    reviews.respond(repo.root, conn, run_id, {"job_id": r1["job_id"], "scope_id": "T-1",
+                                              "candidate_id": r1["candidate_id"], "responses": []})
+    r2 = j[("R-2", "initial")]
+    with pytest.raises(MaestroError) as e:
+        reviews.respond(repo.root, conn, run_id, {"job_id": r2["job_id"], "scope_id": "T-1",
+                                                  "candidate_id": r2["candidate_id"], "responses": []})
+    assert e.value.code == "missing_responses"
+
+
+def test_answers_wait_until_the_rounds_verdicts_are_final(repo, spawned, monkeypatch):
+    steps = [{"findings": [finding("F-01", "A")]}, {"findings": []}, {"findings": []},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "retracted", "not a bug")]},
+             {"findings": [], "verdicts": [verdict("R-1/initial/F-01", "confirmed", "it is a bug")]}]
+    run_id, conn = dual_run(repo, steps)
+    no_advance(monkeypatch)  # initial results stored; reveal and reconciliation not started
+    drive(repo, run_id)
+    assert store.get_run(conn, run_id)["state"] == "reviewing"
+    r1 = jobs_by(conn, run_id)[("R-1", "initial")]
+    assert r1["state"] == "done"
+    with pytest.raises(MaestroError) as e:  # an empty answer now would miss a finding reopened later
+        reviews.respond(repo.root, conn, run_id, {"job_id": r1["job_id"], "scope_id": "T-1",
+                                                  "candidate_id": r1["candidate_id"], "responses": []})
+    assert e.value.code == "results_not_ready"

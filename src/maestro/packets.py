@@ -138,7 +138,7 @@ class _Builder:
         self.items, self.excluded, self.missing, self.secrets = [], [], [], []
 
     def add(self, path, content, *, ref, provenance, trust, reason, mandatory, min_level, source_sha=None):
-        if has_secret(content, self.canaries):
+        if any(has_secret(t, self.canaries) for t in (content, path, reason)):  # the lead prompt shows all three
             (self.secrets if mandatory else self.excluded).append(
                 {"path": path, "ref": ref, "reason": "secret_pattern"})
             return

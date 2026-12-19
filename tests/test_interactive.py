@@ -3,6 +3,7 @@
 import json
 import shutil
 import sqlite3
+import sys
 import time
 from pathlib import Path
 import subprocess
@@ -167,14 +168,22 @@ def test_a_menu_in_the_app_holds_the_typed_follow_up_until_answered(tmp_path, ca
                                     capture_output=True, text=True).stdout
             if "enter select" in screen:
                 menu = pane
-                time.sleep(2)  # the review and round 2 come meanwhile: the follow-up must wait
-                subprocess.run(["tmux", "-L", sock, "send-keys", "-t", pane, "2", "Enter"])
                 break
+    err = out_text = ""
+    for _ in range(240):  # the review and round 2 come meanwhile: answer only once the follow-up is waiting
+        cap = capsys.readouterr()
+        err, out_text = err + cap.err, out_text + cap.out
+        if "shows a menu" in err:
+            break
+        time.sleep(0.25)
+    if menu:
+        subprocess.run(["tmux", "-L", sock, "send-keys", "-t", menu, "2", "Enter"])
     t.join(120)
     assert menu and not t.is_alive()
     cap = capsys.readouterr()
-    assert "shows a menu" in cap.err  # the human was told
-    log = json.loads(cap.out.strip().splitlines()[-1])
+    err, out_text = err + cap.err, out_text + cap.out
+    assert "shows a menu" in err  # the human was told
+    log = json.loads(out_text.strip().splitlines()[-1])
     assert out["rc"] == 0 and log["final_state"] == "done", log
     assert (tmp_path / "calls.jsonl.menu").read_text() == "2"  # the menu got the human's answer, not the prompt
 
@@ -236,3 +245,115 @@ def test_a_reviewer_out_of_credits_fails_fast_instead_of_waiting_for_the_timeout
         (r,) = db.execute("SELECT result FROM invocations WHERE method='review'").fetchone()
     r = json.loads(r)
     assert r["failure"] == "aborted" and "usage limit" in r["failure_detail"]
+
+
+def test_screen_checks_ignore_code_and_prose_that_mention_the_words():
+    from maestro.adapters.interactive import modal
+    from maestro.adapters.interactive import limit_line
+    code = ('⏺ Reading src/maestro/adapters/interactive.py\n  LIMIT_MARKS = ("hit your usage limit",)\n'
+            "  # checks 'enter to confirm' in footer\n  Working on the fix...\n")
+    assert limit_line(code) is None and not modal(code)
+    assert not modal("⏺ The menu says enter select · esc back when it opens.\n❯ ")
+
+
+def test_a_menu_left_by_an_exited_app_does_not_hold_the_next_message(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    signal = tmp_path / "stdout"
+    signal.write_text(json.dumps({"maestro_exited": "L1"}) + "\n")
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda *a, **k: "  enter select · esc back\n[maestro] ended\n$")
+    it = interactive.Interactive(tmp_path, "codex")
+    t0 = time.monotonic()
+    assert it._wait_for_input(None, "%1", t0, 30, signal, "L1") == "exited"
+    assert time.monotonic() - t0 < 5
+
+
+def test_restart_settles_an_interactive_attempt_and_stops_its_app(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    (attempt / interactive.CONTROLLER_FILE).write_text("interactive")
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1",
+                                                      "pane": "%3", "socket": None}))
+    (state_dir / "claude.json").write_text(json.dumps({"signal": "/elsewhere/stdout", "launch": "L2", "pane": "%1"}))
+    calls = []
+    monkeypatch.setattr(interactive.terminal, "tmux",
+                        lambda sock, *a, **k: calls.append(a) or ("... L1 ..." if a[0] == "display-message" else ""))
+    assert interactive.is_interactive_attempt(attempt)
+    interactive.settle(tmp_path, attempt)
+    assert json.loads((state_dir / "codex.json").read_text()) == {}
+    assert json.loads((state_dir / "claude.json").read_text())["launch"] == "L2"  # another call's app: untouched
+    assert ("respawn-pane", "-k", "-t", "%3", 'exec "${SHELL:-/bin/sh}"') in calls
+
+
+def test_an_app_that_exits_while_its_menu_clears_gets_no_keys(tmp_path, monkeypatch):
+    from maestro.adapters import interactive
+    it = interactive.Interactive(tmp_path, "codex")
+    signal = tmp_path / "stdout"
+    signal.write_text("")
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"key": "k", "launch": "L1", "signal": str(signal), "pane": "%3",
+                                                      "socket": None, "tmux_session": "s", "session": ""}))
+    monkeypatch.setattr(it, "_studio", lambda: {"panes": {"codex": "%3"}, "socket": None, "session": "s"})
+    monkeypatch.setattr(it, "_alive", lambda *a: True)
+
+    def wait(*a):  # the menu clears, but the app had exited
+        signal.write_text(json.dumps({"maestro_exited": "L1"}) + "\n")
+        return "ok"
+    monkeypatch.setattr(it, "_wait_for_input", wait)
+    sent = []
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda sock, *a, **k: sent.append(a) or "")
+    from maestro.adapters.base import new_result
+    res = new_result("codex", {"model_id": "m"}, "j", "A-1", tmp_path)
+    out = it._locked_turn(res, {}, "k", tmp_path, tmp_path, tmp_path / "p", "msg", 30, time.monotonic(),
+                          False, None, False)
+    assert out is None and res.failure == "aborted" and not [a for a in sent if a[0] == "send-keys"]
+
+
+def test_restart_does_not_touch_a_pane_another_call_holds(tmp_path, monkeypatch):
+    from maestro import MaestroError
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1", "pane": "%3"}))
+    monkeypatch.setattr(interactive, "SETTLE_LOCK_S", 0.3)
+    monkeypatch.setattr(interactive.terminal, "tmux", lambda *a, **k: pytest.fail("touched a busy pane"))
+    holder = subprocess.Popen([sys.executable, "-c", f"""
+import fcntl, time
+f = open({str(state_dir / 'codex.lock')!r}, 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)"""],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        with pytest.raises(MaestroError) as e:
+            interactive.settle(tmp_path, attempt)
+        assert e.value.code == "attempt_state_unknown"
+        assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"  # left for the retry
+    finally:
+        holder.kill()
+
+
+@pytest.mark.parametrize("error, settled", [("can't find pane: %3", True), ("server exited unexpectedly", False)])
+def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, monkeypatch, error, settled):
+    from maestro import MaestroError
+    from maestro.adapters import interactive
+    attempt = tmp_path / "attempts" / "A-1"
+    attempt.mkdir(parents=True)
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"signal": str(attempt / "stdout"), "launch": "L1", "pane": "%3"}))
+
+    def tmux(*a, **k):
+        raise MaestroError(f"tmux display-message failed: {error}", code="tmux_error")
+    monkeypatch.setattr(interactive.terminal, "tmux", tmux)
+    if settled:
+        interactive.settle(tmp_path, attempt)
+        assert json.loads((state_dir / "codex.json").read_text()) == {}
+    else:
+        with pytest.raises(MaestroError) as e:
+            interactive.settle(tmp_path, attempt)
+        assert e.value.code == "attempt_state_unknown"
+        assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"

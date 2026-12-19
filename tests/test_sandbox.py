@@ -15,6 +15,17 @@ from maestro.adapters import antigravity
 from test_adapters import CFG, FINDING, claude_out, codex_out, stub  # noqa: F401  (fixture)
 
 
+@pytest.fixture(autouse=True)
+def stand_in_home(tmp_path_factory, monkeypatch):
+    """Profiles list home-relative paths: every test gets its own empty home, not the developer's."""
+    home = tmp_path_factory.mktemp("home")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "auth.json").write_text("{}\n")  # a signed-in Codex, as far as the adapters check
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    return home
+
+
 @pytest.fixture
 def packets():
     """An own packet dir and a sibling, where the runtime makes them (the temp dir)."""
@@ -186,3 +197,91 @@ def test_real_seatbelt_codex_profile_denies_writes_outside_its_home(tmp_path, pa
 @seatbelt
 def test_doctor_runs_only_true_under_a_trivial_profile():
     assert sandbox.doctor() == {"available": True, "path": sandbox.SANDBOX_EXEC}
+
+
+def denied(out) -> bool:
+    return out.returncode != 0 and "CANARY" not in out.stdout and "Operation not permitted" in out.stderr
+
+
+@seatbelt
+def test_real_seatbelt_denies_credential_dirs_and_the_other_providers_settings(tmp_path, packets, monkeypatch):
+    """A stand-in home: ~/.ssh and ~/.aws are denied to every reviewer; a Codex reviewer reads only
+    auth.json in ~/.codex and none of ~/.claude; a Claude reviewer none of ~/.codex (F-01/F-04)."""
+    own, _ = packets
+    home = tmp_path / "home"
+    for rel, text in ((".ssh/id_test", "CANARY-SSH"), (".aws/credentials", "CANARY-AWS"),
+                      (".codex/auth.json", "AUTH"), (".codex/config.toml", "CANARY-CODEX-CONFIG"),
+                      (".claude/settings.json", "CANARY-CLAUDE")):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text(text + "\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    base = sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own))
+    spec, readable, _ = sandbox.for_adapter(base, "codex")
+    codexhome = tmp_path / "codexhome"
+    codexhome.mkdir()
+    (codexhome / "auth.json").symlink_to(home / ".codex/auth.json")  # the production layout (codex._isolated_home)
+    wrap = sandbox.wrapper(spec, tmp_path / "a-codex", write_only=[codexhome], read_files=readable)
+    assert run(wrap, "/bin/cat", str(codexhome / "auth.json")).stdout == "AUTH\n"
+    for path in (".ssh/id_test", ".aws/credentials", ".codex/config.toml", ".claude/settings.json"):
+        assert denied(run(wrap, "/bin/cat", str(home / path))), path
+    assert denied(run(wrap, "/usr/bin/touch", str(home / ".codex/AGENTS.md")))
+    assert not (home / ".codex/AGENTS.md").exists()
+    (home / ".azure").mkdir()  # a credential folder made after the profile was written is denied too
+    (home / ".azure/token").write_text("CANARY-AZ\n")
+    assert denied(run(wrap, "/bin/cat", str(home / ".azure/token")))
+    spec, readable, _ = sandbox.for_adapter(base, "claude")
+    wrap = sandbox.wrapper(spec, tmp_path / "a-claude", read_files=readable)
+    assert run(wrap, "/bin/cat", str(home / ".claude/settings.json")).stdout == "CANARY-CLAUDE\n"  # its own settings
+    for path in (".ssh/id_test", ".codex/auth.json"):
+        assert denied(run(wrap, "/bin/cat", str(home / path))), path
+
+
+@seatbelt
+def test_real_seatbelt_interactive_codex_keeps_its_home_but_cannot_steer_later_sessions(tmp_path, packets,
+                                                                                        stand_in_home):
+    own, _ = packets
+    home = stand_in_home
+    for rel in (".ssh/id_test", ".codex/config.toml", ".codex/sessions/s1.jsonl", ".claude/settings.json"):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("CANARY\n")
+    spec, readable, steering = sandbox.for_adapter(sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own)),
+                                                   "codex", interactive=True)
+    wrap = sandbox.wrapper(spec, tmp_path / "a", write_only=[home / ".codex"], read_files=readable, no_write=steering)
+    assert run(wrap, "/bin/sh", "-c", f"echo x >> {home}/.codex/sessions/s1.jsonl").returncode == 0  # its own state
+    assert run(wrap, "/bin/cat", str(home / ".codex/config.toml")).stdout == "CANARY\n"           # its settings
+    for d in (".codex/rules", ".codex/skills/s", ".codex/memories"):  # the dirs exist: only the write is tested
+        (home / d).mkdir(parents=True)
+    for target in (".codex/AGENTS.md", ".codex/config.toml", ".codex/rules/x.rules", ".codex/skills/s/SKILL.md",
+                   ".codex/memories/m.md", ".codex/memories_1.sqlite-wal"):
+        before = (home / target).read_text() if (home / target).exists() else None
+        assert denied(run(wrap, "/usr/bin/touch", str(home / target))), target
+        assert ((home / target).read_text() if (home / target).exists() else None) == before, target
+    for path in (".ssh/id_test", ".claude/settings.json"):
+        assert denied(run(wrap, "/bin/cat", str(home / path))), path
+
+
+@seatbelt
+def test_real_seatbelt_resists_links_renames_and_case_tricks(tmp_path, packets, stand_in_home):
+    own, _ = packets
+    home = stand_in_home
+    elsewhere = tmp_path / "elsewhere-ssh"
+    elsewhere.mkdir()
+    (elsewhere / "id").write_text("CANARY-SSH\n")
+    (home / ".ssh").symlink_to(elsewhere)  # a credential folder that is a link
+    (home / ".codex/sessions").mkdir()
+    (home / ".codex/config.toml").write_text("ORIGINAL\n")
+    spec, readable, steering = sandbox.for_adapter(sandbox.Spec(deny=(str(tmp_path / "proj"),), packet=str(own)),
+                                                   "codex", interactive=True)
+    wrap = sandbox.wrapper(spec, tmp_path / "a", write_only=[home / ".codex"], read_files=readable, no_write=steering)
+    c = home / ".codex"
+    for path in (home / ".ssh/id", elsewhere / "id", home / ".SSH/id"):
+        assert denied(run(wrap, "/bin/cat", str(path))), path
+    assert run(wrap, "/bin/sh", "-c", f"echo s > {c}/sessions/n").returncode == 0  # the setup itself is allowed
+    for attack in (f"echo P > {c}/CONFIG.TOML",                                    # another case of a protected name
+                   f"ln {c}/config.toml {c}/sessions/h && echo P >> {c}/sessions/h",  # a hard link, then write it
+                   f"mv {c}/sessions/n {c}/config.toml",                            # a rename onto it
+                   f"ln -s {c}/sessions/n {c}/AGENTS.md",                           # a symlink at a protected name
+                   f"mkdir {c}/sessions/rules && mv {c}/sessions/rules {c}/rules"):   # a dir renamed into place
+        assert run(wrap, "/bin/sh", "-c", attack).returncode != 0, attack
+    assert (c / "config.toml").read_text() == "ORIGINAL\n"
+    assert not (c / "AGENTS.md").is_symlink() and not (c / "rules").exists()
