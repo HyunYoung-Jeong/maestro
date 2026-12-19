@@ -19,4 +19,6 @@
 
 - agy as conductor drove a whole real run in a fresh v0.4.0 template project (done in round 1; it stopped for approval before submit and before merge). Open: a modal in an app pane (Codex's rate-limit menu) would swallow a typed follow-up; detect it before `send-keys`.
 
-**Next action:** Ask the human whether to guard typed follow-ups against app modals (Codex rate-limit menu) before the next release, or test interactive `parallel` mode first.
+- Released v0.4.1 (ed64c0f, PR #4): typed follow-ups wait out app menus; the studio starts Claude Code and Codex idle so trust is asked up front. `maestro-template` v0.4.1 (eb57e7f) pins it.
+
+**Next action:** Ask the human whether to test interactive `parallel` mode (both app panes busy at once) next.
