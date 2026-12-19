@@ -29,4 +29,6 @@
 
 - Step 4 on the same branch (ADR-0017): reviewers are denied credential folders (even ones made later) and the other provider's settings; the interactive Codex reviewer keeps `~/.codex` but cannot write what later sessions load or run (a denylist: an allowlist kept codex-cli 0.177.4 from starting a thread). Bypass attempts (links, renames, case) are refused in real-seatbelt tests. Real sandboxed interactive Codex review works (13 s). Still open: the network, and the rest of `~/.codex` readable/writable for an interactive Codex reviewer.
 
-**Next action:** Ask the human to approve pushing `fix/gemini-review` and opening a PR to main; after that, the smaller findings F-14, F-15, F-17, F-19, F-20, F-21, F-22.
+- Released v0.4.3 (56e9610, PR #6): the independent-review fixes and the reviewer sandbox. `maestro-template` v0.4.3 pins it (a fresh copy bootstraps it from GitHub; doctor ok, `demo --fake` done). GitHub pre-release pages for both.
+
+**Next action:** Fix the smaller findings from the independent review (F-14, F-15, F-17, F-19, F-20, F-21, F-22) on a new branch.
