@@ -33,4 +33,6 @@
 
 - Branch `fix/review-minor` (not pushed), and the same branch in `maestro-template` (its `.gitignore` lists the two private spec paths): the smaller findings F-14, F-15, F-17, F-19, F-20, F-21, F-22. Codex review: 10 findings; fixed the request's task id must match `--task`, Slack waits on an unknown post before matching status words, request records are key-order independent, `start --drive` holds the studio lock until its command starts, login/versioned shell names, one read snapshot in `reviews`. Left as is: a plan resubmitted mid-request can still reject a context request after memory was read (the memory is then not used); `memory_ref` pointing at another frozen file (pre-existing); extras check ignores version constraints (bootstrap installs them from the pin); an identical resubmission of a plan now under budget is refused (upgrade note). Also left as is: when an interactive review times out, its packet dir is still removed, so the pane left open for the human has no working dir (the screen stays readable).
 
-**Next action:** Ask the human to approve pushing both `fix/review-minor` branches (maestro, maestro-template) and opening PRs.
+- Released v0.4.4 (73de6ed, PR #7; template PR #1): the smaller independent-review fixes. `maestro-template` v0.4.4 pins it (a fresh copy bootstraps it from GitHub; doctor ok, `demo --fake` done). GitHub pre-release pages for both.
+
+**Next action:** Run the still-pending real interactive fix-loop test (an interactive lead that gets a blocking finding and fixes it in round 2) in a fresh v0.4.4 template project.
