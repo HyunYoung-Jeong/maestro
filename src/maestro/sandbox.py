@@ -43,10 +43,17 @@ def system_tmp() -> str:
     return d or "/tmp"
 
 
-def packet_dir(root: Path, name: str) -> Path:
-    """A fresh `maestro-packet-<name>-*` dir in the system temp dir, never inside the project: a
-    model CLI started there must not find the project's instruction files above its cwd."""
+STUDIO_PARENT = "maestro-studio"  # interactive reviewers' packets: one folder to trust once (ADR-0014)
+
+
+def packet_dir(root: Path, name: str, studio: bool = False) -> Path:
+    """A fresh `maestro-packet-<name>-*` dir in the system temp dir (`studio`: in its maestro-studio
+    subdir), never inside the project: a model CLI started there must not find the project's
+    instruction files above its cwd."""
     parent = Path(os.path.realpath(system_tmp()))
+    if studio:
+        parent = parent / STUDIO_PARENT
+        parent.mkdir(mode=0o700, exist_ok=True)
     proj = Path(os.path.realpath(root))
     if parent == proj or parent.is_relative_to(proj):
         raise MaestroError(f"the system temp dir {parent} is inside the project", code="isolation_unavailable")
@@ -104,12 +111,13 @@ def profile(spec: Spec, write_only: list | None = None, io_files: list | None = 
     return "\n".join(lines) + "\n"
 
 
-def wrapper(spec: Spec, attempt_dir: Path, write_only: list | None = None) -> list[str]:
-    """Write the attempt's profile and return the argv prefix. Raises Unavailable."""
+def wrapper(spec: Spec, attempt_dir: Path, write_only: list | None = None, io: tuple = ("stdout", "stderr")) -> list[str]:
+    """Write the attempt's profile and return the argv prefix. Raises Unavailable. `io`: the
+    attempt's own files the CLI may use (base.run_cli's stdout/stderr; the interactive app's prompt)."""
     if why := problem():
         raise Unavailable(why)
     attempt_dir = Path(attempt_dir)
-    text = profile(spec, write_only, [attempt_dir / "stdout", attempt_dir / "stderr"])  # base.run_cli's names
+    text = profile(spec, write_only, [attempt_dir / n for n in io])
     attempt_dir.mkdir(parents=True, exist_ok=True)
     (attempt_dir / PROFILE_FILE).write_text(text, "utf-8")  # read by sandbox-exec before it applies
     return [SANDBOX_EXEC, "-f", str(attempt_dir / PROFILE_FILE)]

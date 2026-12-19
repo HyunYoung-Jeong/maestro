@@ -44,8 +44,10 @@ def _config(unit: list[str], real: dict | None) -> str:
                   + "".join(f"{k} = {json.dumps(v)}\n" for k, v in real.items()))
 
 
-def prepare(execution: str = "claude_lead", directory: str | None = None, real: bool = False):
-    """Build the demo project and a submitted run. Returns (Project, run_id)."""
+def prepare(execution: str = "claude_lead", directory: str | None = None, real: bool = False,
+            controller: str = "headless"):
+    """Build the demo project and a submitted run. Returns (Project, run_id). `controller`:
+    "interactive" runs the leads in the real apps in the studio's panes (ADR-0014)."""
     from ..cli import Project, new, submit  # late: cli imports this module lazily
 
     data = json.loads(files("maestro.examples").joinpath("demo.json").read_text("utf-8"))
@@ -88,13 +90,24 @@ def prepare(execution: str = "claude_lead", directory: str | None = None, real: 
     inputs = p.state_dir / "demo-inputs"
     inputs.mkdir(parents=True, exist_ok=True)
     (inputs / "brief.json").write_text(json.dumps(sub(data["brief"])), "utf-8")
-    (inputs / "plan.json").write_text(json.dumps(sub(data["plan"])), "utf-8")
+    plan = sub(data["plan"])
+    for task in plan["tasks"]:
+        task["controller"] = controller
+    (inputs / "plan.json").write_text(json.dumps(plan), "utf-8")
     submit(p, run_id, str(inputs / "brief.json"), str(inputs / "plan.json"))
     return p, run_id
 
 
-def demo(execution: str = "claude_lead", directory: str | None = None, real: bool = False) -> dict:
-    p, run_id = prepare(execution, directory, real)
+def demo(execution: str = "claude_lead", directory: str | None = None, real: bool = False,
+         interactive: bool = False, socket: str | None = None) -> dict:
+    if interactive and not real:
+        raise MaestroError("`demo --interactive` needs --real: fake adapters have no app to show",
+                           code="fake_required")
+    p, run_id = prepare(execution, directory, real, "interactive" if interactive else "headless")
+    if interactive:  # the studio the leads run in; watch it with the printed attach command
+        from ..terminal import studio
+        opened = studio(p.root, socket=socket, attach=False)
+        print(json.dumps({"studio": " ".join(f"'{a}'" if a.startswith("=") else a for a in opened["attach"]), "run_id": run_id}), file=sys.stderr, flush=True)
     root, parallel = p.root, execution == "parallel"
     driven = drive.drive(root, p.conn, run_id)
     rounds = driven["rounds"]

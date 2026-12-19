@@ -220,21 +220,29 @@ def _adapter_name(conn, root: Path, run, role: str) -> str:
     return role_cfg(conn, root, run, role)["adapter"]
 
 
-def _adapter(root: Path, name: str, role: str, method: str, call_no: int):
-    """`name` is the invocation row's adapter; call_no comes from _start_invocation."""
+def _adapter(root: Path, name: str, role: str, method: str, call_no: int, controller: str | None = None):
+    """`name` is the invocation row's adapter; call_no comes from _start_invocation. A real claude or
+    codex task with `controller: interactive` runs in the studio's pane (ADR-0014)."""
     if name == FakeAdapter.name:
         fake = FakeAdapter(_scenario(root))
         fake._n[(method, role)] = call_no - 1  # the adapter adds 1 for this call
         return fake
+    if controller == "interactive" and name in ("claude", "codex"):
+        from .adapters import interactive
+        return interactive.adapter(root, name)
     return ADAPTERS[name]
 
 
+def _interactive(spec: dict) -> bool:
+    return spec.get("controller") == "interactive" and spec.get("adapter") in ("claude", "codex")
+
+
 def _invoke(root: Path, name: str, cfg: dict, method: str, call_no: int, job_id: str, attempt_id: str,
-            cwd: Path, call):
+            cwd: Path, call, controller: str | None = None):
     """Run `call(adapter)`. Any exception becomes a failed result, so the invocation row is
     always finished (never left in flight by an adapter bug)."""
     try:
-        return call(_adapter(root, name, cfg["role"], method, call_no))
+        return call(_adapter(root, name, cfg["role"], method, call_no, controller))
     except Exception as e:  # noqa: BLE001
         return new_result(name, cfg, job_id, attempt_id, cwd).fail("adapter_error", f"{type(e).__name__}: {e}")
 
@@ -449,11 +457,11 @@ def spawn(root: Path, conn, run_id: str, job_id: str) -> int:
 PACKET_PREFIX = "maestro-packet-"
 
 
-def _materialized(root: Path, pk: dict, j) -> Path:
+def _materialized(root: Path, pk: dict, j, studio: bool = False) -> Path:
     """A fresh packet dir outside the repository (the reviewer's cwd): nothing above it leads to
     the run dir, the state DB or other reviewers' results. Removed here if materializing fails,
     else by the caller; `resume --restart` sweeps what a killed worker left."""
-    dest = sandbox.packet_dir(root, f"{j['run_id']}-{j['job_id']}")
+    dest = sandbox.packet_dir(root, f"{j['run_id']}-{j['job_id']}", studio)
     try:
         packets.materialize(pk, dest)
     except BaseException:
@@ -466,8 +474,10 @@ def _sweep_packets(conn, run_id: str, live=("queued", "running")) -> None:
     """Remove packet dirs left by killed workers of this run's jobs that are not live now."""
     for (job_id,) in conn.execute(f"SELECT job_id FROM review_jobs WHERE run_id=? AND state NOT IN"
                                   f" ({','.join('?' * len(live))})", (run_id, *live)):
-        for d in Path(sandbox.system_tmp()).glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
-            shutil.rmtree(d, ignore_errors=True)
+        tmp = Path(sandbox.system_tmp())
+        for parent in (tmp, tmp / sandbox.STUDIO_PARENT):
+            for d in parent.glob(f"{PACKET_PREFIX}{run_id}-{job_id}-*"):
+                shutil.rmtree(d, ignore_errors=True)
 
 
 def run_job(root: Path, conn, run_id: str, job_id: str) -> dict:
@@ -528,7 +538,7 @@ def _run_claimed(root: Path, conn, run_id: str, j) -> dict:
         raise MaestroError(f"job {j['job_id']} points at packet {j['packet_id']}, not the packet {bound} it was "
                            "created with", code="artifact_mismatch", job_id=j["job_id"])
     pk = packets.load_packet(conn, root, run_id, j["packet_id"])
-    packet_dir = _materialized(root, pk, j)
+    packet_dir = _materialized(root, pk, j, _interactive(spec))
     try:
         return _run_in_packet(root, conn, run_id, j, spec, pk, packet_dir)
     finally:
@@ -572,7 +582,8 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
     res = _invoke(root, name, cfg, "review", n, job_id, attempt_id, packet_dir,
                   lambda a: a.review(packet_dir, schema, cfg, _budget(root), prompt=prompt,
                                      out_dir=_job_dir(root, j) / "attempts", job_id=job_id,
-                                     attempt_id=attempt_id, **iso))
+                                     attempt_id=attempt_id, **iso),
+                  controller=spec.get("controller"))
     if res.ok:
         ids = [f["id"] for f in res.payload["findings"]]
         if len(ids) != len(set(ids)):
@@ -770,9 +781,10 @@ def _job_spec(conn, root: Path, run_id: str, plan: dict, s: dict, role: str) -> 
     routing = _frozen_json(conn, root, run_id, f"routing-v{plan['plan_version']}.json")
     if role not in routing["roles"]:
         raise MaestroError(f"role {role!r} is not in the frozen routing", code="invalid_models", role=role)
-    owner = next(t["owner"] for t in plan["tasks"] if t["task_id"] == s["scope_id"])
+    task = next(t for t in plan["tasks"] if t["task_id"] == s["scope_id"])
+    owner = task["owner"]
     fake = routing.get("adapters_mode") != "real"
-    return {"role": role, "reviewer": s["reviewer"], "owner": owner,
+    return {"role": role, "reviewer": s["reviewer"], "owner": owner, "controller": task.get("controller"),
             "adapter": FakeAdapter.name if fake else routing["roles"][role]["adapter"],
             "role_cfg": {**routing["roles"][role], "role": role},
             "isolation": _isolation(conn, root, run_id, plan["plan_version"])}
@@ -1617,7 +1629,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
     res = _invoke(root, name, cfg, "implement", n, job_id, attempt_id, wt,
                   lambda a: a.implement(wt, Path(st["packet_dir"]), cfg, prompt=prompt,
                                         out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
-                                        job_id=job_id, budget=_budget(root), attempt_id=attempt_id))
+                                        job_id=job_id, budget=_budget(root), attempt_id=attempt_id),
+                  controller=task.get("controller"))
     with store.tx(conn):
         _finish_invocation(conn, inv_id, res)
         store.append_event(conn, run_id, "lead_invocation", {"job_id": job_id, "role": st["role"], "ok": res.ok,

@@ -1,6 +1,6 @@
 # Current State
 
-_Derived summary. Last updated 2026-12-18._
+_Derived summary. Last updated 2026-12-19._
 
 | Phase | Status |
 |---|---|
@@ -17,7 +17,8 @@ _Derived summary. Last updated 2026-12-18._
 | Release | **v0.2.0** (real Slack, state schema v3; template: agent initialization guide, `[runtime] extras`) on both repos with GitHub Release pages (pre-release); v0.1.1 and v0.1.0 before it |
 | P10 Memory extension (M2, M5) | **done (fake + local measurement)**: Tree provider passes the API v1 contract; M5 harness; Codex review (20 findings) fixed; the tree does not beat File on the benchmark, File stays default (`docs/benchmarks/p10/`) |
 | Live panes | **done (real)**: `maestro tail` + `start --run` show Claude and Codex calls live (ADR-0013); Claude uses stream-json. Merged (PR #1) and released in v0.3.0. v0.3.1 (PR #2): one tmux window per run, so `start --run` never shows stale panes; `maestro-template` v0.3.1 pins it |
+| Studio + interactive controller | **done (real), not merged**: branch `feat/interactive-panes`, ADR-0014 (+ amendment). `start --studio` (agy conductor, Claude Code and Codex apps, console); tasks with `controller: interactive` run lead and reviews in the real apps. Real demo `done` in round 1 after one fix found by the first real run; Codex review (8 findings) fixed; 747 tests. Template conductor section on local branch `feat/studio-conductor` (maestro-template), uncommitted until the next pin |
 
 **Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; everything through P9 pushed; `maestro-template` on GitHub).
 
-**Still unverified:** subagent/worker event observation, interactive controllers, background completion notification, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, a real mode C run, network denial as a sandbox property, Slack disconnect/redelivery (the Slack round trip itself is real, ADR-0011).
+**Still unverified:** subagent/worker event observation, interactive runs in `parallel` mode and the agy conductor driving a real run end to end, background completion notification, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, a real mode C run, network denial as a sandbox property, Slack disconnect/redelivery (the Slack round trip itself is real, ADR-0011).

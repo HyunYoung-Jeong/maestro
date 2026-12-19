@@ -13,4 +13,6 @@
 
 - The human's new-project test (stages 1–3) passed; its gaps are documented in the template. Released v0.3.1 (e867cfd): `start --run` gives each run its own tmux window; `maestro-template` v0.3.1 (001059a) pins it.
 
-**Next action:** Ask the human what to work on next: for example a stage with a brief that makes the reviewer find something (exercising the fix loop), `parallel` mode with both panes busy, or Slack questions during a real run.
+- Studio + interactive controller (branch `feat/interactive-panes`, ADR-0014): `start --studio`; `controller: interactive` tasks run in the real Claude Code / Codex apps (Stop hook / notify end of turn). Real demo done after a fix (Codex's title turn quotes the prompt: match the exact message). Codex review fixed. Folder trust is the human's to answer in each pane (Claude asks per git repository). Template conductor text waits on local branch `feat/studio-conductor` in maestro-template. Real-call total about 155.
+
+**Next action:** Get the human's review of the `feat/interactive-panes` PR; on approval merge it, release v0.4.0, then commit and pin the template's conductor section (`feat/studio-conductor`) to v0.4.0.
