@@ -19,7 +19,8 @@ def handle(repo, conn, run_id, r, **kw):
 
 def test_blind_phase_cannot_widen_and_new_packet_is_new(repo, tmp_path):
     independent = {**BLIND_SLOT, "slot_id": "R-2", "mode": "independent", "level": "L1", "phases": ["initial"]}
-    run_id, conn, snap = make_run(repo, plan_changes={"review_slots": [BLIND_SLOT, independent]})  # P7 policy
+    run_id, conn, snap = make_run(repo, plan_changes={"review_slots": [BLIND_SLOT, independent],  # P7 policy
+                                                      "budget": {"max_review_rounds": 1, "max_review_calls": 3}})
     cand = make_candidate(tmp_path)
     first = packets.build_packet(conn, repo.root, run_id, task_id="T-1", role="reviewer:R-1:initial",
                                  level="L0", destination="codex", candidate=cand, config=CFG)
@@ -67,3 +68,11 @@ def test_snapshot_required(repo):
     run_id, conn, _ = make_run(repo, snapshot=False)
     out = context_routing.validate(conn, repo.root, run_id, req({"snapshot": {"snapshot_id": None}}))
     assert out["code"] == "snapshot_missing"
+
+
+def test_a_request_with_its_keys_reordered_is_the_same_record(repo):  # Codex review of F-14
+    run_id, conn, snap = make_run(repo)
+    r = req(snap, requester_role="lead", level="L1")
+    first = handle(repo, conn, run_id, r)
+    again = handle(repo, conn, run_id, dict(reversed(list(r.items()))))
+    assert again["request_id"] == first["request_id"]

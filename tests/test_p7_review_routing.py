@@ -209,12 +209,15 @@ def test_a_worker_lost_between_phases_is_resumed_once(repo, spawned, monkeypatch
     assert [e["phase"] for e in events(conn, run_id, "review_phase_started")] == ["reveal", "reconciliation"]
 
 
-def test_the_round_budget_counts_every_phase(repo, spawned):
-    scenario = {"claude_lead": {"write": {"src/resume.py": V2}}}
-    run_id, conn = setup_run(repo, scenario, slots=DUAL, budget={"max_review_rounds": 1, "max_review_calls": 4})
-    implement(repo, conn, run_id)
-    out = reviews.request_review(repo.root, conn, run_id)
-    assert out["state"] == "needs_decision" and out["reason"] == "review_budget_exhausted" and not spawned
+def test_the_round_budget_counts_every_phase(repo, spawned):  # F-20: refused at submit, before any lead call
+    run_id = repo.flow("new", "--topic", "budget")["run_id"]
+    repo.flow("attach-request", run_id, "--file", "-", stdin=b"x\n")
+    plan = repo.json_file("plan-v3-claude-lead.json", run_id=run_id, review_slots=DUAL,
+                          budget={"max_review_rounds": 1, "max_review_calls": 4})
+    out = repo.flow("submit", run_id, "--brief", repo.save("b.json", repo.json_file("brief-v2.json", run_id=run_id)),
+                    "--plan", repo.save("p.json", plan))
+    assert not out["ok"] and "every phase of every required review slot" in out["error"]["message"], out
+    assert not spawned
 
 
 # --- review-policy.yaml ----------------------------------------------------------------------------

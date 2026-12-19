@@ -17,9 +17,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import MaestroError
+from .artifacts import replace_file
 from .artifacts import sha256
 from .context import git
 
@@ -112,6 +114,7 @@ def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_
 # send-keys -l (literal text), capture-pane -p -t, list-panes -t -F.
 STUDIO = "studio"
 STUDIO_PANES = ("conductor", "claude", "console", "codex")
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
 
 
 def studio_file(root: Path) -> Path:
@@ -182,16 +185,35 @@ def studio(root: Path, socket: str | None = None, attach: bool | None = None, dr
     with open(studio_file(root).with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # two workers opening the first studio: one builds it, the other reuses it
         doc, created = _open_studio(root, socket, name, tm, target)
+        if drive_run is not None:  # under the lock: a second start --drive sees the first one's command
+            _drive_in_console(socket, root, doc["panes"]["console"], drive_run)
     tmux(socket, "select-window", "-t", f"{target}:={STUDIO}", cwd=root)
-    if drive_run is not None:
-        tmux(socket, "send-keys", "-t", doc["panes"]["console"], f"{shlex.quote(FLOW)} drive {drive_run}",
-             "Enter", cwd=root)
     out = {**doc, "created": created, "drive": drive_run, "attach": [*tm, "attach", "-t", target]}
     if attach is None:
         attach = sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("TMUX")
     if attach:
         subprocess.run(out["attach"], cwd=root)
     return out
+
+
+def _console_command(socket: str | None, root: Path, pane: str) -> str:
+    return tmux(socket, "display-message", "-p", "-t", pane, "#{pane_current_command}", cwd=root)
+
+
+def _is_shell(command: str) -> bool:
+    return re.sub(r"-[0-9.]+$", "", command.lstrip("-")) in SHELLS  # -zsh (login), zsh-5.9 (versioned)
+
+
+def _drive_in_console(socket: str | None, root: Path, pane: str, run_id: str) -> None:
+    busy = _console_command(socket, root, pane)
+    if not _is_shell(busy):  # never type into a drive (or anything else) still running there
+        raise MaestroError(f"the console pane is busy ({busy or 'unknown'}): wait for it or stop it, then run "
+                           "start --drive again", code="console_busy", command=busy)
+    tmux(socket, "send-keys", "-t", pane, f"{shlex.quote(FLOW)} drive {run_id}", "Enter", cwd=root)
+    for _ in range(20):  # hold the lock until the command has started (or already ended: it failed at once)
+        time.sleep(0.1)
+        if not _is_shell(_console_command(socket, root, pane)):
+            break
 
 
 def _open_studio(root: Path, socket: str | None, name: str, tm: list[str], target: str) -> tuple[dict, bool]:
@@ -226,5 +248,5 @@ def _open_studio(root: Path, socket: str | None, name: str, tm: list[str], targe
                       ("console", "echo " + hint(f"console: runs are driven here ({FLOW} drive RUN_ID)"))):
         tmux(socket, "send-keys", "-t", panes[role], cmd, "Enter", cwd=root)
     doc = {"schema_version": 1, "session": name, "socket": socket, "window": STUDIO, "panes": panes}
-    studio_file(root).write_text(json.dumps(doc, indent=2) + "\n", "utf-8")
+    replace_file(studio_file(root), (json.dumps(doc, indent=2) + "\n").encode())  # readers never see half of it
     return doc, True

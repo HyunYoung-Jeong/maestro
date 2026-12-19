@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+The smaller findings from the independent review of v0.4.2.
+
+- **Context requests (F-14):** a request is checked before any memory is read, so a refused request gets no memory grant; memory scopes use the concrete role (`claude_lead`, `codex_reviewer`); a new verdict on the same request gets its own record.
+- **Plans (F-20):** `submit` refuses a review budget smaller than every phase of every required slot, instead of parking the run after the lead call; `specialist_jobs` in a plan says to use `flow specialists --submit`.
+- **Slack (F-19):** a reply in a question's thread that contains "status" or "보고" stays with the question.
+- **Studio (F-21, F-22):** `studio.json` and the pane state files are written atomically; `start --drive` refuses (`console_busy`) when a command is still running in the console pane.
+- **Reports (F-22):** `reviews` shows each job's `cost_usd` as the CLIs reported it, instead of a fixed "unmeasured".
+- **Config (F-17):** `doctor` reports a `[runtime] extras` entry that is not installed; `policy.allow_unverified_effort` must be `false` (it was ignored).
+- **Docs (F-15):** the runtime also requires `semantic-memory` (ADR-0001 C10 amendment).
+- **Upgrading:** a plan whose `max_review_calls` is below its per-round need is now refused at `submit`; raise it.
+
 ## 0.4.3 — 2026-12-20
 
 Fixes from an independent review of v0.4.2 (Gemini via agy).

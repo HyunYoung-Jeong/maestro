@@ -89,6 +89,16 @@ def test_studio_is_reused_and_drive_is_typed_into_the_console(tmp_path, sock, mo
                                capture_output=True, text=True).stdout
     assert "agy is not installed" in conductor  # no agy on this PATH: the pane says so, nothing is started
     assert main(["start", "--studio", "--socket", sock, "--no-attach", "--drive", "nope"]) != 0
+    capsys.readouterr()
+    subprocess.run(["tmux", "-L", sock, "send-keys", "-t", first["panes"]["console"], "sleep 30", "Enter"])
+    time.sleep(0.5)  # F-22: a command still running in the console gets nothing typed into it
+    screen = lambda: subprocess.run(["tmux", "-L", sock, "capture-pane", "-p", "-t", first["panes"]["console"]],
+                                    capture_output=True, text=True).stdout
+    before = screen()
+    assert main(["start", "--studio", "--socket", sock, "--no-attach", "--drive", "r-0123456789ab"]) != 0
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "console_busy"
+    time.sleep(0.5)
+    assert screen() == before
 
 
 def test_last_json_takes_the_object_the_reply_ends_with():
@@ -357,3 +367,8 @@ def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, mo
             interactive.settle(tmp_path, attempt)
         assert e.value.code == "attempt_state_unknown"
         assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"
+
+
+def test_login_and_versioned_shell_names_count_as_an_idle_console():  # Codex review of F-22
+    assert all(terminal._is_shell(n) for n in ("zsh", "-zsh", "zsh-5.9", "-fish", "bash"))
+    assert not any(terminal._is_shell(n) for n in ("python3", "maestro", "sleep", ""))

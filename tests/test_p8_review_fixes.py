@@ -240,6 +240,14 @@ def test_s182_max_attempts_per_job_is_validated_at_load(repo, value):
     assert e.value.code == "invalid_models"
 
 
+@pytest.mark.parametrize("value", [True, "false", 1])
+def test_allow_unverified_effort_may_only_be_false(repo, value):  # F-17: the key is read, not ignored
+    edit_models(repo, lambda d: d["policy"].update(allow_unverified_effort=value))
+    with pytest.raises(MaestroError) as e:
+        load_models(repo.root)
+    assert e.value.code == "invalid_models" and "allow_unverified_effort" in str(e.value)
+
+
 class Killed(BaseException):
     pass
 

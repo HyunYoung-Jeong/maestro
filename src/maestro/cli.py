@@ -289,15 +289,19 @@ def context_cmd(p: Project, args) -> dict:
         if not isinstance(req, dict):
             raise MaestroError("context request must be a JSON object", code="invalid_request")
         req.setdefault("task_id", args.task)
+        if req["task_id"] != args.task:  # one task decides the check, the destination and the memory role
+            raise MaestroError(f"request task_id {req['task_id']!r} differs from --task {args.task!r}",
+                               code="invalid_request")
         plan = reviews.plan_of(p.conn, p.root, run)
         task = next((t for t in plan["tasks"] if t["task_id"] == args.task), None)
         if task is None:
             raise MaestroError(f"task {args.task!r} is not in the plan", code="unknown_task")
         slot = next((s for s in plan["review_slots"] if s["slot_id"] == req.get("slot_id")), None)
         dest = slot["reviewer"] if req.get("requester_role") == "reviewer" and slot else task["owner"]
-        mem = None
-        if req.get("level") in ("L2", "L3"):
-            mem = reviews._memory(p.conn, p.root, run, role=str(req.get("requester_role")), level=req["level"],
+        mem = None  # memory is retrieved (and a grant issued) only for a request that will be accepted (F-14)
+        if req.get("level") in ("L2", "L3") and \
+                context_routing.validate(p.conn, p.root, run_id, req)["status"] == "accepted":
+            mem = reviews._memory(p.conn, p.root, run, role=f"{dest}_{req['requester_role']}", level=req["level"],
                                   destination=dest, task_id=args.task, job_id=str(req.get("job_id")),
                                   query=str(req.get("purpose", "")))
         out = context_routing.handle(p.conn, p.root, run_id, req, destination=dest, memory=mem)
@@ -364,21 +368,32 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
 def reviews_cmd(p: Project, run_id: str) -> dict:
     p.run(run_id)
     reviews.reconcile(p.conn, run_id)
+    from . import metrics
     run = p.run(run_id)
     out = []
-    for j in p.conn.execute("SELECT * FROM review_jobs WHERE run_id=? ORDER BY plan_version, round, review_slot_id",
-                            (run_id,)):
+    calls_by_job = {}
+    p.conn.execute("BEGIN")  # one read snapshot: jobs, call counts and costs agree
+    try:
+        for c in metrics._invocations(p.conn, run_id):
+            calls_by_job.setdefault(c["job_id"], []).append(c)
+        jobs = p.conn.execute("SELECT * FROM review_jobs WHERE run_id=? ORDER BY plan_version, round, review_slot_id",
+                              (run_id,)).fetchall()
+        counts = {j["job_id"]: p.conn.execute("SELECT COUNT(*), SUM(ok IS NULL) FROM invocations WHERE job_id=?",
+                                              (j["job_id"],)).fetchone() for j in jobs}
+    finally:
+        p.conn.execute("ROLLBACK")  # read-only
+    for j in jobs:
         job_plan = reviews._frozen_json(p.conn, p.root, run_id, f"plan-v{j['plan_version']}.json")
         latest = reviews.latest_candidate(p.conn, run_id, j["plan_version"], reviews.review_task(job_plan))
-        calls = p.conn.execute("SELECT COUNT(*), SUM(ok IS NULL) FROM invocations WHERE job_id=?",
-                               (j["job_id"],)).fetchone()
+        calls = counts[j["job_id"]]
         resp = p.conn.execute("SELECT author, stale FROM responses WHERE job_id=?", (j["job_id"],)).fetchall()
         out.append({**reviews.job_view(j), "required": True,
                     "isolation": reviews.isolation_label(p.conn, p.root, run_id, j["plan_version"]),
                     "stale": j["plan_version"] != run["plan_version"] or latest is None
                     or latest["candidate_id"] != j["candidate_id"],
                     "invocations": calls[0], "unfinished_invocations": calls[1] or 0,
-                    "responses": [dict(r) for r in resp], "cost": "unmeasured"})
+                    "responses": [dict(r) for r in resp],
+                    "cost_usd": metrics._usage(calls_by_job.get(j["job_id"], []))["cost_usd"]})
     return {"run_id": run_id, "state": run["state"], "jobs": out}
 
 

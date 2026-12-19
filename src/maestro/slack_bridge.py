@@ -329,11 +329,11 @@ class Bridge:
         text = msg.get("text") or ""
         if not isinstance(text, str):
             raise TypeError("text is not a string")
-        if any(s in text.lower() for s in STATUS_QUERIES):
-            return self._status(key)
         posted = self._posted(msg.get("thread_ts"))
-        if posted is None and msg.get("thread_ts") and self._unresolved():
+        if posted is None and msg.get("thread_ts") and self._unresolved():  # maybe a reply to a post not yet known
             return None
+        if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
+            return self._status(key)
         if posted is None:
             return self._list(key)
         q = questions._q(self.conn, posted["run_id"], posted["question_id"])

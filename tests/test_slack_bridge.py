@@ -158,6 +158,14 @@ def test_status_query_is_read_only(repo):
     assert f"needs your decision: {qid}" in b.t.messages[-1]["text"]
 
 
+def test_a_reply_under_a_question_that_says_status_stays_with_the_question(repo):  # F-19
+    b = bridge(repo, store.connect(repo.root / ".maestro"))
+    run_id, conn, qid, ts = asked(repo, b)
+    b.receive(msg("E1", "Why does status matter here?", ts))
+    out = b.process()[0]
+    assert (out["outcome"], out.get("question_id")) == ("clarify", qid)
+
+
 def test_stale_slack_answer_is_reported_back(repo):
     b = bridge(repo, store.connect(repo.root / ".maestro"))
     run_id, conn, qid, ts = asked(repo, b)
