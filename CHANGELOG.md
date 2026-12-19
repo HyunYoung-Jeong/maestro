@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The studio: `maestro start --studio [--drive RUN_ID]` opens a window with Antigravity as conductor, the Claude Code and Codex apps, and a console (ADR-0014).
+- Interactive controller: plan tasks with `"controller": "interactive"` run their lead and reviews in the real apps in the studio's panes (end of turn from Claude's Stop hook and Codex's notify program). Reviews keep the OS sandbox and finding checks. New `[review] interactive_timeout_seconds` (default 1800). `maestro demo --real --interactive`.
+- README no longer claims that Gemini drafts the brief and plan: a human or their agent writes them.
+
 ## 0.3.1 — 2026-12-19
 
 - `maestro start --run` on an existing session now adds a window for that run (named by its run id) and switches to it, instead of re-attaching panes that followed the previous run. Earlier windows, and a `drive` running in them, are left alone (ADR-0013 amendment).
