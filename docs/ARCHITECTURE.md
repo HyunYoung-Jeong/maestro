@@ -1,4 +1,4 @@
-# Architecture (target; nothing implemented yet)
+# Architecture
 
 ```text
  Human ──Slack/iTerm2──> Neon (chief / human interface)

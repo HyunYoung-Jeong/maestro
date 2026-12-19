@@ -3,7 +3,7 @@
 Read this first in every new session, then `docs/CURRENT_STATE.md` and the newest file in `docs/handoffs/`.
 
 ## What this repo is
-The Maestro runtime (`src/maestro/`, planned) and its memory packages (`packages/`), plus Maestro's own dev docs. The copyable project template lives in a separate repo, `maestro-template` (ADR-0001).
+The Maestro runtime (`src/maestro/`) and its memory packages (`packages/`), plus Maestro's own dev docs. The copyable project template lives in a separate repo, `maestro-template` (ADR-0001).
 
 ## Source of truth
 - Private specs, local only and git-ignored: `docs/MULTI_LLM_ORCHESTRATION_TEMPLATE_SPEC.md` (v1.7) and `docs/ADAPTIVE_SEMANTIC_MEMORY_SYSTEM_SPEC.md` (v1.0). If they are present, they are authoritative. Never commit them, quote them at length in tracked files, or make code/tests depend on them.
