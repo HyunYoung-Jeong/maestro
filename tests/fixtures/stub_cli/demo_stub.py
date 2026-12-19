@@ -80,7 +80,7 @@ def tui():
                 {"hook_event_name": "Stop", "session_id": sid, "last_assistant_message": reply}), text=True)
         else:
             notify = json.loads(next(a for a in args if a.startswith("notify="))[len("notify="):])
-            for ev in ({"type": "agent-turn-complete", "thread-id": "title", "input-messages": ["Generate a title"],
+            for ev in ({"type": "agent-turn-complete", "thread-id": "title", "input-messages": ["Generate a title. User prompt:\n" + message],
                         "last-assistant-message": "{}"},
                        {"type": "agent-turn-complete", "thread-id": sid, "input-messages": [message],
                         "last-assistant-message": reply}):

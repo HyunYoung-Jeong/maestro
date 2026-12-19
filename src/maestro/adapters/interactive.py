@@ -10,7 +10,8 @@ commits, validates findings and decides exactly as for headless calls).
 - Done signal, appended as one JSON line per finished turn to the launch's signal file (the launching
   attempt's `stdout`): Claude's Stop hook (`--settings`; verified on 2.1.352) and Codex's `notify`
   program (verified on 0.177.4). Codex also notifies for side turns (title generation), so its turn
-  is matched by the `[maestro:<attempt>:<n>]` marker in the message; Claude's by its session id.
+  is the one whose input is exactly the message sent (the title turn quotes it inside its own
+  prompt; the `[maestro:<attempt>:<n>]` marker keeps messages unique); Claude's by its session id.
 - The app runs with the human's own CLI setup (their folder trust; Codex's own config), unlike the
   isolated headless calls. Claude gets `--setting-sources project`, no MCP servers, no slash
   commands (`--safe-mode` would disable the Stop hook too). Claude's dollar cap (`--max-budget-usd`)
@@ -226,8 +227,9 @@ class Interactive:
                             and doc.get("session_id") == state["session"]):
                         res.duration_s = round(time.monotonic() - t0, 3)
                         return doc.get("last_assistant_message") or ""
+                    # the turn whose input IS our message: Codex's title turn quotes it inside its own prompt
                     if (self.name == "codex" and doc.get("type") == "agent-turn-complete"
-                            and marker in "\n".join(map(str, doc.get("input-messages") or []))):
+                            and any(str(m).strip() == message for m in doc.get("input-messages") or [])):
                         if doc.get("thread-id") and doc["thread-id"] != state["session"]:
                             state = {**state, "session": doc["thread-id"]}
                             state_file.write_text(json.dumps(state), "utf-8")

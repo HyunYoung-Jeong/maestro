@@ -107,7 +107,7 @@ def demo(execution: str = "claude_lead", directory: str | None = None, real: boo
     if interactive:  # the studio the leads run in; watch it with the printed attach command
         from ..terminal import studio
         opened = studio(p.root, socket=socket, attach=False)
-        print(json.dumps({"studio": " ".join(opened["attach"]), "run_id": run_id}), file=sys.stderr, flush=True)
+        print(json.dumps({"studio": " ".join(f"'{a}'" if a.startswith("=") else a for a in opened["attach"]), "run_id": run_id}), file=sys.stderr, flush=True)
     root, parallel = p.root, execution == "parallel"
     driven = drive.drive(root, p.conn, run_id)
     rounds = driven["rounds"]
