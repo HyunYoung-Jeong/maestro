@@ -23,6 +23,6 @@
 
 - Branch `test/interactive-parallel` (not pushed): stub test of interactive parallel mode; interactive calls fail fast on an app's usage limit; ADR-0014 amendment. The real fix-loop test was inconclusive (Claude did everything in round 1; Codex then hit its usage limit until 19:07).
 
-- Released v0.4.2 (a1b4481, PR #5): interactive calls fail fast on an app's usage limit; parallel-mode stub test. The template still pins v0.4.1. An external review prompt (fresh GitHub clone at v0.4.2, read-only, no model calls) was given to the human.
+- Released v0.4.2 (a1b4481, PR #5): interactive calls fail fast on an app's usage limit; parallel-mode stub test. `maestro-template` v0.4.2 pins it. An external review prompt (fresh GitHub clone at v0.4.2, read-only, no model calls) was given to the human.
 
 **Next action:** After Codex's limit resets, rerun the real fix-loop test with a criterion the first candidate is likely to miss (not a "do it in two steps" request, which the lead ignored).
