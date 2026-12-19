@@ -25,4 +25,6 @@
 
 - Released v0.4.2 (a1b4481, PR #5): interactive calls fail fast on an app's usage limit; parallel-mode stub test. `maestro-template` v0.4.2 pins it. An external review prompt (fresh GitHub clone at v0.4.2, read-only, no model calls) was given to the human.
 
-**Next action:** After Codex's limit resets, rerun the real fix-loop test with a criterion the first candidate is likely to miss (not a "do it in two steps" request, which the lead ignored).
+- Branch `fix/gemini-review` (not pushed, 10 commits): fixes from the independent Gemini review of v0.4.2 and two Codex passes over them. ADR-0015 (which findings need action; failed checks go back to the lead) and ADR-0016 (the lead prompt carries its packet). Open: sandbox findings F-01 (interactive Codex reviewer can write `~/.codex`) and F-04 (reviewers can read the home dir and reach the network); smaller items F-14, F-15, F-17, F-19, F-20, F-21, F-22. The Gemini report is `docs/report-gemini.md` (untracked, keep it out of git).
+
+**Next action:** Step 4: probe with harmless canaries whether Codex still runs under a seatbelt profile that also denies `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.netrc`, and with a throwaway `CODEX_HOME` in the interactive reviewer; then fix F-04 and F-01.
