@@ -85,6 +85,19 @@ def _signal_lines(path: Path) -> list[dict]:
     return out
 
 
+# The footer of a menu or dialog waiting for a choice (seen: Claude Code's trust and permission dialogs,
+# Codex's trust prompt, rate-limit "switch model?" menu and "update available" menu). Text typed into the
+# pane would answer it.
+MODAL_MARKS = ("enter to confirm", "enter select", "enter to select", "enter continue", "esc to cancel",
+               "esc back", "esc skip")
+
+
+def modal(screen: str) -> bool:
+    """The pane's last lines show a menu waiting for a choice."""
+    tail = [line for line in screen.lower().splitlines() if line.strip()][-8:]
+    return any(mark in line for line in tail for mark in MODAL_MARKS)
+
+
 def last_json(text: str):
     """The JSON object a reviewer's last message ENDS with: the whole text, a closing ```json fence,
     or the shortest trailing {...} that parses. An earlier example in the reply is never taken.
@@ -219,6 +232,18 @@ class Interactive:
                                 "#{pane_start_command}", check=False)
         return launch in started
 
+    def _wait_for_input(self, sock, pane: str, t0: float, timeout: float) -> bool:
+        """Wait until the pane shows no menu; tell the human once. False at the deadline."""
+        told = False
+        while modal(terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False)):
+            if not told:
+                self.say(f"[maestro] the {self.name} pane shows a menu: answer it there; the next message waits")
+                told = True
+            if time.monotonic() - t0 >= timeout:
+                return False
+            time.sleep(POLL_S)
+        return True
+
     def _locked_turn(self, res, role_cfg, key, workdir, attempt, pfile, message, timeout, t0,
                      review, isolation, continue_only):
         studio = self._studio()
@@ -230,6 +255,11 @@ class Interactive:
         alive = self._alive(state, studio, lines)
         start = len(lines)
         if state.get("key") == key and alive:
+            # a menu in the app (a rate-limit prompt, a permission dialog) would swallow the typed text
+            if not self._wait_for_input(sock, pane, t0, timeout):
+                res.duration_s = round(time.monotonic() - t0, 3)
+                res.fail("timeout", f"the {self.name} app showed a menu until the timeout; answer it in its pane")
+                return None
             terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
             terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
             res.argv = ["<send-keys>", f"<prompt: {pfile}>"]

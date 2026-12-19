@@ -14,6 +14,9 @@ name, args = os.environ['STUB_NAME'], sys.argv[1:]
 if args == ["--version"]:
     print(f"{name} stub 0.0")
     sys.exit(0)
+if name in ("claude", "codex") and "-p" not in args and args[:1] != ["exec"] and not (args and "[maestro:" in args[-1]):
+    sys.stdin.read()  # the app started idle by the studio: no turn, no call record (the real app waits for input)
+    sys.exit(0)
 prompt = args[-1]
 record = {"name": name, "argv": args[:-1] + ["<prompt>"], "cwd": os.getcwd(), "t": time.time(),
           "env": {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "PWD", "OLDPWD")},
@@ -85,6 +88,14 @@ def tui():
                        {"type": "agent-turn-complete", "thread-id": sid, "input-messages": [message],
                         "last-assistant-message": reply}):
                 subprocess.run([*notify, json.dumps(ev)])
+        reviewer = "Read,Grep,Glob" in args or "danger-full-access" in args
+        if os.environ.get("STUB_TUI") == "modal" and not reviewer and not globals().get("asked"):  # Codex's rate-limit menu
+            globals()["asked"] = True
+            print("Switch to a cheaper model?\n> 1. Switch\n  2. Keep current model\n  enter select · esc back", flush=True)
+            answer = sys.stdin.readline().strip()
+            with open(os.environ["STUB_LOG"] + ".menu", "w") as f:
+                f.write(answer)
+            print("\n".join(["ready"] * 10), flush=True)
 
 
 if name in ("claude", "codex") and "-p" not in args and args[:1] != ["exec"]:
