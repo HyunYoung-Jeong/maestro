@@ -21,4 +21,6 @@
 
 - Released v0.4.1 (ed64c0f, PR #4): typed follow-ups wait out app menus; the studio starts Claude Code and Codex idle so trust is asked up front. `maestro-template` v0.4.1 (eb57e7f) pins it.
 
-**Next action:** Ask the human whether to test interactive `parallel` mode (both app panes busy at once) next.
+- Branch `test/interactive-parallel` (not pushed): stub test of interactive parallel mode; interactive calls fail fast on an app's usage limit; ADR-0014 amendment. The real fix-loop test was inconclusive (Claude did everything in round 1; Codex then hit its usage limit until 19:07).
+
+**Next action:** After Codex's limit resets, rerun the real fix-loop test with a criterion the first candidate is likely to miss (not a "do it in two steps" request, which the lead ignored).

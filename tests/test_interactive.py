@@ -186,3 +186,53 @@ def test_the_studio_starts_the_apps_idle_so_trust_is_asked_up_front(monkeypatch)
     assert codex.endswith("&& codex") and "trust" in codex
     monkeypatch.setattr(shutil, "which", lambda n: None)
     assert "not installed" in terminal.app_command("claude")
+
+
+@needs_tmux
+@needs_seatbelt
+def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, stub_clis, sock, monkeypatch):
+    """T-1 (Claude) and T-2 (Codex) lead in their panes, then review each other's task in the same panes:
+    a review replaces the pane's lead app (the pane lock keeps turns whole), and the run still finishes."""
+    from maestro import reviews, store
+    # the stub lead needs a 2nd round (7 calls, as test_p9_drive's headless mode C); workers in-process for the cap
+    monkeypatch.setattr(reviews, "real_cap", lambda conn, root, run_id: 7)
+    monkeypatch.setattr(reviews, "spawn", lambda root, conn, run_id, job_id: reviews.run_job(
+        root, store.connect(root / ".maestro"), run_id, job_id))
+    d = tmp_path / "d"
+    rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", "parallel", "--dir", str(d)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["final_state"] == "done", out
+    with sqlite3.connect(d / ".maestro" / "state.sqlite3") as db:
+        rows = [json.loads(r) for (r,) in db.execute("SELECT result FROM invocations ORDER BY id")]
+    assert rows and all(r["failure"] is None and r["extra"]["controller"] == "interactive" for r in rows)
+    assert {r["adapter"] for r in rows} == {"claude", "codex"}
+    assert [[(f["scope_id"], f["id"]) for f in r["findings"]] for r in out["rounds"]] == [[("T-1", "F-01")], []]
+    leads = [r for r in rows if r["role"].endswith("_lead")]
+    assert [(r["role"], r["extra"].get("continued", False)) for r in leads] == \
+        [("claude_lead", False), ("codex_lead", False), ("claude_lead", False)]
+    # T-1's fix round could not continue its Claude session: Claude's review of T-2 had replaced it in the pane
+
+
+def test_a_usage_limit_in_the_pane_is_spotted():
+    from maestro.adapters.interactive import limit_line
+    screen = ("› Read the file /x/prompt.txt and do exactly what it says. [maestro:A-1:0]\n"
+              "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or "
+              "try again at 7:07\nPM.\n  Switch to gpt-6-luna for lower credit usage?\n  enter select · esc back")
+    assert limit_line(screen).startswith("■ You’ve hit your usage limit")
+    assert limit_line("⏺ edited calc/stats.py\n❯ ") is None
+
+
+@needs_tmux
+@needs_seatbelt
+def test_a_reviewer_out_of_credits_fails_fast_instead_of_waiting_for_the_timeout(tmp_path, capsys, stub_clis, sock,
+                                                                                 monkeypatch):
+    monkeypatch.setenv("STUB_TUI", "limit")
+    t0 = time.monotonic()
+    rc = main(["demo", "--real", "--interactive", "--socket", sock, "--dir", str(tmp_path / "d")])
+    out = json.loads(capsys.readouterr().out)
+    assert rc != 0 and out["final_state"] != "done"
+    assert time.monotonic() - t0 < 60  # the interactive timeout is 1800 s
+    with sqlite3.connect(tmp_path / "d" / ".maestro" / "state.sqlite3") as db:
+        (r,) = db.execute("SELECT result FROM invocations WHERE method='review'").fetchone()
+    r = json.loads(r)
+    assert r["failure"] == "aborted" and "usage limit" in r["failure_detail"]

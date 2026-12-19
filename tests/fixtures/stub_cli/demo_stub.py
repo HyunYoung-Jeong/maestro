@@ -68,6 +68,10 @@ def tui():
             sys.exit(0)
         m = re.search(r"Read the file (\S+) and", message)
         prompt = Path(m.group(1)).read_text() if m else message
+        if os.environ.get("STUB_TUI") == "limit" and "danger-full-access" in args:  # Codex out of credits
+            print("■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage or try again at 7:07 PM.",
+                  flush=True)
+            sys.stdin.read()  # the turn never ends: no done signal
         if "Read,Grep,Glob" in args or "danger-full-access" in args:  # a reviewer: findings as its last message
             reply = json.dumps({"findings": findings()})
             if os.environ.get("STUB_TUI") == "chatty" and m:  # prose first: the runtime asks again
