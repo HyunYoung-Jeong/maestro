@@ -211,3 +211,28 @@ def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, s
     assert [(r["role"], r["extra"].get("continued", False)) for r in leads] == \
         [("claude_lead", False), ("codex_lead", False), ("claude_lead", False)]
     # T-1's fix round could not continue its Claude session: Claude's review of T-2 had replaced it in the pane
+
+
+def test_a_usage_limit_in_the_pane_is_spotted():
+    from maestro.adapters.interactive import limit_line
+    screen = ("› Read the file /x/prompt.txt and do exactly what it says. [maestro:A-1:0]\n"
+              "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or "
+              "try again at 7:07\nPM.\n  Switch to gpt-6-luna for lower credit usage?\n  enter select · esc back")
+    assert limit_line(screen).startswith("■ You’ve hit your usage limit")
+    assert limit_line("⏺ edited calc/stats.py\n❯ ") is None
+
+
+@needs_tmux
+@needs_seatbelt
+def test_a_reviewer_out_of_credits_fails_fast_instead_of_waiting_for_the_timeout(tmp_path, capsys, stub_clis, sock,
+                                                                                 monkeypatch):
+    monkeypatch.setenv("STUB_TUI", "limit")
+    t0 = time.monotonic()
+    rc = main(["demo", "--real", "--interactive", "--socket", sock, "--dir", str(tmp_path / "d")])
+    out = json.loads(capsys.readouterr().out)
+    assert rc != 0 and out["final_state"] != "done"
+    assert time.monotonic() - t0 < 60  # the interactive timeout is 1800 s
+    with sqlite3.connect(tmp_path / "d" / ".maestro" / "state.sqlite3") as db:
+        (r,) = db.execute("SELECT result FROM invocations WHERE method='review'").fetchone()
+    r = json.loads(r)
+    assert r["failure"] == "aborted" and "usage limit" in r["failure_detail"]

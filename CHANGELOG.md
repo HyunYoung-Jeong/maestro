@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- An interactive call fails at once (as `aborted`, with the app's message) when the app's pane shows that it hit its usage limit, instead of waiting for the interactive timeout. The trust hint also recognizes Claude's "Trust this repository?".
+
 ## 0.4.1 — 2026-12-19
 
 - The studio starts Claude Code and Codex idle when it opens (no prompt, no model call), so a new repository's trust prompt appears right away instead of holding up the first run (ADR-0014 amendment).

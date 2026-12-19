@@ -92,6 +92,18 @@ MODAL_MARKS = ("enter to confirm", "enter select", "enter to select", "enter con
                "esc back", "esc skip")
 
 
+# What an app prints when its plan's usage limit stops a turn (seen: codex-cli 0.177.4, "You've hit your
+# usage limit. ... try again at 7:07 PM."). The turn never ends, so no done signal would come.
+LIMIT_MARKS = ("hit your usage limit",)
+SCREEN_CHECK_S = 5
+
+
+def limit_line(screen: str) -> str | None:
+    """The usage-limit line in the pane's last lines, if any."""
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-15:]
+    return next((line for line in tail if any(m in line.lower() for m in LIMIT_MARKS)), None)
+
+
 def modal(screen: str) -> bool:
     """The pane's last lines show a menu waiting for a choice."""
     tail = [line for line in screen.lower().splitlines() if line.strip()][-8:]
@@ -296,7 +308,7 @@ class Interactive:
         res.cwd, res.session_id = str(workdir), state["session"] or None
         res.stdout_path = str(signal)
         res.extra.update(controller="interactive", pane=pane, key=key)
-        hinted = False
+        hinted, checked = False, time.monotonic()
         while True:
             for doc in _signal_lines(signal)[start:]:
                 if doc.get("maestro_exited") == state["launch"]:
@@ -324,9 +336,16 @@ class Interactive:
                 # never continue this session: its late end of turn would complete the next call
                 state_file.write_text("{}", "utf-8")
                 return None
-            if not hinted and time.monotonic() - t0 > 5:
-                screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False).lower()
-                if "trust" in screen and ("folder" in screen or "project" in screen):
+            if time.monotonic() - checked >= SCREEN_CHECK_S:
+                checked = time.monotonic()
+                screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False)
+                if line := limit_line(screen):  # the turn will not finish: fail now, not at the timeout
+                    res.duration_s = round(time.monotonic() - t0, 3)
+                    res.fail("aborted", f"the {self.name} app hit its usage limit: {line}")
+                    state_file.write_text("{}", "utf-8")
+                    return None
+                low = screen.lower()
+                if not hinted and "trust" in low and any(w in low for w in ("folder", "project", "repository")):
                     self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there")
                     hinted = True
             time.sleep(POLL_S)
