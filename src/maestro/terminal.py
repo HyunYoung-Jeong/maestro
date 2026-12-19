@@ -137,6 +137,19 @@ def conductor_command() -> str:
     return "agy --mode accept-edits"
 
 
+# Started idle (no prompt, so no model call) when the studio opens: each app asks whether to trust this
+# repository now, while the human is here, instead of holding up the first run. Runs replace the idle app.
+IDLE_APPS = {"claude": ["claude", "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands"],
+             "codex": ["codex"]}
+
+
+def app_command(name: str) -> str:
+    note = f"{name}: interactive tasks run here. If it asks whether to trust this folder, answer now."
+    if shutil.which(name) is None:
+        return "echo " + shlex.quote(f"{name}: interactive tasks run {name} here ({name} is not installed)")
+    return "echo " + shlex.quote(note) + " && " + shlex.join(IDLE_APPS[name])
+
+
 def _studio_panes(name: str, socket: str | None, root: Path) -> dict | None:
     """The recorded studio panes if every one still exists in this session's studio window."""
     f = studio_file(root)
@@ -204,8 +217,8 @@ def _open_studio(root: Path, socket: str | None, name: str, tm: list[str], targe
     panes = dict(zip(STUDIO_PANES, (a, b, c, d)))
     hint = shlex.quote
     for role, cmd in (("conductor", conductor_command()),
-                      ("claude", "echo " + hint("claude: interactive tasks run Claude Code here")),
-                      ("codex", "echo " + hint("codex: interactive tasks run Codex here")),
+                      ("claude", app_command("claude")),
+                      ("codex", app_command("codex")),
                       ("console", "echo " + hint(f"console: runs are driven here ({FLOW} drive RUN_ID)"))):
         tmux(socket, "send-keys", "-t", panes[role], cmd, "Enter", cwd=root)
     doc = {"schema_version": 1, "session": name, "socket": socket, "window": STUDIO, "panes": panes}

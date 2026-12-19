@@ -136,3 +136,53 @@ def test_a_busy_pane_fails_the_call_at_its_deadline(tmp_path, monkeypatch):
         t0 = time.monotonic()
         assert it._turn(res, {}, "k", tmp_path, "do it", tmp_path / "attempts", 0.3) is None
     assert res.failure == "timeout" and "busy" in res.failure_detail and time.monotonic() - t0 < 2
+
+
+def test_modal_detection():
+    from maestro.adapters.interactive import modal
+    assert modal("output\nSwitch to gpt-6-luna?\n› 1. Switch\n  2. Keep current model\n  enter select · esc back\n")
+    assert modal(" Trust this repository?\n ❯ No, exit\n   Yes, I trust this repository\n enter to confirm · esc to cancel")
+    assert modal("  Update available · 0.177.4 → 0.179.0\n› 1. Update now\n  2. Skip\n  enter continue · esc skip")
+    assert not modal("⏺ I added longest_word.\n❯ \n  ⏵⏵ accept edits on (shift+tab to cycle)")
+    assert not modal("enter select · esc back\n" + "ready\n" * 10)  # scrolled away: only the last lines count
+
+
+@needs_tmux
+@needs_seatbelt
+def test_a_menu_in_the_app_holds_the_typed_follow_up_until_answered(tmp_path, capsys, stub_clis, sock, monkeypatch):
+    import threading
+    monkeypatch.setenv("STUB_TUI", "modal")
+    d = tmp_path / "d"
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("rc", main(
+        ["demo", "--real", "--interactive", "--socket", sock, "--execution", "codex_lead", "--dir", str(d)])))
+    t.start()
+    menu = None
+    for _ in range(120):  # the human sees the menu after round 1 and answers "2"
+        time.sleep(0.5)
+        studio = d / ".maestro" / "studio.json"
+        if studio.exists():
+            pane = json.loads(studio.read_text())["panes"]["codex"]
+            screen = subprocess.run(["tmux", "-L", sock, "capture-pane", "-p", "-t", pane],
+                                    capture_output=True, text=True).stdout
+            if "enter select" in screen:
+                menu = pane
+                time.sleep(2)  # the review and round 2 come meanwhile: the follow-up must wait
+                subprocess.run(["tmux", "-L", sock, "send-keys", "-t", pane, "2", "Enter"])
+                break
+    t.join(120)
+    assert menu and not t.is_alive()
+    cap = capsys.readouterr()
+    assert "shows a menu" in cap.err  # the human was told
+    log = json.loads(cap.out.strip().splitlines()[-1])
+    assert out["rc"] == 0 and log["final_state"] == "done", log
+    assert (tmp_path / "calls.jsonl.menu").read_text() == "2"  # the menu got the human's answer, not the prompt
+
+
+def test_the_studio_starts_the_apps_idle_so_trust_is_asked_up_front(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda n: f"/bin/{n}")
+    claude, codex = terminal.app_command("claude"), terminal.app_command("codex")
+    assert claude.endswith("&& claude --setting-sources project --strict-mcp-config --disable-slash-commands")
+    assert codex.endswith("&& codex") and "trust" in codex
+    monkeypatch.setattr(shutil, "which", lambda n: None)
+    assert "not installed" in terminal.app_command("claude")
