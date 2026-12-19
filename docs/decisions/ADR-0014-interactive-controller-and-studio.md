@@ -18,12 +18,13 @@ apps give no machine-readable end of turn).
   `--safe-mode` and `--bare` disable hooks, so the Stop hook never fires under them;
   `--setting-sources project --strict-mcp-config --disable-slash-commands --tools ...` keeps the hook
   and keeps the user's own settings and MCP servers out. `--max-budget-usd` works only with `-p`.
-  The first start in a folder asks whether to trust it (default answer: exit); subfolders inherit.
+  The first start in a folder asks whether to trust it (default answer: exit); subfolders inherit,
+  but not across a git repository root: each new repository asks again.
 - **Codex app.** `codex -m M -c model_reasoning_effort=E -s workspace-write -a never -c
   'notify=["prog",...]' "<message>"` runs the turn; the notify program gets JSON as its last
   argument with `type: agent-turn-complete`, `thread-id`, `turn-id`, `input-messages` and
-  `last-assistant-message`. A separate title-generation turn also notifies, so the turn is matched by
-  a marker in `input-messages`. Typed follow-ups stay in the same thread. `-c notify=...` replaces
+  `last-assistant-message`. A separate title-generation turn also notifies, so the turn is the one
+  whose `input-messages` holds exactly the message sent (see the amendment). Typed follow-ups stay in the same thread. `-c notify=...` replaces
   the user's own `notify` for that session only. Trust prompt once per folder; subfolders inherit.
   The `exec`-only isolation flags (`--ignore-user-config`, `--ignore-rules`, `--ephemeral`) do not
   exist for the app.
@@ -70,3 +71,10 @@ apps give no machine-readable end of turn).
 - Codex app turns that land without the marker (a human typing into the pane) do not end a Maestro
   turn; Claude turns are matched by session id, so a human's own turn in a lead pane does end it.
 - Verified only on this Mac with the versions above; the stub-app tests cover the control flow.
+
+## Amendment (2026-12-19): matching Codex turns
+In a real run (canary demo, Claude lead, Codex reviewer), Codex's title-generation turn quoted the
+whole user prompt in its own `input-messages`, marker included, so a marker substring match took the
+title reply (`{"title": ...}`) as the review. The turn is now the one with an input message equal to
+the message Maestro sent; the marker only keeps those messages unique. The same run showed that Claude
+asks for folder trust once per git repository, even inside an already trusted folder.
