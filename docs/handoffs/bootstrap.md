@@ -15,4 +15,6 @@
 
 - Studio + interactive controller (branch `feat/interactive-panes`, ADR-0014): `start --studio`; `controller: interactive` tasks run in the real Claude Code / Codex apps (Stop hook / notify end of turn). Real demo done after a fix (Codex's title turn quotes the prompt: match the exact message). Codex review fixed. Folder trust is the human's to answer in each pane (Claude asks per git repository). Template conductor text waits on local branch `feat/studio-conductor` in maestro-template. Real-call total about 155.
 
-**Next action:** Get the human's review of the `feat/interactive-panes` PR; on approval merge it, release v0.4.0, then commit and pin the template's conductor section (`feat/studio-conductor`) to v0.4.0.
+- Released v0.4.0 (1c2058a, PR #3): the studio and the interactive controller; `maestro-template` v0.4.0 (61bf67f) pins it with the agy conductor section. GitHub pre-release pages for both.
+
+**Next action:** Ask the human to try the agy conductor end to end in a template project (`./dev/start --studio`, request → brief/plan → `--drive`), since that path and interactive `parallel` runs are still unverified.
