@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-19
 
 - The studio: `maestro start --studio [--drive RUN_ID]` opens a window with Antigravity as conductor, the Claude Code and Codex apps, and a console (ADR-0014).
 - Interactive controller: plan tasks with `"controller": "interactive"` run their lead and reviews in the real apps in the studio's panes (end of turn from Claude's Stop hook and Codex's notify program). Reviews keep the OS sandbox and finding checks. New `[review] interactive_timeout_seconds` (default 1800). `maestro demo --real --interactive`.
