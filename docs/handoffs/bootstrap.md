@@ -17,4 +17,6 @@
 
 - Released v0.4.0 (1c2058a, PR #3): the studio and the interactive controller; `maestro-template` v0.4.0 (61bf67f) pins it with the agy conductor section. GitHub pre-release pages for both.
 
-**Next action:** Ask the human to try the agy conductor end to end in a template project (`./dev/start --studio`, request → brief/plan → `--drive`), since that path and interactive `parallel` runs are still unverified.
+- agy as conductor drove a whole real run in a fresh v0.4.0 template project (done in round 1; it stopped for approval before submit and before merge). Open: a modal in an app pane (Codex's rate-limit menu) would swallow a typed follow-up; detect it before `send-keys`.
+
+**Next action:** Ask the human whether to guard typed follow-ups against app modals (Codex rate-limit menu) before the next release, or test interactive `parallel` mode first.
