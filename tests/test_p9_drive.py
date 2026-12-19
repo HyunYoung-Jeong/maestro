@@ -241,3 +241,28 @@ def test_a_lead_that_commits_its_own_work_is_accepted(tmp_path, monkeypatch):
     ev = [json.loads(r[0]) for r in p.conn.execute(
         "SELECT payload FROM events WHERE run_id=? AND type='lead_committed' ORDER BY seq", (run_id,))]
     assert [e.get("committed_by") for e in ev] == ["lead", "lead"]
+
+
+def test_the_lead_prompt_carries_the_whole_packet(tmp_path, monkeypatch):
+    from maestro import packets, prompts
+    p, run_id = prepare("claude_lead", str(tmp_path / "d"))
+    seen = []
+    real = reviews.prompts.lead
+    monkeypatch.setattr(reviews.prompts, "lead", lambda pk, t, prev: seen.append(pk) or real(pk, t, prev))
+    assert drive.drive(p.root, p.conn, run_id)["state"] == "done"
+    pk = seen[0]
+    text = real(pk, reviews.plan_of(p.conn, p.root, store.get_run(p.conn, run_id))["tasks"][0], [])
+    for item in pk["items"]:  # interfaces.json, task-decisions.json, ...: every item reaches the lead
+        if item["path"] == "requirements.json":
+            continue  # rendered as the goal, criteria and constraints above
+        assert item["content"].strip() in text, item["path"]
+    assert packets.INSTRUCTIONS in text
+    # decisions, handoffs and memory documents come the same way, each in its own block
+    extra = {**pk, "items": [*pk["items"],
+                             {"path": "context/docs/decisions/D-1.md", "trust": "repository", "reason": "decision",
+                              "content": "CANARY-DECISION use UTC"},
+                             {"path": "memory/lessons/x.md", "trust": "memory", "reason": "retrieved",
+                              "content": "CANARY-MEMORY retry twice"}]}
+    text = prompts.lead(extra, {"task_id": "T-1", "deliverable": "x", "owned_paths": ["calc/"]}, [])
+    assert "<<<FILE context/docs/decisions/D-1.md (repository: decision)\nCANARY-DECISION use UTC\n" in text
+    assert "CANARY-MEMORY retry twice" in text
