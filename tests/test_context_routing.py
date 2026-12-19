@@ -68,3 +68,11 @@ def test_snapshot_required(repo):
     run_id, conn, _ = make_run(repo, snapshot=False)
     out = context_routing.validate(conn, repo.root, run_id, req({"snapshot": {"snapshot_id": None}}))
     assert out["code"] == "snapshot_missing"
+
+
+def test_a_request_with_its_keys_reordered_is_the_same_record(repo):  # Codex review of F-14
+    run_id, conn, snap = make_run(repo)
+    r = req(snap, requester_role="lead", level="L1")
+    first = handle(repo, conn, run_id, r)
+    again = handle(repo, conn, run_id, dict(reversed(list(r.items()))))
+    assert again["request_id"] == first["request_id"]

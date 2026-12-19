@@ -121,3 +121,12 @@ def test_context_request_reads_memory_only_when_accepted_and_as_the_concrete_rol
     ok = repo.flow("context", "request", run_id, "--task", "T-1", "--file",
                    repo.save("cr.json", {**req, "level": "L2"}))
     assert ok["status"] == "accepted" and roles == ["claude_lead"]  # the role memory-policy scopes are keyed by
+
+
+def test_context_request_task_must_match_the_task_flag(repo):  # Codex review of F-14
+    run_id, conn = setup_run(repo, {"claude_lead": {"write": {"src/resume.py": V1}}})
+    repo.flow("context", run_id, "--task", "T-1")
+    req = {"requester_role": "lead", "job_id": "lead-T-1", "purpose": "x", "level": "L1", "task_id": "T-2",
+           "snapshot_id": repo.flow("memory", "status", run_id)["snapshot_id"]}
+    out = repo.flow("context", "request", run_id, "--task", "T-1", "--file", repo.save("cr.json", req))
+    assert out["error"]["code"] == "invalid_request"

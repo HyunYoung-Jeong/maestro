@@ -367,3 +367,8 @@ def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, mo
             interactive.settle(tmp_path, attempt)
         assert e.value.code == "attempt_state_unknown"
         assert json.loads((state_dir / "codex.json").read_text())["launch"] == "L1"
+
+
+def test_login_and_versioned_shell_names_count_as_an_idle_console():  # Codex review of F-22
+    assert all(terminal._is_shell(n) for n in ("zsh", "-zsh", "zsh-5.9", "-fish", "bash"))
+    assert not any(terminal._is_shell(n) for n in ("python3", "maestro", "sleep", ""))

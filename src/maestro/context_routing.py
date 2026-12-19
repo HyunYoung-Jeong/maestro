@@ -82,7 +82,8 @@ def handle(conn, root: Path, run_id: str, req: dict, *, destination: str, candid
     decision = validate(conn, root, run_id, req)
     request_id = "cr-" + sha256(canonical_json({"request": req, "decision": decision}))[:16]  # a new verdict, a new record
     rel = f"context-requests/{request_id}.json"
-    data = pretty_json({"schema_version": 1, "request_id": request_id, "request": req, "decision": decision})
+    data = pretty_json(json.loads(canonical_json(  # key order of the input never changes the record's bytes
+        {"schema_version": 1, "request_id": request_id, "request": req, "decision": decision})))
     with store.tx(conn):
         digest, created = write_once(root / ".maestro" / "runs" / run_id / rel, data)
         store.record_artifact(conn, run_id, rel, digest)

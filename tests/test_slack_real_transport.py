@@ -395,8 +395,9 @@ def test_r1_click_and_reply_on_a_post_with_a_lost_response_wait_for_reconciliati
     b.receive(to_event("interactive", click_envelope(posted, element)["payload"]))
     b.receive(to_event("events_api", dm_envelope("Ev1", "A", thread_ts=posted["ts"])["payload"]))
     b.receive(to_event("events_api", dm_envelope("Ev2", "A", thread_ts=posted["ts"], user="U9")["payload"]))
+    b.receive(to_event("events_api", dm_envelope("Ev3", "what is the status here?", thread_ts=posted["ts"])["payload"]))
     assert [r["outcome"] for r in b.process()] == ["ignored"]          # a stranger is still ignored at once
-    assert count(b.conn, "SELECT COUNT(*) FROM slack_inbox WHERE state='received'") == 2
+    assert count(b.conn, "SELECT COUNT(*) FROM slack_inbox WHERE state='received'") == 3  # "status" waits too
     b.flush()                                                           # reconciled by key: now the ts is known
     assert questions._q(b.conn, run_id, qid)["slack_ts"] == posted["ts"]
     assert b.process()[0]["outcome"] == "applied"
