@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-19
 
 - The studio starts Claude Code and Codex idle when it opens (no prompt, no model call), so a new repository's trust prompt appears right away instead of holding up the first run (ADR-0014 amendment).
 - Interactive follow-ups wait while the app shows a menu (Codex's rate-limit or update menu, a permission dialog) and tell you to answer it, instead of typing into the menu.
