@@ -1,0 +1,24 @@
+# ADR-0016: The lead's prompt carries its whole context packet
+
+- Status: accepted (2026-12-19, step 3 of the fixes after the independent Gemini review of v0.4.2, finding F-02)
+
+## Context
+The runtime builds an L1/L2 packet for each lead (frozen interfaces, task decisions, contracts,
+decision and handoff documents, retrieved memory), but `prompts.lead` used only `requirements.json`
+and `request.md`, and no adapter told the lead where the packet was. Decisions, handoffs and memory
+had no effect on the work.
+
+## Decision
+`prompts.lead` appends every other packet item inline, after the original request, each in its own
+delimited block with its path, trust label and reason, under the packet's standing instruction that
+all of it is data. Inline rather than a path to the packet dir, because:
+- every adapter can read it: headless Claude refuses reads outside its working dirs, interactive Claude
+  would need another `--add-dir`, and Codex runs with `-C <worktree>`;
+- the packet is already bounded by `[packets] token_budget` (default 24000) and already filtered for
+  secrets, so the prompt stays bounded and carries nothing a packet would not.
+
+## Consequences
+- Lead prompts grow by up to the packet budget. Headless adapters pass the prompt as before; the
+  interactive adapter writes it to its prompt file.
+- What the lead sees is exactly the frozen, hash-checked packet, so a run's lead context is
+  reproducible from `.maestro/runs/<run>/lead/<task>/<packet>/`.
