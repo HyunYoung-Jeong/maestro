@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 — 2026-12-20
 
 The smaller findings from the independent review of v0.4.2.
 

@@ -15,7 +15,7 @@ _Derived summary. Last updated 2026-12-19._
 | P8 Gemini roles (Neon, Carbon, Hydrogen via agy) | **done (real)**: every probe step passed on real agy/Claude/Codex; 673 tests; ADR-0009; 3 Codex reviews, all findings fixed or accepted |
 | P9 maestro-template + evaluation | **done (real)**: template on GitHub pinned to f446044; real install/upgrade/rollback; real mode C; two template-derived projects finished real tasks; `flow drive`, `metrics.json`; 768 tests; ADR-0010; MVP checklist in `docs/MVP_ACCEPTANCE.md` |
 | v0.4.3 | independent-review fixes, ADR-0015/0016/0017 (reviewer sandbox) (PR #6) |
-| Unreleased | `fix/review-minor`: the smaller independent-review findings (not pushed) |
+| v0.4.4 | the smaller independent-review findings (PR #7) |
 | Release | **v0.4.2** (usage-limit fail-fast; parallel-mode test); v0.4.1 (studio guards: menus, trust up front); v0.4.0 (studio); v0.3.x live panes; **v0.2.0** (real Slack, state schema v3; template: agent initialization guide, `[runtime] extras`) on both repos with GitHub Release pages (pre-release); v0.1.1 and v0.1.0 before it |
 | P10 Memory extension (M2, M5) | **done (fake + local measurement)**: Tree provider passes the API v1 contract; M5 harness; Codex review (20 findings) fixed; the tree does not beat File on the benchmark, File stays default (`docs/benchmarks/p10/`) |
 | Live panes | **done (real)**: `maestro tail` + `start --run` show Claude and Codex calls live (ADR-0013); Claude uses stream-json. Merged (PR #1) and released in v0.3.0. v0.3.1 (PR #2): one tmux window per run, so `start --run` never shows stale panes; `maestro-template` v0.3.1 pins it |
