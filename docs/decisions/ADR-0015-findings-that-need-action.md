@@ -43,3 +43,10 @@
   that already had a minor-only or retracted-only round may compute a different slot. Finish or cancel
   runs in progress before upgrading. Interactive attempts started before this change carry no
   controller marker, so `resume --restart` treats them like headless ones (it waits out the launch grace).
+- **Second Codex pass.** Answers wait until every planned phase after the job's own has a result, in any
+  run state (an interrupted or parked reconciliation is not final either). Failed validations are counted
+  by the plan's event window (from its submit), and only fully fixable ones count: a failed registered
+  check with no check that could not run and no modified tree; the latest validation must itself qualify.
+  The fix-call cap is checked again inside the lead reservation's transaction. Check logs carry their
+  digest; evidence is used only if the bytes still match and the whole log (not only its tail) has no
+  secret or canary.

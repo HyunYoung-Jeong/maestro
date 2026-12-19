@@ -25,3 +25,7 @@ all of it is data. Inline rather than a path to the packet dir, because:
 - Headless adapters pass the prompt as one argv element (ADR-0002). macOS limits the whole argv to about
   1 MB, so a 24000-token packet fits; Linux limits one argument to 128 KB, which a large packet in a
   multi-byte script could exceed. Lower `[packets] token_budget` there if a lead call fails to start.
+- Each file block is bounded by a tag derived from the items and re-derived until no item contains it,
+  so an item cannot end its block early or open a fake one. Packet items whose path or reason matches a
+  secret pattern or canary are excluded like their content. A headless lead call whose prompt exceeds the
+  argv limit (128 KiB on Linux, 768 KiB elsewhere) is refused before it is reserved (`prompt_too_large`).
