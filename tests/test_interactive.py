@@ -28,13 +28,17 @@ def sock():
 
 @needs_tmux
 @needs_seatbelt
-@pytest.mark.parametrize("execution,lead", [("claude_lead", "claude"), ("codex_lead", "codex")])
+@pytest.mark.parametrize("execution,lead,tui", [("claude_lead", "claude", ""), ("codex_lead", "codex", ""),
+                                                ("codex_lead", "codex", "paste")])
 def test_interactive_lead_runs_in_its_pane_and_continues_the_session(tmp_path, capsys, stub_clis, sock,
-                                                                     execution, lead):
+                                                                     execution, lead, tui, monkeypatch):
+    # tui "paste": the app takes the typed text and its Enter as a paste and waits for another Enter
+    # (real codex-cli 0.177.4 did: the round-2 message sat in its input box until the timeout)
+    monkeypatch.setenv("STUB_TUI", tui)
     d = tmp_path / "d"
     rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", execution, "--dir", str(d)])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 0 and out["final_state"] == "done", out
+    assert rc == 0 and out["final_state"] == "done", json.dumps(out)[-1500:]
     assert [[f["id"] for f in r["findings"]] for r in out["rounds"]] == [["F-01"], []]
     studio = json.loads((d / ".maestro" / "studio.json").read_text())
     assert studio["socket"] == sock and set(studio["panes"]) == set(terminal.STUDIO_PANES)
@@ -220,7 +224,7 @@ def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, s
     d = tmp_path / "d"
     rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", "parallel", "--dir", str(d)])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 0 and out["final_state"] == "done", out
+    assert rc == 0 and out["final_state"] == "done", json.dumps(out)[-1500:]
     with sqlite3.connect(d / ".maestro" / "state.sqlite3") as db:
         rows = [json.loads(r) for (r,) in db.execute("SELECT result FROM invocations ORDER BY id")]
     assert rows and all(r["failure"] is None and r["extra"]["controller"] == "interactive" for r in rows)
@@ -372,3 +376,16 @@ def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, mo
 def test_login_and_versioned_shell_names_count_as_an_idle_console():  # Codex review of F-22
     assert all(terminal._is_shell(n) for n in ("zsh", "-zsh", "zsh-5.9", "-fish", "bash"))
     assert not any(terminal._is_shell(n) for n in ("python3", "maestro", "sleep", ""))
+
+
+def test_a_second_enter_goes_only_to_a_message_still_in_the_input_box():  # Codex review of the submit fix
+    from maestro.adapters.interactive import unsent
+    m = "[maestro:A-1:1]"
+    stuck = f"> Read the file /x/prompt.txt and do exactly what it says. {m}\n  model low · /w\n  2 warnings\n"
+    assert unsent(stuck, m)
+    assert not unsent(stuck + "• Working (3s • esc to interrupt)\n", m)              # the turn runs
+    draft = f"> Read the file /x and do it. {m}\n• done\n> my own half-typed text\n  model low\n  warnings\n"
+    assert not unsent(draft, m)                                                     # history, not the input box
+    menu = stuck + "Switch to a cheaper model?\n> 1. Switch\n  enter select · esc back\n"
+    assert not unsent(menu, m)                                                      # never answer a menu
+    assert not unsent("■ You’ve hit your usage limit. Try again at 7:07 PM.\n" + stuck, m)

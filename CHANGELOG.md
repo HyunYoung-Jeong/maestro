@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Found by the first real interactive fix loop (ADR-0014 amendment).
+
+- **Typed follow-ups are submitted:** Codex took a typed message and its Enter as a paste and never sent it, so a round-2 lead call timed out. Maestro pauses before Enter and presses it again while the message is still in the input box.
+- **Claude reviewers read their prompt in their packet dir:** no `--add-dir`, which Claude Code 2.1.353 asks about for each new folder.
+- **Trust once:** the trust hint for a review folder says to trust the `maestro-studio` folder itself once; `drive` now shows a background review's notes (such as a trust prompt) instead of waiting silently.
+
 ## 0.4.4 — 2026-12-20
 
 The smaller findings from the independent review of v0.4.2.

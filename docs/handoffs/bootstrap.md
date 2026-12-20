@@ -35,4 +35,8 @@
 
 - Released v0.4.4 (73de6ed, PR #7; template PR #1): the smaller independent-review fixes. `maestro-template` v0.4.4 pins it (a fresh copy bootstraps it from GitHub; doctor ok, `demo --fake` done). GitHub pre-release pages for both.
 
-**Next action:** Run the still-pending real interactive fix-loop test (an interactive lead that gets a blocking finding and fixes it in round 2) in a fresh v0.4.4 template project.
+- The real interactive fix loop ran to `done` (wordtools scratch project, r-4533afd98b0b): a failed check and a `major` review finding each sent a typed fix into the running Codex session. It found four problems, fixed on branch `fix/interactive-submit` (not pushed): typed messages taken as a paste, the Claude reviewer's `--add-dir` prompt, trusting `maestro-studio/` once, review notes invisible to `drive`. The human trusted `/private/tmp/maestro-studio` in Claude Code.
+
+Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a real run (r-c3fa588f8e12, 6 calls, no failure). Left: the Claude reviewer's prompt copy is a dotfile in its packet dir that the manifest does not list; review notes repeat after a `drive` restart.
+
+**Next action:** Ask the human to approve pushing `fix/interactive-submit` and opening a PR.
