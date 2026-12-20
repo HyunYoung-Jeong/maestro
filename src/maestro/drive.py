@@ -69,18 +69,25 @@ def _wait_round(root: Path, conn, run_id: str) -> bool:
     pending = [j["job_id"] for j in jobs if j["state"] != "done"]
     error = None
     byid = {j["job_id"]: j for j in jobs}
+    logs = {j: reviews._job_dir(root, byid[j]) / "worker.log" for j in pending}
+    told = dict.fromkeys(pending, 0)
+
+    def relay():  # every pending review's notes, not only the one waited on
+        for j in pending:
+            told[j] = _relay(logs[j], told[j])
     for job_id in pending:  # every job settles before a failure (review_job_failed / _interrupted) is raised
         spec = json.loads(byid[job_id]["spec"]) if byid[job_id]["spec"] else {}
         t = interactive.timeout_s(root) if reviews._interactive(spec) else reviews._budget(root).timeout_s
         deadline = time.monotonic() + 2 * t + 60  # an interactive review may first wait for its pane
-        log, told = reviews._job_dir(root, byid[job_id]) / "worker.log", 0
         try:
             while reviews.wait(root, conn, run_id, job_id)["state"] != "done":
-                told = _relay(log, told)
+                relay()
                 if time.monotonic() > deadline:
                     raise MaestroError(f"review job {job_id} did not finish", code="drive_timeout", job_id=job_id)
         except MaestroError as e:
             error = error or e
+        finally:
+            relay()  # a job that failed (a trust prompt, then the timeout) still shows why
     if error:
         raise error
     return bool(pending)

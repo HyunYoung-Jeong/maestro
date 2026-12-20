@@ -158,29 +158,33 @@ def modal(screen: str) -> bool:
 
 
 def unsent(screen: str, marker: str) -> bool:
-    """The typed message may still sit in the app's input box: its marker is on screen (a narrow pane
-    wraps it) and the app shows no running turn ("esc to interrupt", in both apps' busy line). A turn
-    that already ended also looks like this; the extra Enter then lands on an empty input box."""
-    text = "".join(line.strip() for line in screen.splitlines())
-    return marker in text and "esc to interrupt" not in screen.lower()
+    """The typed message still sits in the app's input box: its marker ends one of the last three lines
+    (the input box and the footer under it; a narrow pane wraps it) and the app shows no running turn,
+    menu or usage limit. A marker further up is history, and then the input box may hold the human's own
+    text: no key is sent."""
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    tail = "".join(lines[-3:])
+    return marker in tail and "esc to interrupt" not in screen.lower() and not modal(screen) \
+        and limit_line(screen) is None
 
 
 SUBMIT_PAUSE_S = 0.5
 
 
-def _submit(sock, pane: str, message: str, marker: str, tries: int = 3, done=None) -> None:
+def _submit(sock, pane: str, message: str, marker: str, deadline: float, exited, tries: int = 2) -> None:
     """Type the message, then Enter. The apps take keys that arrive together as a paste, where Enter is
-    a new line and not a submit (seen in codex-cli 0.177.4): pause first, and press Enter again while
-    the message is still in the input box."""
+    a new line and not a submit (seen in codex-cli 0.177.4): pause first. While the message is still in
+    the input box (`unsent`), press Enter again, checking everything right before each key."""
     terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
+    time.sleep(SUBMIT_PAUSE_S)
+    terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
     for _ in range(tries):
-        time.sleep(SUBMIT_PAUSE_S)
-        terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
         time.sleep(SUBMIT_PAUSE_S * 2)
+        if time.monotonic() >= deadline or exited():
+            return
         if not unsent(terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False), marker):
             return
-        if done is not None and done():  # the turn already ended: no more keys
-            return
+        terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
 
 
 def last_json(text: str):
@@ -294,7 +298,7 @@ class Interactive:
         pfile = attempt / (PROMPT if n == 0 else f"{PROMPT}.{n}")
         pfile.write_text(prompt, "utf-8")
         readable = pfile
-        if review and self.name == "claude":  # in its (trusted) packet dir: no --add-dir, which Claude
+        if review and self.name == "claude" and not continue_only:  # a follow-up is typed in full  # in its (trusted) packet dir: no --add-dir, which Claude
             readable = Path(workdir) / f".maestro-{pfile.name}"  # Code 2.1.353 asks about for each new dir
             readable.write_text(prompt, "utf-8")
         marker = f"[maestro:{res.attempt_id}:{n}]"
@@ -374,8 +378,8 @@ class Interactive:
                 res.fail("timeout", f"no time left to send the message after {timeout:.0f}s")
                 return None
             start = len(lines)
-            _submit(sock, pane, message, message.rsplit(" ", 1)[-1],  # the [maestro:...] marker ends it
-                    done=lambda: len(_signal_lines(signal)) > start)
+            _submit(sock, pane, message, message.rsplit(" ", 1)[-1], t0 + timeout,  # the marker ends it
+                    lambda: any(d.get("maestro_exited") == state["launch"] for d in _signal_lines(signal)))
             res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
             res.extra["continued"] = True
         elif continue_only:
@@ -391,7 +395,8 @@ class Interactive:
                 argv = self._argv(role_cfg, signal, state["session"], workdir, attempt, message, review)
                 if isolation is not None:  # the headless reviewer's OS profile, plus the prompt file
                     # Codex writes only its home, and nothing there that later sessions load or run (F-01)
-                    names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*"))]
+                    names = [SIGNAL, "stderr", *(p.name for p in attempt.glob(f"{PROMPT}*")
+                                                 if self.name == "codex")]  # Claude reads its copy in its cwd
                     spec, readable, steering = sb.for_adapter(isolation, self.name, interactive=True)
                     argv = [*sb.wrapper(spec, attempt, [str(sb.codex_home())] if self.name == "codex" else None,
                                         io=tuple(names), read_files=readable, no_write=steering), *argv]

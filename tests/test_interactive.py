@@ -376,3 +376,16 @@ def test_restart_clears_state_only_when_the_app_is_known_to_be_gone(tmp_path, mo
 def test_login_and_versioned_shell_names_count_as_an_idle_console():  # Codex review of F-22
     assert all(terminal._is_shell(n) for n in ("zsh", "-zsh", "zsh-5.9", "-fish", "bash"))
     assert not any(terminal._is_shell(n) for n in ("python3", "maestro", "sleep", ""))
+
+
+def test_a_second_enter_goes_only_to_a_message_still_in_the_input_box():  # Codex review of the submit fix
+    from maestro.adapters.interactive import unsent
+    m = "[maestro:A-1:1]"
+    stuck = f"> Read the file /x/prompt.txt and do exactly what it says. {m}\n  model low · /w\n  2 warnings\n"
+    assert unsent(stuck, m)
+    assert not unsent(stuck + "• Working (3s • esc to interrupt)\n", m)              # the turn runs
+    draft = f"> Read the file /x and do it. {m}\n• done\n> my own half-typed text\n  model low\n  warnings\n"
+    assert not unsent(draft, m)                                                     # history, not the input box
+    menu = stuck + "Switch to a cheaper model?\n> 1. Switch\n  enter select · esc back\n"
+    assert not unsent(menu, m)                                                      # never answer a menu
+    assert not unsent("■ You’ve hit your usage limit. Try again at 7:07 PM.\n" + stuck, m)

@@ -37,4 +37,6 @@
 
 - The real interactive fix loop ran to `done` (wordtools scratch project, r-4533afd98b0b): a failed check and a `major` review finding each sent a typed fix into the running Codex session. It found four problems, fixed on branch `fix/interactive-submit` (not pushed): typed messages taken as a paste, the Claude reviewer's `--add-dir` prompt, trusting `maestro-studio/` once, review notes invisible to `drive`. The human trusted `/private/tmp/maestro-studio` in Claude Code.
 
-**Next action:** Fix what the Codex review of `fix/interactive-submit` confirms, then ask the human to approve pushing it and opening a PR.
+Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a real run (r-c3fa588f8e12, 6 calls, no failure). Left: the Claude reviewer's prompt copy is a dotfile in its packet dir that the manifest does not list; review notes repeat after a `drive` restart.
+
+**Next action:** Ask the human to approve pushing `fix/interactive-submit` and opening a PR.
