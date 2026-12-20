@@ -39,4 +39,6 @@
 
 Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a real run (r-c3fa588f8e12, 6 calls, no failure). Left: the Claude reviewer's prompt copy is a dotfile in its packet dir that the manifest does not list; review notes repeat after a `drive` restart.
 
-**Next action:** Ask the human to approve pushing `fix/interactive-submit` and opening a PR.
+- Released v0.4.5 (d1cdefa, PR #8): fixes from the real interactive fix loop. `maestro-template` v0.4.5 pins it and its README says to trust `maestro-studio/` once (a fresh copy bootstraps it from GitHub; doctor ok, `demo --fake` done). GitHub pre-release pages for both.
+
+**Next action:** Run a real interactive fix loop with Claude as the lead and Codex as the reviewer (the reverse of r-4533afd98b0b), using a hidden acceptance check to force round 2.
