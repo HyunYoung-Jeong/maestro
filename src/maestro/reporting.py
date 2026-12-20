@@ -165,11 +165,18 @@ def _record(root, conn, run_id, key: str, s: dict, drafted: dict | None = None) 
     record = {**s, "draft": {k: v for k, v in drafted.items() if k != "text"}} if drafted else s
     conn.execute("INSERT INTO reports VALUES (?,?,?,?,?,?)",
                  (run_id, key, s["since_seq"], s["to_seq"], json.dumps(record), store.now()))
-    enqueue(conn, f"report:{run_id}:{key}", run_id, None, "report", text)
+    if not (key == "final" and _autopilot_told_done(conn, run_id)):  # one "run finished" message on Slack
+        enqueue(conn, f"report:{run_id}:{key}", run_id, None, "report", text)
     store.append_event(conn, run_id, "report_recorded",
                        {"report_key": key, "to_seq": s["to_seq"], "drafted": bool(drafted and drafted["used"]),
                         "draft_mismatches": (drafted or {}).get("mismatches")})
     return {"report_key": key, **record, "text": text}
+
+
+def _autopilot_told_done(conn, run_id: str) -> bool:
+    """The autopilot already reported this run's completion (its message carries the SHA and result.md)."""
+    return conn.execute("SELECT 1 FROM continuations WHERE run_id=? AND state='done' AND"
+                        " json_extract(detail, '$.state')='done'", (run_id,)).fetchone() is not None
 
 
 def _due(root: Path, conn, run_id: str, now: datetime) -> tuple[str, dict] | None:

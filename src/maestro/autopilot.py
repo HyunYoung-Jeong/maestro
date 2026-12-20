@@ -181,7 +181,9 @@ def autodrive(root: Path, conn, run_id: str) -> dict:
                                      default=str), store.now(), c["cont_key"]))
             store.append_event(conn, run_id, "continuation_done", {"key": c["cont_key"], "state": out["state"],
                                                                    "outcome": out.get("outcome"), "started": bool(told)})
-        if mine:
+        final_sent = out["state"] == "done" and conn.execute(  # the periodic reporter told it first
+            "SELECT 1 FROM slack_outbox WHERE item_key=?", (f"report:{run_id}:final",)).fetchone()
+        if mine and not final_sent:
             _notify(conn, run_id, f"{run_id}:report:{mine[-1]['cont_key']}", text)
     return {**out, "continuations": [c["cont_key"] for c in mine], "started": bool(told)}
 

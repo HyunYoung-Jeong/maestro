@@ -67,3 +67,7 @@
 - A crash inside a parallel lead thread is `lead_thread_error`, never a silent success.
 - A mode C ready record whose check could not run is re-run only after a person chose `retry`. Otherwise it is reused, as before.
 - Only failed checks and blocked packets park a run. Any other reason a review did not start (e.g. another client's validation in progress) just ends this drive.
+
+## Amendment (2026-12-21): real Slack checkpoint test
+- **One "run finished" message.** The real test showed two completion messages: the autopilot's report (final SHA, `result.md`) and `reporting`'s final report. Whichever is enqueued first is the one sent. `reporting` still records its `final` report row and event, but enqueues no Slack item once the autopilot has reported the run `done`. The autopilot skips its message if `report:<run>:final` is already in the outbox. Regression test: `tests/test_acceptance_hitl.py::test_live_slack_finding_a_finished_run_is_announced_once`.
+- **Run one `slack serve` and keep it running.** Each new Socket Mode session re-asks every open question in its thread (ADR-0011 D7). A loop that restarts `serve` every few seconds therefore posts a re-ask each time. `tests/test_slack_live_checkpoint.py` runs a single `maestro slack serve` process.
