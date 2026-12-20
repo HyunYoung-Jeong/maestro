@@ -110,10 +110,12 @@ def test_a_cancelled_run_never_starts_a_lead_call(tmp_path, monkeypatch):
 
 def test_a_plan_change_mid_pass_stops_the_drive_without_mixing_versions(tmp_path, monkeypatch):
     p, run_id = prepare("parallel", str(tmp_path / "d"))
-    _during_lead_call(monkeypatch, lambda: submit(p, run_id, *_plan2(p)))
+    from maestro.cli import Project  # another client resubmits: its own connection (mode C calls run in threads)
+    _during_lead_call(monkeypatch, lambda: submit(Project(p.root), run_id, *_plan2(p)))
     out = drive.drive(p.root, p.conn, run_id)
     assert out["outcome"]["stopped"] == "plan_changed"
-    assert _calls(p.conn, run_id, "codex_lead") == 0                     # T-2 never started under v2 in this pass
+    # T-1 and T-2 run at the same time (P1-1): both were reserved under v1; nothing started under v2 in this pass
+    assert {r[0] for r in p.conn.execute("SELECT plan_version FROM lead_calls WHERE run_id=?", (run_id,))} == {1}
     assert not p.conn.execute("SELECT 1 FROM ready_records WHERE run_id=?", (run_id,)).fetchone()
 
 

@@ -29,7 +29,7 @@ def test_metrics_of_a_driven_fake_run(tmp_path, capsys, monkeypatch):
     assert m["state"] == "done" and {k: m["labels"][k] for k in ("adapters_mode", "real_calls", "fake_calls", "result")} == {
         "adapters_mode": "fake", "real_calls": 0, "fake_calls": 4, "result": "fake"}
     assert m["review_isolation"] == "packet_only"                      # fake calls run nothing to isolate
-    assert m["driver"]["policy"] == "answer_fixed" and m["driver"]["last_stop"] == {"stopped": "done"}
+    assert m["driver"]["policy"] == "answer_accepted" and m["driver"]["last_stop"] == {"stopped": "done"}
     assert m["first_pass_rate"]["value"] == 0.0 and m["first_pass_rate"]["tasks"]["T-1"]["value"] is False
     eff = m["review_effect"]
     assert eff["findings"]["value"] == 1 and eff["answers"]["by_drive_policy"] == 1

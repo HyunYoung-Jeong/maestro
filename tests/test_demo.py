@@ -125,7 +125,8 @@ def test_demo_real_rounds_run_out_needs_decision(tmp_path, capsys, stub_clis, mo
     monkeypatch.setenv("STUB_MODE", "always_find")
     assert main(["demo", "--real", "--dir", str(tmp_path / "d")]) == 2      # a stop is not a success
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is False and out["final_state"] == "needs_decision" and out["outcome"] == {"stopped": "needs_decision"}
+    assert out["ok"] is False and out["final_state"] == "needs_decision"
+    assert out["outcome"] == {"stopped": "needs_decision", "question_id": "Q-1"}  # a checkpoint question was asked
     assert out["next_command"].startswith("./dev/flow decide") and len(out["rounds"]) == 2
 
 

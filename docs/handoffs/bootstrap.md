@@ -41,4 +41,6 @@ Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a 
 
 - Released v0.4.5 (d1cdefa, PR #8): fixes from the real interactive fix loop. `maestro-template` v0.4.5 pins it and its README says to trust `maestro-studio/` once (a fresh copy bootstraps it from GitHub; doctor ok, `demo --fake` done). GitHub pre-release pages for both.
 
-**Next action:** Run a real interactive fix loop with Claude as the lead and Codex as the reviewer (the reverse of r-4533afd98b0b), using a hidden acceptance check to force round 2.
+- v0.4.5 review fixes (local commits on `main`, not pushed, not released): ADR-0018 (P0-1…P0-5, P1-1, P1-2), ADR-0019 (P1-3), result.md (P1-4), Studio S1–S4 (ADR-0014 amendment). New modules `autopilot.py`, `workers.py`, `result_report.py`. Acceptance tests `tests/test_acceptance_*.py` (R01–R15, integration A/B/C) and the S1–S4 tests pass; the review doc stays git-ignored (`.gitignore` `/docs/Maestro_v0.4.5_Review_KO.md`). Real: mode C demo with overlapping lead calls (4 calls). Not yet real: worker delegation, checkpoint questions and the autopilot on real Slack, the Claude-lead / Codex-reviewer interactive fix loop. Both open items of the previous entry (prompt copy, repeated notes) are fixed. The template pin needs a bump after the next release.
+
+**Next action:** On real Slack, park a canary run (`demo --real` with `max_review_rounds: 1`), answer its checkpoint question from the phone with `maestro slack serve` running, and confirm the run finishes with one "작업 재개" and one completion message.

@@ -88,7 +88,9 @@ def test_followup_question_then_decision_resumes_exactly_once(repo):
     assert ev["verbatim"] == "이번 run만 한 번 더" and ev["user"] == "U0" and ev["dedup_key"] == "event:E2"
     b.flush()
     replies = [m for m in b.t.messages if m["thread_ts"] == ts]
-    assert [m["text"] for m in replies][-2:] == [f"답변 접수: {qid} = A", "작업 재개: T-1"]   # received vs resumed
+    # received now; "resumed" only once a drive really starts work (autopilot, tests/test_acceptance_hitl.py)
+    assert [m["text"] for m in replies][-1] == f"답변 접수: {qid} = A (후속 작업 대기 중, 실제로 시작되면 알려 드립니다)"
+    assert not any(m["text"].startswith("작업 재개") for m in b.t.messages)
 
 
 def test_redelivery_double_click_and_terminal_race_apply_once(repo):

@@ -58,8 +58,7 @@ def _entries(root: Path, sha: str, directory: str) -> list[dict]:
 
 
 def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: str | None) -> dict:
-    # ponytail: includes every decision/handoff at base_sha; topic/global filtering waits for
-    # the decision record format (P3+).
+    # every decision/handoff at base_sha; packets.off_topic leaves out other topics and runs per packet
     return {
         "schema_version": 1,
         "run_id": run_id,

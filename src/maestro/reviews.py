@@ -49,7 +49,7 @@ FLOW = "./dev/flow"
 DEFAULT_WAIT = 60
 RETRY_AFTER = (0, 30, 60, 120)   # proposed extra wait after repeated short running returns
 SPAWN_GRACE_S = 30               # a queued job without a pid is presumed starting this long
-STATUSES = ("fixed", "disputed", "needs_user")
+STATUSES = ("accepted", "fixed", "disputed", "needs_user")  # accepted: the author will fix it (not yet fixed)
 DEFAULT_MAX_REAL_CALLS = 6          # per run; `[review] max_real_calls` (spec §4.3, ADR-0002 rule 2)
 # Reviewer isolation (ADR-0008): always a fresh packet dir outside the repo as cwd, no runtime paths
 # in argv/env/packet, no other slot's output before reveal. With `[review] isolation = "os"` (the
@@ -769,10 +769,30 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
                               memory=mem, prior_reviews=reviews_seen,
                               candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff, "files": files,
                                          "paths": sorted({c["path"] for c in changes}),
-                                         "claims": None, "evidence": evidence})
+                                         "claims": _dispute_claims(conn, root, run, cand, slot["scope_id"]),
+                                         "evidence": evidence})
     if pk["status"] == "ready":
         review_routing.check_isolation(pk, phase, prior)
     return pk, level, role, hashes
+
+
+def _dispute_claims(conn, root: Path, run, cand: dict, scope_id: str) -> str | None:
+    """The author's disputes of earlier findings on THIS candidate, with their grounds: an author claim the
+    next round's reviewers judge independently (packets exclude author claims below L1, so a blind L0 review
+    never sees it)."""
+    lines = []
+    for r in conn.execute("SELECT r.doc, j.job_id FROM responses r JOIN review_jobs j USING (job_id) WHERE r.run_id=?"
+                          " AND j.candidate_id=? AND j.scope_id=? AND j.plan_version=? AND r.stale=0 ORDER BY j.round",
+                          (run["run_id"], cand["candidate_id"], scope_id, run["plan_version"])):
+        findings = {f["id"]: f for f in _findings(conn, root, job(conn, run["run_id"], r["job_id"]))}
+        for x in json.loads(r["doc"])["responses"]:
+            if x["status"] == "disputed" and x["finding_id"] in findings:
+                f = findings[x["finding_id"]]
+                grounds = x.get("evidence") or x.get("note") or "(no grounds given)"
+                lines.append(f"- {r['job_id']}/{f['id']} [{f['severity']}] {f['criterion']} at {f['location']}: "
+                             f"observed {f['observed']}. The author disputes it: {grounds}")
+    return ("The author disputes these earlier findings on this same candidate. Judge each one yourself from the "
+            "code and the evidence; report it again only if it still holds.\n" + "\n".join(lines) + "\n") if lines else None
 
 
 def _job_spec(conn, root: Path, run_id: str, plan: dict, s: dict, role: str) -> dict:
@@ -1230,6 +1250,17 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         else _lead_problems(root, run, plan, latest, val)
     if stale and not statuses:  # the reviewed integration is no longer what the worktrees hold
         statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
+    ruling = finding_ruling(conn, run_id) if decided else None  # a person's answer to a needs_user park
+    if ruling == "dismiss":
+        statuses = [x for x in statuses if x != "needs_user"]
+    elif ruling == "uphold":
+        statuses = ["accepted" if x == "needs_user" else x for x in statuses]
+    if ruling:
+        info = {**info, "ruling": ruling}
+    if statuses:  # what a person deciding on this park needs to see
+        info = {**info, "findings": [{"scope_id": j["scope_id"], "job_id": j["job_id"],
+                                      **{k: f[k] for k in ("id", "severity", "location", "observed")}}
+                                     for j in jobs for f in _open_findings(conn, root, j)]}
     if "needs_user" in statuses and not decided:
         store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "needs_user"})
     elif statuses:
@@ -1242,9 +1273,46 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] \
                 and not questions.open_blockers(conn, run_id) \
                 and not specialists.required_pending(root, conn, run):  # every open question and required document
+            if fixed := _fixes_verified(conn, run_id, run["plan_version"], latest, round_):
+                store.append_event(conn, run_id, "findings_fix_verified",
+                                   {"candidate_id": latest["candidate_id"], "candidate_sha": latest["candidate_sha"],
+                                    "round": round_, "findings": fixed})
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
+
+
+def finding_ruling(conn, run_id: str) -> str | None:
+    """"uphold" | "dismiss" if a person answered the question linked to the run's latest park with an
+    option that rules on its findings (needs_user), else None."""
+    park = conn.execute("SELECT seq FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq DESC LIMIT 1",
+                        (run_id,)).fetchone()
+    if park is None:
+        return None
+    for q in conn.execute("SELECT q.options, d.choice FROM questions q JOIN question_decisions d USING (run_id, question_id)"
+                          " WHERE q.run_id=? AND q.park_seq=? AND d.resolution_source='human'", (run_id, park[0])):
+        opt = next((o for o in json.loads(q["options"]) if o["id"] == q["choice"]), None) or {}
+        if (opt.get("effect") or {}).get("findings") in ("uphold", "dismiss"):
+            return opt["effect"]["findings"]
+    return None
+
+
+def _fixes_verified(conn, run_id: str, plan_version: int, latest, round_: int) -> list[dict]:
+    """Inside the completing tx: findings of earlier rounds that the author accepted or said were fixed
+    and that the completing candidate resolves: it is a different (later) candidate, it passed the checks,
+    and its own review round left nothing open. Recorded once, at completion; never before."""
+    out = []
+    for r in conn.execute("SELECT r.job_id, r.doc, j.candidate_id, j.round, j.scope_id, j.review_slot_id, j.phase"
+                          " FROM responses r JOIN review_jobs j USING (job_id) WHERE r.run_id=? AND j.plan_version=?"
+                          " AND j.round<? ORDER BY j.round, j.job_id", (run_id, plan_version, round_)):
+        if r["candidate_id"] == latest["candidate_id"]:
+            continue
+        for x in json.loads(r["doc"])["responses"]:
+            if x["status"] in ("accepted", "fixed"):
+                out.append({"job_id": r["job_id"], "finding_id": x["finding_id"], "round": r["round"],
+                            "scope_id": r["scope_id"], "slot_id": r["review_slot_id"], "phase": r["phase"],
+                            "reviewed_candidate_id": r["candidate_id"], "response": x["status"]})
+    return out
 
 
 def _lead_problems(root: Path, run, plan, latest, val) -> list[dict]:
@@ -1334,6 +1402,8 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         store.append_event(conn, run_id, "run_decision_recorded",
                            {"path": rel, "sha256": digest, "question": question, "extra_review_rounds": extra,
                             "extra_real_calls": doc.get("extra_real_calls", 0), "approve_fallbacks": approve})
+        from . import autopilot  # late: the follow-up is owed in the same transaction as the decision
+        autopilot.schedule(conn, run_id, rel, "run decision recorded")
         if run["state"] == "needs_decision":
             store.apply_transition(conn, run_id, "decision_resolved", {"path": rel})
             _evaluate(conn, root, run_id, decided=True)
@@ -1519,7 +1589,12 @@ def _failed_checks(conn, root: Path, run, task_id: str) -> list[dict]:
 def checks_fixes_owed(conn, root: Path, run, task_id: str) -> int | None:
     """The number of fixable failed validations of this task if the LATEST validation of its latest
     candidate is one of them (so the next lead call fixes it), else None."""
-    if not run["plan_version"] or plan_of(conn, root, run)["mode"] not in SINGLE_LEAD_MODES:
+    if not run["plan_version"]:
+        return None
+    if plan_of(conn, root, run)["mode"] == "parallel":  # its own failed ready checks or an assigned integration
+        return (len(_ready_fails(conn, run, task_id)) + len(fix_assignments(conn, run, task_id))) \
+            if _c_fix_owed(conn, run, task_id) else None
+    if plan_of(conn, root, run)["mode"] not in SINGLE_LEAD_MODES:
         return None
     latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
     vals = [v for v in _validations_in_plan(conn, run, task_id) if latest and v["candidate_id"] == latest["candidate_id"]]
@@ -1531,8 +1606,11 @@ def checks_fixes_owed(conn, root: Path, run, task_id: str) -> int | None:
 def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
     """The latest candidate's failed checks as a finding the lead's prompt can carry. Logs are untrusted:
     a log is used only if its bytes match the digest recorded when the check ran, and only if the
-    WHOLE log has no secret pattern or canary; then its tail is the evidence."""
+    WHOLE log has no secret pattern or canary; then its tail is the evidence. Mode C: `task_id` may be
+    "integration" (the merged candidate a person assigned to this lead)."""
     latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    if latest is None:
+        return None
     row = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed=0"
                        " ORDER BY id DESC LIMIT 1", (run["run_id"], latest["candidate_id"])).fetchone()
     failed = [c for c in json.loads(row[0]) if c.get("status") == "failed" and c.get("check")] if row else []
@@ -1561,11 +1639,57 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
             "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
 
 
+def _ready_fails(conn, run, task_id: str) -> list:
+    """Mode C: not_ready records of this task under the current plan whose checks a lead can fix (each owes
+    one fix call; a check that could not run is an environment problem, never a fix call)."""
+    rows = conn.execute("SELECT candidate_id, result, created_at FROM ready_records WHERE run_id=? AND plan_version=?"
+                        " AND task_id=? AND status='not_ready' ORDER BY created_at", (run["run_id"], run["plan_version"],
+                                                                                      task_id)).fetchall()
+    return [r for r in rows if _fixable(json.loads(r["result"])["checks"])]
+
+
+def fix_assignments(conn, run, task_id: str) -> list:
+    """Mode C: a person's answers that assign a failed integration to this task's lead (effect fix_task)."""
+    out = []
+    for q in conn.execute("SELECT q.options, d.choice, d.created_at, d.question_id FROM questions q JOIN question_decisions"
+                          " d USING (run_id, question_id) WHERE q.run_id=? AND q.plan_version=? ORDER BY d.created_at",
+                          (run["run_id"], run["plan_version"])):
+        opt = next((o for o in json.loads(q["options"]) if o["id"] == q["choice"]), None) or {}
+        if (opt.get("effect") or {}).get("fix_task") == task_id:
+            out.append(q)
+    return out
+
+
+def _c_fix_owed(conn, run, task_id: str) -> str | None:
+    """Mode C: why the task's latest candidate owes a fix: "checks" (its own ready record failed), or
+    "integration" (a failed integration was assigned to it after that candidate), else None."""
+    latest = latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    fails = _ready_fails(conn, run, task_id)
+    if latest is not None and fails and fails[-1]["candidate_id"] == latest["candidate_id"]:
+        return "checks"
+    assigned = fix_assignments(conn, run, task_id)
+    if not assigned:
+        return None
+    seq = lambda type_, key, value: max([e["seq"] for e in conn.execute(  # noqa: E731 (event order, not clocks)
+        "SELECT seq, payload FROM events WHERE run_id=? AND type=?", (run["run_id"], type_))
+        if json.loads(e["payload"]).get(key) == value] or [0])
+    answered = seq("question_answered", "question_id", assigned[-1]["question_id"])
+    if latest is None or answered > seq("candidate_ready", "candidate_id", latest["candidate_id"]):
+        return "integration"
+    return None
+
+
 def _previous_findings(conn, root: Path, run, task_id: str) -> list[dict]:
     jobs = round_jobs(conn, run["run_id"], run["plan_version"]) if run["plan_version"] else []
-    found = [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _open_findings(conn, root, j)]
+    found = [f for j in jobs if j["scope_id"] == task_id and j["state"] == "done" for f in _open_findings(conn, root, j)
+             if f["id"] not in _disputed(conn, j["job_id"])]  # a disputed finding goes to the next reviewers instead
     if checks_fixes_owed(conn, root, run, task_id) and (cf := _check_finding(root, conn, run, task_id)):
         found.append(cf)
+    if run["plan_version"] and plan_of(conn, root, run)["mode"] == "parallel" \
+            and _c_fix_owed(conn, run, task_id) == "integration" and (cf := _check_finding(root, conn, run, "integration")):
+        found.append({**cf, "id": "INTEGRATION-CHECKS", "condition": "the runtime merged every task's ready candidate "
+                      "and ran the registered checks on the result; a person assigned the failure to your task",
+                      "location": f"integration: {cf['location']}"})
     return found
 
 
@@ -1663,6 +1787,20 @@ def _lead_attempts(conn, run_id: str, task_id: str) -> list[dict]:
     return out
 
 
+def _disputed(conn, job_id: str) -> set[str]:
+    row = conn.execute("SELECT doc FROM responses WHERE job_id=? AND stale=0", (job_id,)).fetchone()
+    return {x["finding_id"] for x in json.loads(row[0])["responses"] if x["status"] == "disputed"} if row else set()
+
+
+def _owes_fix(conn, root: Path, j) -> bool:
+    """A done review job with open findings owes its author a fix call, unless the author disputed every one
+    of them (a dispute is judged by the next review round of the same candidate, not fixed)."""
+    open_ids = {f["id"] for f in _open_findings(conn, root, j)}
+    if not open_ids:
+        return False
+    return not open_ids <= _disputed(conn, j["job_id"])
+
+
 def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     """The task's current slot under the run's plan (1 + review rounds with findings in its scope) and
     its state: owed (with the next attempt), done (committed), in_flight, uncommitted (a call succeeded
@@ -1671,7 +1809,9 @@ def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
                         (run["run_id"], pv, task_id)).fetchall()
     # one more slot per review round with open findings and per candidate whose checks failed
-    slot = 1 + len({j["round"] for j in jobs if _open_findings(conn, root, j)}) + len(_failed_checks(conn, root, run, task_id))
+    slot = 1 + len({j["round"] for j in jobs if _owes_fix(conn, root, j)}) + len(_failed_checks(conn, root, run, task_id))
+    if pv and plan_of(conn, root, run)["mode"] == "parallel":  # mode C: failed ready checks, assigned integrations
+        slot += len(_ready_fails(conn, run, task_id)) + len(fix_assignments(conn, run, task_id))
     atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
     nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
     base = {"slot": slot, "attempt": nxt, "plan_version": pv}
@@ -1726,7 +1866,7 @@ def _reserve_lead(root: Path, run_id: str, task_id: str, plan_version: int, retr
 
 
 def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: int | None = None,
-                   retry: bool = False) -> dict:
+                   retry: bool = False, on_started=None) -> dict:
     """Headless lead step: the role's adapter edits the worktree (real leads never commit), then the
     runtime checks the scope of the actual Git changes and commits them under its own identity.
     The call is reserved (`lead_calls`) in the transaction that inserts its invocation row, under the
@@ -1774,6 +1914,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
                 store.apply_transition(conn, run_id, "decision_required", {"reason": "real_call_cap", **e.details})
         raise MaestroError(str(e), code="real_call_cap", next_command=next_command(conn, run_id),
                            **e.details) from None
+    if on_started is not None:  # the call is reserved and recorded: the work has really started
+        on_started("lead", {"task_id": task_id, "job_id": job_id, "role": st["role"]})
     res = _invoke(root, name, cfg, "implement", n, job_id, attempt_id, wt,
                   lambda a: a.implement(wt, Path(st["packet_dir"]), cfg, prompt=prompt,
                                         out_dir=_run_dir(root, run_id) / "lead" / task_id / "attempts",
@@ -1787,6 +1929,8 @@ def lead_implement(root: Path, conn, run_id: str, task_id: str, plan_version: in
     if not res.ok:
         raise MaestroError(f"lead implementation failed: {res.failure}", code="implement_failed",
                            failure=res.failure, detail=res.failure_detail)
+    from . import workers  # late: workers imports integration, which imports this module
+    workers.run(root, conn, run, task, st, wt, job_id)  # runtime-managed workers the lead asked for (P1-2)
     check = workspace.scope_check(root, task_id, run["base_sha"], task["owned_paths"], worktree=wt)
     if check["violations"]:  # nothing is committed; the worktree is left for the lead to fix
         with store.tx(conn):

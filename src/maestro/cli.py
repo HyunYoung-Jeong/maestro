@@ -13,6 +13,7 @@ import argparse
 import json
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from . import integration, questions, reporting, review_routing, reviews, slack_
 from . import context_routing
 from .artifacts import pretty_json, sha256, write_once
 from .runs import ACTIVE, TERMINAL, transition
-from .spec import validate_brief, validate_plan
+from .spec import open_questions as spec_open_questions, validate_brief, validate_plan
 
 RUN_ID_RE = re.compile(r"^r-[0-9a-f]{12}$")
 Q_ID_RE = re.compile(r"^Q-[1-9][0-9]*$")
@@ -143,6 +144,7 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     run_dir = p.run_dir(run_id)
     brief = validate_brief(_load_json(brief_file, "brief"), run_id, run_dir, p.recorded(run_id))
     plan = validate_plan(_load_json(plan_file, "plan"), brief, mr.registered_checks(p.root))
+    open_qs = spec_open_questions(brief, plan)  # unknown task ids refuse the submit before anything is written
     bv, pv = brief["brief_version"], plan["plan_version"]
     brief_bytes, plan_bytes = pretty_json(brief), pretty_json(plan)
     brief_name, plan_name, routing_name = f"brief-v{bv}.json", f"plan-v{pv}.json", plan["routing_ref"]
@@ -194,8 +196,10 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
              "review_policy": {k: review_policy[k] for k in ("source", "source_sha256", "policy_hash",
                                                               "task_classes")}},
             brief_version=bv, plan_version=pv)
-    return {"run_id": run_id, "state": "specified", "brief_version": bv, "plan_version": pv,
-            "routing_ref": routing_name, "policy_hash": policy, "event_seq": seq, "idempotent": False}
+    registered = questions.register_open_questions(p.root, p.conn, run_id, open_qs)
+    return {"run_id": run_id, "state": store.get_run(p.conn, run_id)["state"], "brief_version": bv,
+            "plan_version": pv, "routing_ref": routing_name, "policy_hash": policy, "event_seq": seq,
+            "open_questions": registered, "idempotent": False}
 
 
 def status(p: Project, run_id: str) -> dict:
@@ -586,14 +590,19 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--max-rounds", type=int)
     s.add_argument("--retry-failed-lead", action="store_true",
                    help="allow one more attempt of each task's failed lead call (recorded as an event)")
-    sub.add_parser("metrics", help="regenerate and print metrics.json").add_argument("run_id")
+    sub.add_parser("metrics", help="regenerate metrics.json and result.md (no model call); print metrics").add_argument("run_id")
     s = sub.add_parser("slack").add_subparsers(dest="slack_cmd", required=True).add_parser(
         "serve", help="Socket Mode bridge: receive, process, report, flush (JSON status lines; needs [slack] extra)")
     s.add_argument("--seconds", type=float, help="stop after N seconds")
     s.add_argument("--once", action="store_true", help="one pass over what is pending, then exit")
+    s = sub.add_parser("autopilot", help="carry on runs after decisions with no terminal action: checkpoint "
+                                         "questions for parked runs, one drive per run with a due continuation")
+    s.add_argument("--seconds", type=float, help="keep ticking for N seconds (default: one tick)")
+    s.add_argument("--every", type=float, default=5.0, help="seconds between ticks")
     s = sub.add_parser("_run-job")
     s.add_argument("run_id")
     s.add_argument("job_id")
+    sub.add_parser("_autodrive").add_argument("run_id")
     return ap
 
 
@@ -716,6 +725,19 @@ def _dispatch(p: Project, args) -> dict:
     if c == "_run-job":
         p.run(args.run_id)
         return reviews.run_job(p.root, p.conn, args.run_id, args.job_id)
+    if c == "autopilot":
+        from . import autopilot
+        end, ticks = time.monotonic() + (args.seconds or 0), []
+        while True:
+            ticks.append(autopilot.tick(p.root, p.conn))
+            if time.monotonic() >= end:
+                return {"ticks": len(ticks), "checkpoints": [q for t in ticks for q in t["checkpoints"]],
+                        "drives": [r for t in ticks for r in t["drives"]]}
+            time.sleep(args.every)
+    if c == "_autodrive":
+        from . import autopilot
+        p.run(args.run_id)
+        return autopilot.autodrive(p.root, p.conn, args.run_id)
     raise AssertionError(c)
 
 

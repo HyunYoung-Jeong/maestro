@@ -36,6 +36,7 @@ from . import MaestroError
 from . import context as ctx
 from . import store
 from .artifacts import canonical_json, pretty_json, sha256, write_once
+from .prompts import DECISIONS_ITEM
 
 LEVELS = ("L0", "L1", "L2", "L3")
 POLICY_VERSION = 1
@@ -232,6 +233,52 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
               trust="runtime_evidence", reason="validation evidence", mandatory=True, min_level="L1")
 
 
+_META = re.compile(r"^\s*(?:[-*]\s*)?(topic|run)\s*:\s*(\S.*?)\s*$", re.I | re.M)
+
+
+def off_topic(content: str, topic: str | None, run_id: str) -> str | None:
+    """Why a decision/handoff does not belong in this run's packet, or None. Metadata lines near the
+    top (`topic: X`, `run: r-...`, optionally as `- topic: X`): `topic: global` always belongs; a
+    document of another run or another topic does not; a document without metadata is project-wide."""
+    meta: dict[str, set[str]] = {}
+    for key, value in _META.findall("\n".join(content.splitlines()[:30])):
+        meta.setdefault(key.lower(), set()).update(v.strip().casefold() for v in value.split(","))
+    if "global" in meta.get("topic", set()):
+        return None
+    if meta.get("run") and run_id.casefold() not in meta["run"]:
+        return "other_run"
+    if meta.get("topic") and (topic or "").casefold() not in meta["topic"]:
+        return "other_topic"
+    return None
+
+
+def run_decisions(conn, run_id: str, run_dir: Path, brief_version: int, b: "_Builder | None" = None) -> list[dict]:
+    """Answers applied to this run's questions under `brief_version` that carry content (a chosen
+    option or free text), oldest first. Runtime controls (budget effects, hold, fix assignment)
+    are not requirements and are left out. Each decision record is read by its recorded hash."""
+    out = []
+    for q in conn.execute("SELECT q.question_id, q.text, q.issue, q.blocks, d.path, d.resolution_source FROM questions q"
+                          " JOIN question_decisions d USING (run_id, question_id) WHERE q.run_id=? AND"
+                          " q.brief_version=? ORDER BY d.created_at, q.n", (run_id, brief_version)).fetchall():
+        raw = _frozen(conn, run_id, run_dir, q["path"], b) if b is not None else store.read_frozen(
+            conn, run_id, run_dir, q["path"])
+        if raw is None:
+            continue  # recorded as missing by the builder: the packet blocks
+        doc = json.loads(raw)
+        opt = doc.get("option") or {}
+        if opt.get("effect") or opt.get("hold"):
+            continue
+        answer = " / ".join(x for x in (opt.get("label"), doc.get("answer")) if x)
+        if not answer:
+            continue
+        via = conn.execute("SELECT source FROM question_answers WHERE run_id=? AND question_id=? AND outcome='applied'"
+                           " ORDER BY id LIMIT 1", (run_id, q["question_id"])).fetchone()
+        out.append({"question_id": q["question_id"], "question": q["text"], "answer": answer,
+                    "choice": opt.get("id"), "source": f"{q['resolution_source']}:{via[0] if via else 'runtime'}",
+                    "tasks": [x["task_id"] for x in json.loads(q["blocks"])], "decision_ref": q["path"]})
+    return out
+
+
 def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, level: str,
                  destination: str, candidate: dict | None = None, memory: dict | None = None,
                  config: dict | None = None, context_request: str | None = None,
@@ -290,7 +337,7 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
         crit = set(task["criteria"])
         req = {"goal": brief["goal"], "constraints": brief["constraints"],
                "acceptance": [a for a in brief["acceptance"] if a["id"] in crit],
-               "clarifications": [{k: c[k] for k in ("id", "question", "answer")}
+               "clarifications": [{k: c[k] for k in ("id", "question", "answer", "source")}
                                   for c in brief["clarifications"]],
                "task": {"task_id": task_id, "deliverable": task["deliverable"],
                         "criteria": task["criteria"]}}
@@ -306,6 +353,10 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
                     b.add(rel, data.decode("utf-8"), ref=rel, provenance="user", trust="user_verbatim",
                           reason="verbatim user answer", mandatory=True, min_level="L0",
                           source_sha=sha256(data))
+        if decided := run_decisions(conn, run_id, run_dir, bv, b):  # user decisions are requirements: every level
+            b.add(DECISIONS_ITEM, json.dumps(decided, indent=2, ensure_ascii=False) + "\n",
+                  ref=f"decisions@brief-v{bv}", provenance="user", trust="user_decision",
+                  reason="answers applied during the run", mandatory=True, min_level="L0")
         if rank < 1:
             b.exclude(f"plan-v{pv}.json#interfaces", "not_in_level")
         else:
@@ -346,7 +397,8 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
                 for kind in ("decisions", "handoffs"):
                     for e in bundle[kind]:
                         mandatory = kind == "decisions" and e["id"] in refs
-                        problem = path_problem(e["path"])
+                        problem = path_problem(e["path"]) or (None if mandatory else
+                                                              off_topic(e["content"], bundle.get("topic"), run_id))
                         if sha256(e["content"].encode("utf-8")) != e["sha256"]:
                             (b.miss if mandatory else b.exclude)(f"{cref}#{e['path']}", "hash_mismatch")
                         elif problem:
@@ -367,6 +419,7 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
               min_level="L0", source_sha=sha256(r["content"].encode("utf-8")))
 
     mem_meta = None
+    bundle_topic = run["topic"]  # the run's topic (also in its context bundle)
     if memory is not None:
         mem_meta = {k: memory.get(k) for k in ("status", "snapshot_id", "provider_id",
                                                 "fallback_reason", "retrieval_scope", "policy_hash")}
@@ -379,7 +432,8 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
             if rank < 2 and not it.get("mandatory"):
                 b.exclude(ref, "memory_retrieval_blocked_below_L2")
                 continue
-            problem = path_problem(it["locator"])
+            problem = path_problem(it["locator"]) or (None if it.get("mandatory") else off_topic(
+                it["content"], bundle_topic, run_id))
             if problem:
                 (b.miss if it.get("mandatory") else b.exclude)(ref, problem)
                 continue
