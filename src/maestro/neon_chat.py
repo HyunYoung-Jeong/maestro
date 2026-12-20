@@ -69,6 +69,8 @@ def cap(root: Path) -> int:
 # --- facts ---------------------------------------------------------------------------------------
 
 _TOKEN = re.compile(r"[0-9A-Za-z][0-9A-Za-z._:/+-]*")
+# runtime ids mean nothing to the person (r-9b4a…, Q-1, T-1, F-01, lead-T-1-…): Neon names things instead
+_INTERNAL_ID = re.compile(r"(?<![\w-])(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*")
 
 
 def _facts(s: str) -> set[str]:
@@ -77,14 +79,15 @@ def _facts(s: str) -> set[str]:
 
 
 def problems(text: str, sources: str) -> list[str]:
-    """Why Neon's text may not be sent: a number/id/SHA its inputs do not contain (a SHA may be shortened
-    to 7+ characters), a link or local path, or a length Slack would cut."""
+    """Why Neon's text may not be sent: an internal id (run, question, task, finding ...), a number/SHA its
+    inputs do not contain (a SHA may be shortened to 7+ characters), a link or local path, or a length
+    Slack would cut."""
     norm = unicodedata.normalize("NFKC", text)
-    out = []
+    out = [f"internal id: {i!r}" for i in dict.fromkeys(_INTERNAL_ID.findall(norm))]
     if m := (specialists.LOCAL_PATH.search(norm) or re.search(r"\S*://", norm)):
         out.append(f"link or local path: {norm[m.start():m.start() + 60]!r}")
     known = _facts(sources)
-    for t in sorted(_facts(norm)):
+    for t in sorted(_facts(_INTERNAL_ID.sub(" ", norm))):
         if t not in known and not (len(t) >= 7 and any(k.startswith(t) for k in known)):
             out.append(f"not in the inputs: {t!r}")
     if any(not c.isascii() and unicodedata.category(c) in ("Nd", "Nl", "No") for c in norm):
@@ -123,7 +126,12 @@ def _open_questions(conn) -> list[dict]:
 
 
 def _run_info(root: Path, conn, run_id: str) -> dict:
-    out = {"summary": reporting.summary(root, conn, run_id)}
+    run = store.get_run(conn, run_id)
+    plan = reviews.plan_of(conn, root, run) if run["plan_version"] is not None else {}
+    out = {"topic": run["topic"], "summary": reporting.summary(root, conn, run_id),
+           "task_names": {t["task_id"]: t.get("deliverable") for t in plan.get("tasks", [])},
+           "question_names": {q["question_id"]: q["text"] for q in conn.execute(
+               "SELECT question_id, text FROM questions WHERE run_id=? ORDER BY n", (run_id,))}}
     result = reviews._run_dir(root, run_id) / "result.md"
     if result.is_file():
         out["result_md"] = result.read_text("utf-8")[:6000]
@@ -147,6 +155,25 @@ def _files(docs: dict) -> dict[str, str]:
 
 def _job(prefix: str, key: str) -> str:
     return f"{prefix}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+
+def _ask(root: Path, conn, run, method: str, key: str, files: dict, schema: Path, default: dict, field: str):
+    """Neon's text for `field`, with one retry that names what was wrong. Returns (text or None, detail)."""
+    prompt, tries = specialists.PROMPTS[method], []
+    for n in (1, 2):
+        res, attempts = specialists.call(root, conn, run, ROLE, method, _job(method, f"{key}#{n}"), files, schema,
+                                         prompt, default=default)
+        if res is None or not res.ok:
+            tries.append({"attempts": attempts, "failure": res.failure if res is not None else "refused"})
+            return None, None, {"tries": tries}
+        text = (res.payload.get(field) or "").strip()
+        bad = problems(text, "\n".join(files.values()))
+        tries.append({"attempt_id": res.attempt_id, **({"rejected": bad, "draft": text[:3000]} if bad else {})})
+        if not bad:
+            return text, res, {"tries": tries}
+        prompt = (specialists.PROMPTS[method] + "\nYour previous text was rejected: " + "; ".join(bad)
+                  + ". Write it again without them: name tasks, questions and options by what they are.")
+    return None, None, {"tries": tries}
 
 
 # --- outbound: voice -----------------------------------------------------------------------------
@@ -188,17 +215,7 @@ def voice(root: Path, conn, key: str) -> str | None:
             "run.json": _run_info(root, conn, run["run_id"])}
     if item["question_id"] and (q := questions._q(conn, item["run_id"], item["question_id"])) is not None:
         docs["question.json"] = _question(q)
-    files = _files(docs)
-    res, attempts = specialists.call(root, conn, run, ROLE, VOICE, _job("voice", key), files, VOICE_SCHEMA,
-                                     specialists.PROMPTS[VOICE], default={"text": item["text"]})
-    detail = {"attempts": attempts}
-    if res is None or not res.ok:
-        _settle_voice(conn, key, None, {**detail, "failure": res.failure if res is not None else "refused"})
-        return None
-    text = res.payload["text"].strip()
-    if bad := problems(text, "\n".join(files.values())):
-        _settle_voice(conn, key, None, {**detail, "rejected": bad, "draft": text[:3000]})
-        return None
+    text, _, detail = _ask(root, conn, run, VOICE, key, _files(docs), VOICE_SCHEMA, {"text": item["text"]}, "text")
     _settle_voice(conn, key, text, detail)
     return text
 
@@ -248,16 +265,10 @@ def chat(root: Path, conn, key: str) -> dict:
                if turn["question_id"] else None}
     files = _files({"message.json": message, "questions.json": open_qs, "history.json": _history(conn),
                     "runs.json": {r: _run_info(root, conn, r) for r in runs}})
-    res, attempts = specialists.call(root, conn, run, ROLE, CHAT, _job("chat", key), files, CHAT_SCHEMA,
-                                     specialists.PROMPTS[CHAT], default={"reply": "", "intent": None})
-    info = {"attempts": attempts}
-    if res is None or not res.ok or not res.payload.get("reply", "").strip():
-        return _finish_turn(conn, key, {**info, "outcome": "neon_failed",
-                                        "failure": res.failure if res is not None else "refused"}, _sorry(key, turn))
-    reply, intent = res.payload["reply"].strip(), res.payload.get("intent")
-    if bad := problems(reply, "\n".join(files.values())):
-        return _finish_turn(conn, key, {**info, "outcome": "rejected", "rejected": bad, "draft": reply[:3000]},
-                            _sorry(key, turn))
+    reply, res, info = _ask(root, conn, run, CHAT, key, files, CHAT_SCHEMA, {"reply": "", "intent": None}, "reply")
+    if reply is None:
+        return _finish_turn(conn, key, {**info, "outcome": "neon_failed"}, _sorry(key, turn))
+    intent = res.payload.get("intent")
     target = next((q for q in open_qs if intent and (q["run_id"], q["question_id"])
                    == (intent.get("run_id"), intent.get("question_id"))), None)
     if not (intent and intent.get("confident") and target is not None):

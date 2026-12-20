@@ -29,11 +29,14 @@ def top(eid, text):
 
 def test_facts_must_come_from_the_inputs():
     src = json.dumps({"sha": "3b2fbbfc35566c0e456798c34903b7609a3d30ca", "rounds": 2, "task": "T-1"})
-    assert neon_chat.problems("T-1 작업을 리뷰 2번 했고 최종 커밋은 3b2fbbf입니다.", src) == []
+    assert neon_chat.problems("단어 세기 작업을 리뷰 2번 했고 최종 커밋은 3b2fbbf입니다.", src) == []
     assert neon_chat.problems("리뷰를 세 번 했어요.", src) == []                      # words, not digits
     assert neon_chat.problems("리뷰 3번 했어요.", src) == ["not in the inputs: '3'"]
     assert neon_chat.problems("커밋 3b2fbbe입니다", src) == ["not in the inputs: '3b2fbbe'"]
-    assert neon_chat.problems("T-2도 끝났어요", src) == ["not in the inputs: 'T-2'"]
+    assert neon_chat.problems("T-1 작업과 Q-2 질문, r-9b4a797698b9 run", src) == [
+        "internal id: 'T-1'", "internal id: 'Q-2'", "internal id: 'r-9b4a797698b9'"]   # ids mean nothing to people
+    assert neon_chat.problems("lead-T-1-48f40947 호출, 지적 F-01", src) == [
+        "internal id: 'lead-T-1-48f40947'", "internal id: 'F-01'"]
     assert neon_chat.problems("자세한 건 https://x.io 참고", src)[0].startswith("link or local path")
     assert neon_chat.problems("리뷰 ٣번", src) == ["a number written in another script"]
 
@@ -63,7 +66,24 @@ def test_an_invented_number_sends_the_runtimes_own_text(repo):
     [m] = b.t.messages
     assert m["text"].startswith(f"{out['outcome']['question_id']} · checkpoint")
     row = conn.execute("SELECT state, detail FROM slack_voice").fetchone()
-    assert row["state"] == "failed" and json.loads(row["detail"])["rejected"] == ["not in the inputs: '7'"]
+    tries = json.loads(row["detail"])["tries"]
+    assert row["state"] == "failed" and tries[0]["rejected"] == ["not in the inputs: '7'"]
+    assert len(tries) == 2 and calls(conn, run_id, "human_interface") == 2    # one retry, then the runtime text
+
+
+def test_an_internal_id_gets_one_retry_naming_the_problem(repo):
+    run_id, conn, out = parked(repo)
+    fixed = "재개 기능 작업에서 남은 문제 하나가 리뷰 안에 해결되지 않았어요. 한 번 더 고쳐 볼까요?"
+    b = talk(repo, conn, {"slack_voice:human_interface#1": {"output": {"text": "T-1에서 Q-2 결정이 필요해요."}},
+                          "slack_voice:human_interface#2": {"output": {"text": fixed}}})
+    b.sync(), b.flush(), neon_chat.work(repo.root, conn), b.flush()
+    assert b.t.messages[0]["text"] == fixed
+    prompts = [json.loads(r[0])["extra"]["prompt"] for r in conn.execute(
+        "SELECT result FROM invocations WHERE method='slack_voice' ORDER BY id")]
+    assert "rejected: internal id: 'T-1'; internal id: 'Q-2'" in prompts[1] and "rejected" not in prompts[0]
+    packet = json.loads(conn.execute("SELECT result FROM invocations WHERE method='slack_voice'").fetchone()[0])
+    names = json.loads(packet["extra"]["packet"]["run.json"])
+    assert names["task_names"] == {"T-1": names["task_names"]["T-1"]} and names["task_names"]["T-1"]
 
 
 def test_no_voice_in_time_sends_the_runtimes_text(repo, monkeypatch):

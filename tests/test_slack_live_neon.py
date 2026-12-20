@@ -68,9 +68,9 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     conn = p.conn
     task = json.loads((p.state_dir / f"inputs-{run_id}" / "plan.json").read_text())["tasks"][0]["task_id"]
     asked = questions.ask(root, conn, run_id, {
-        "asker": "claude_lead", "issue": "output order",
-        "text": "단어 빈도 결과를 어떤 순서로 보여 줄까요? 사양에는 정해져 있지 않습니다.",
-        "options": [{"label": "많이 나온 단어부터"}, {"label": "알파벳 순서"}],
+        "asker": "claude_lead", "issue": "empty list",
+        "text": "빈 리스트의 평균을 구하면 어떻게 할까요? 사양에는 정해져 있지 않습니다.",
+        "options": [{"label": "오류를 낸다 (ValueError)"}, {"label": "None을 돌려준다"}],
         "blocked_tasks": [{"task_id": task, "resume_point": "implementing"}]})
     qid = asked["question_id"]
     q = questions._q(conn, run_id, qid)
@@ -114,3 +114,9 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     assert any(v["state"] == "done" for v in voiced)               # at least the question went out in Neon's words
     assert conn.execute("SELECT COUNT(*) FROM invocations WHERE role IN ('claude_lead','codex_lead','claude_reviewer',"
                         "'codex_reviewer')").fetchone()[0] == 0     # no lead or reviewer ever ran
+    posted = [r[0] for r in conn.execute(
+        "SELECT COALESCE(v.text, o.text) FROM slack_outbox o LEFT JOIN slack_voice v ON v.item_key = o.item_key"
+        " AND v.state = 'done' WHERE o.state = 'sent' ORDER BY o.created_at, o.rowid")]
+    for text in posted:
+        print("[posted]", text)
+    assert not [t for t in posted if neon_chat._INTERNAL_ID.search(t)], "an internal id reached the person"
