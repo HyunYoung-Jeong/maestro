@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from maestro import autopilot, questions, store
-from maestro.slack_bridge import Bridge, FakeTransport
+from maestro import autopilot, questions, reporting, store
+from maestro.slack_bridge import Bridge, FakeTransport, enqueue
 
 from acceptance import calls, drive, events, single, state
 from test_review_loop import FINDING, V1, V2
@@ -176,3 +176,29 @@ def test_r05_plan_change_does_not_ask_an_answered_question_again_but_a_new_brief
              "review_policy_ref": "review-policy-v3.json"}
     out = repo.flow("submit", run_id, "--brief", repo.save("b.json", brief3), "--plan", repo.save("p.json", plan3))
     assert out["open_questions"][0]["state"] == "open" and state(conn, run_id) == "needs_decision"
+
+
+def _finished_by_slack(repo, seed_final=False):
+    run_id, conn, out = parked(repo)
+    b = slack(repo, conn)
+    b.sync(), b.flush()
+    ts = questions._q(conn, run_id, out["outcome"]["question_id"])["slack_ts"]
+    b.receive(thread_reply("E1", "이번 run만 한 번 더", ts))
+    assert b.process()[0]["outcome"] == "applied"
+    if seed_final:  # the periodic reporter got there first
+        with store.tx(conn):
+            enqueue(conn, f"report:{run_id}:final", run_id, None, "report", f"[{run_id}] done · run complete")
+    assert autopilot.tick(repo.root, conn)["drives"] == [run_id]
+    assert wait_state(conn, run_id, {"done"}) == "done"
+    reporting.tick(repo.root, conn, run_id)
+    return run_id, conn
+
+
+@pytest.mark.parametrize("seed_final", [False, True])
+def test_live_slack_finding_a_finished_run_is_announced_once(repo, seed_final):
+    """Real Slack test 2026-12-21: the autopilot's "완료" and reporting's final report both went out."""
+    run_id, conn = _finished_by_slack(repo, seed_final)
+    ends = conn.execute("SELECT item_key FROM slack_outbox WHERE run_id=? AND kind='report'", (run_id,)).fetchall()
+    assert len(ends) == 1, [e[0] for e in ends]
+    assert ends[0][0] == (f"report:{run_id}:final" if seed_final else f"{run_id}:report:{run_id}:Q-2-human")
+    assert conn.execute("SELECT 1 FROM reports WHERE run_id=? AND report_key='final'", (run_id,)).fetchone()
