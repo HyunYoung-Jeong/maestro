@@ -22,3 +22,17 @@ The person wanted Slack to feel like talking with Neon, the Gemini conductor. Un
 - One worker thread: while Neon writes a long reply, other items wait (`WAIT_S` caps it).
 - No commands (start or cancel a run) by chat. That was the larger option and was not chosen.
 - Neon's per-run history is the last 12 DM messages, not a long-term memory of the conversation.
+
+## Amendment (2026-12-21): after the independent Codex review
+The Codex review (12 findings) led to these changes. Each has a regression test in `tests/test_neon_chat_review_fixes.py` that fails on ef17148.
+- **A thread reply decides its own question only (F02).** A top-level message is about one run: the only run with open decisions, else the newest active run, with ties going to the newest created. Neon sees that run's records only: its summary, `result.md`, names, open decisions, and the DM history of that run (F08). Another run's data never goes into the call.
+- **A decision with options is answered by choosing one (F03).** Neon's free-text `answer` counts only for a decision without options.
+- **One transaction (F04).** `questions.apply_answer(..., within=)` commits Neon's reply and the turn's end with the decision, so a restart never reads the same message again.
+- **A later answer or hold wins (F05).** `apply_answer(..., since=<turn received>)` is stale if the question was answered or held at or after the message arrived.
+- **The option version of the replied-to message (F06)** goes with a thread reply. An answer against an older option set is stale, as for buttons.
+- **A hold through Neon is confirmed (F07)** with Neon's reply, not refused.
+- **Slack calls skip the work cap (F09)**, not just its count: only `[slack] max_neon_calls_per_run` limits them.
+- **No read cursor across writes (F10).** `serve`'s report loop reads its run list first. With an open cursor, a commit from the Neon thread made the next write fail with "database is locked".
+- **Stopping (F11).** `serve` lets the Neon item in hand finish and starts no other. `--once` reports pending Neon work as left.
+- **Checks (F12).** The shortened-SHA exception applies only to hex prefixes (7+) of a 40+ character hex token. Ids glued to Korean text (`질문Q-1`) and hex ids without a digit (`r-abcdef…`) are caught.
+- **F01 (confidence alone) is kept by decision.** If Neon is confident, its reading is applied, and the defences above bound that. The live test now checks that the applied option is the one the person meant.

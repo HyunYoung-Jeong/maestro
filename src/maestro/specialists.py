@@ -166,7 +166,8 @@ PROMPTS = {
     "slack_chat": "You are Neon, the person's assistant who runs a team of coding agents (Claude, Codex) for "
                   "them, talking in a Slack DM. message.json is what they just wrote (thread_question is set "
                   "when they replied in a decision's thread). Reply in Korean, conversationally and briefly, "
-                  "from the files only: runs.json (status and result of recent runs), questions.json (open "
+                  "from the files only: run.json (status, result, task_names and question_names of the run this is "
+                  "about), questions.json (its open "
                   "decisions with their options, recommendation and reason) and history.json (recent "
                   "messages). If they are answering an open decision, set intent to {run_id, question_id, "
                   "choice: an option id from questions.json (or answer: free text, only for a decision "
@@ -369,6 +370,7 @@ def _invoke(root, conn, run, routing, role, method, job_id, cfg, inputs, schema,
         iso = {"sandbox": sandbox.Spec(deny=(str(root), str(rd)), packet=str(packet))} \
             if not fake and routing.get("review_isolation", "os") == "os" else {}
         inv_id, attempt_id, n = reviews._start_invocation(conn, run_id, job_id, method, role, name,
+                                                          None if method in SLACK_METHODS else  # own cap (guard)
                                                           reviews.real_cap(conn, root, run_id), intent, guard)
         out_dir = rd / "specialists" / job_id / "attempts"
         if fake:

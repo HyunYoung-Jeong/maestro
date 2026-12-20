@@ -161,7 +161,7 @@ def test_anything_said_at_the_top_level_gets_a_conversational_answer(repo):
     packet = files["extra"]["packet"]
     assert json.loads(packet["message.json"])["text"] == "지금 어떻게 돼가?"
     assert [q["question_id"] for q in json.loads(packet["questions.json"])] == [out["outcome"]["question_id"]]
-    assert run_id in json.loads(packet["runs.json"])
+    assert json.loads(packet["run.json"])["summary"]["run_id"] == run_id     # this run only (F08)
 
 
 def test_slack_talk_has_its_own_cap_and_still_talks_after_the_run_ended(repo):

@@ -3,8 +3,8 @@
 A throwaway real-mode demo project (system temp, canary brief); no lead ever runs (`serve` without the
 autopilot), so the only model calls are Neon's (agy, effort low): classifying the lead's question,
 voicing the notices, and answering the person. The person, on a phone, within MAESTRO_REAL_SLACK_SECONDS
-(default 600): (1) says anything at the top level of the DM, (2) answers the posted question in their
-own words in its thread. The runtime must apply the answer only through Neon's reading (evidence keeps
+(default 600): (1) says anything at the top level of the DM, (2) answers the posted question in its
+thread, in their own words, that an empty list should raise an error (option A, without naming it). The runtime must apply the answer only through Neon's reading (evidence keeps
 the verbatim text and Neon's intent), and every reply must be Neon's own text.
 Needs the Slack Keychain tokens, ~/.config/maestro/slack-approver.json and a logged-in `agy`.
 """
@@ -76,7 +76,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     q = questions._q(conn, run_id, qid)
     assert q["route"] == "human", dict(q)
     print(f"\n[live] {run_id}: question {qid} goes to Slack in Neon's words. On the phone: (1) say anything at the"
-          " top level, (2) answer the question in your own words in its thread.", flush=True)
+          " top level, (2) in its thread, say in your own words that an empty list should raise an error.", flush=True)
 
     deadline = time.monotonic() + float(os.environ.get("MAESTRO_REAL_SLACK_SECONDS", "600"))
 
@@ -111,6 +111,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     print("[calls]", [tuple(r) for r in neon])
     assert all(r["adapter"] != "fake" for r in neon)
     assert "interpreted_by" in ev, ev                              # applied through Neon's reading
+    assert ev["interpreted_by"]["intent"]["choice"] == "A", ev      # ...and the option the person meant
     assert any(v["state"] == "done" for v in voiced)               # at least the question went out in Neon's words
     assert conn.execute("SELECT COUNT(*) FROM invocations WHERE role IN ('claude_lead','codex_lead','claude_reviewer',"
                         "'codex_reviewer')").fetchone()[0] == 0     # no lead or reviewer ever ran

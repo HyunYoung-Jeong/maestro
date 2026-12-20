@@ -54,7 +54,6 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
 NO_RUN_TEXT = "지금 진행 중인 작업도, 기다리는 결정도 없습니다."
-SORRY_TEXT = "지금은 답을 만들지 못했습니다. 잠시 뒤 다시 말씀해 주세요."
 SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
 UNKNOWN_GRACE_S = 60    # an unknown post may still be in flight: no repost before this, even if `find` is empty
 FIND_MAX_PAGES = 10     # reconciliation reads at most this many pages; beyond that the outcome stays unknown
@@ -350,7 +349,7 @@ class Bridge:
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
-            return neon_chat.take(self.conn, key, text, evidence, q)
+            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"]}, q)
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -715,7 +714,8 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             reports = []
             if last_tick is None or time.monotonic() - last_tick >= TICK_EVERY_S:
                 last_tick = time.monotonic()
-                for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"):
+                for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"
+                                              ).fetchall():  # no open read cursor while tick writes
                     if (r := reporting.tick(root, conn, run_id)) is not None:
                         reports.append(f"{run_id}:{r['report_key']}")
             late = []
@@ -741,8 +741,10 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             signal.signal(sig, h)
         sm.close()
         if neon is not None:
-            neon.close()
-    left = once and bool(flushed["pending"] or flushed["deferred_s"])
+            neon.close()  # finishes the item in hand (one Neon call at most), starts no other
+    neon_left = neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
+                                                  " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone()
+    left = once and bool(flushed["pending"] or flushed["deferred_s"] or neon_left)
     emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else
          "seconds" if end is not None and time.monotonic() >= end else "condition",
          pending=flushed["pending"], deferred_s=flushed["deferred_s"])

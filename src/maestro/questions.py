@@ -748,9 +748,11 @@ def _record_decision(root, conn, run_id, q, source: str, option: dict | None, an
 
 
 def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, source: str, answer_key: str,
-                 evidence: dict) -> dict:
+                 evidence: dict, since: str | None = None, within=None) -> dict:
     """The one apply path for terminal and Slack answers. `answer` is {"choice": id,
-    "option_version"?: n} | {"hold": true} | {"answer": "text"} (delegate/free text)."""
+    "option_version"?: n} | {"hold": true} | {"answer": "text"} (delegate/free text).
+    `since` (an answer read later, e.g. by Neon): stale if anyone answered or held the question at or after
+    that time. `within(conn, result)` runs in the same transaction (the caller's own records commit with it)."""
     if not isinstance(answer, dict) or not ({"choice", "hold", "answer"} & set(answer)):
         raise MaestroError("answer needs choice, hold or answer", code="invalid_answer")
     with store.tx(conn):
@@ -760,7 +762,12 @@ def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, sourc
             result = {**json.loads(prior[0]), "duplicate": True}
         else:
             run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
-            result = _apply(root, conn, run, q, answer, source)
+            later = since is not None and conn.execute(
+                "SELECT 1 FROM question_answers WHERE run_id=? AND question_id=? AND created_at>=? AND outcome IN"
+                " ('applied','held')", (run_id, qid, since)).fetchone()
+            result = {"run_id": run_id, "question_id": qid, "outcome": "stale",
+                      "reason": "answered or held after this message"} if later else \
+                _apply(root, conn, run, q, answer, source)
             conn.execute("INSERT INTO question_answers (run_id, question_id, answer_key, source, outcome, result,"
                          " evidence, created_at) VALUES (?,?,?,?,?,?,?,?)",
                          (run_id, qid, answer_key, source, result["outcome"], json.dumps(result),
@@ -768,6 +775,8 @@ def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, sourc
             if result["outcome"] in ("stale", "invalid"):
                 store.append_event(conn, run_id, "question_answer_rejected",
                                    {"question_id": qid, "source": source, "reason": result["reason"]})
+        if within is not None:
+            within(conn, result)
     if result["outcome"] in ("applied", "duplicate"):  # a replay still finishes an interrupted resume
         result["resumed"] = consume_resumes(root, conn, run_id)
     return {**result, "run_state": store.get_run(conn, run_id)["state"]}
