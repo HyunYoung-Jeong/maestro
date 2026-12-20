@@ -56,3 +56,14 @@
 - Parallel lead calls share one process. A real CLI's own concurrency limits still apply.
 - Worker notes are kept and reported but not yet fed into the parent's next prompt.
 - Topic filtering reads simple `topic:` and `run:` metadata lines. A document without them is treated as relevant.
+
+## Amendment (2026-12-20): after the Codex review
+- A detached drive gets no `*SLACK*` environment variables, since its checks run candidate code.
+- A worker prompt goes through the packet secret and canary check. A worker call is reserved only while the run is still `implementing` under the same plan, and a worker is merged only then.
+- `tick` consumes an answered question's pending resume itself, which covers a crash between the answer's commit and its resume.
+- `tick` claims a run's continuations in one transaction before spawning, so two schedulers never both spawn. A drive adopts only rows that no live drive owns.
+- Required open questions are also registered at every drive start (idempotent). More than 25 options is `invalid_brief`.
+- A dismissal is recorded (`findings_dismissed`): those findings owe no fix in any later round. Stale inputs are judged after a ruling, so a dismissal never completes on changed inputs.
+- A crash inside a parallel lead thread is `lead_thread_error`, never a silent success.
+- A mode C ready record whose check could not run is re-run only after a person chose `retry`. Otherwise it is reused, as before.
+- Only failed checks and blocked packets park a run. Any other reason a review did not start (e.g. another client's validation in progress) just ends this drive.

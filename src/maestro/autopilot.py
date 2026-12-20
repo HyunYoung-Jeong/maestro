@@ -65,17 +65,19 @@ def _lock_free(root: Path, run_id: str) -> bool:
 
 def _alive(pid) -> bool:
     from .reviews import _alive as alive
-    return alive(pid)
+    return bool(pid) and pid > 0 and alive(pid)  # a negative pid is tick's claim placeholder, never a process
 
 
 def spawn_drive(root: Path, run_id: str) -> int:
     """`_autodrive RUN` detached (own session), like the review worker: same interpreter, isolated mode."""
     from .reviews import WORKER_MAIN, worker_paths
     log = root / ".maestro" / "runs" / run_id / "autodrive.log"
+    # never hand the Slack service's tokens to a drive (its checks run candidate code with this environment)
+    env = {k: v for k, v in os.environ.items() if "SLACK" not in k.upper()}
     with open(log, "ab") as out:
         proc = subprocess.Popen([sys.executable, "-I", "-c", WORKER_MAIN, json.dumps(worker_paths(root)), "_autodrive",
                                  run_id], cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, close_fds=True, env=env)
     return proc.pid
 
 
@@ -99,17 +101,30 @@ def tick(root: Path, conn, spawn=spawn_drive) -> dict:
                 conn.execute("UPDATE continuations SET state='cancelled', updated_at=? WHERE run_id=? AND state IN"
                              " ('pending','spawning')", (store.now(), run_id))
             continue
-        live = [r for r in mine if r["state"] in ("running", "started") and _alive(r["pid"])
-                or r["state"] == "spawning" and time.time() - (r["spawned_ts"] or 0) < SPAWN_GRACE_S]
-        if live or not _lock_free(root, run_id):
+        if run["state"] == "needs_decision":  # an answer committed but its resume not consumed (crash between)
+            try:
+                questions.consume_resumes(root, conn, run_id)
+            except MaestroError:
+                pass
+            run = store.get_run(conn, run_id)
+        if not _lock_free(root, run_id):
             continue  # a drive is on it (it re-reads the state every pass)
         if run["state"] in STOPPED and not [r for r in mine if r["state"] in ("running", "started")]:
             continue  # still parked (e.g. one of two questions answered): the next decision unparks it
-        pid = spawn(root, run_id)
-        with store.tx(conn):
+        with store.tx(conn):  # claim first, atomically: two schedulers never both spawn
+            now = time.time()
+            rows_now = conn.execute("SELECT * FROM continuations WHERE run_id=? AND state IN"
+                                    " ('pending','spawning','running','started')", (run_id,)).fetchall()
+            if any(r["state"] in ("running", "started") and _alive(r["pid"])
+                   or r["state"] == "spawning" and now - (r["spawned_ts"] or 0) < SPAWN_GRACE_S for r in rows_now):
+                continue
+            token = -int(now * 1000)  # placeholder pid until the child exists
             conn.execute("UPDATE continuations SET state='spawning', pid=?, spawned_ts=?, updated_at=? WHERE run_id=?"
-                         " AND state IN ('pending','spawning','running','started')",
-                         (pid, time.time(), store.now(), run_id))
+                         " AND state IN ('pending','spawning','running','started')", (token, now, store.now(), run_id))
+        pid = spawn(root, run_id)
+        with store.tx(conn):  # only rows still carrying our claim: never regress rows the child already adopted
+            conn.execute("UPDATE continuations SET pid=?, updated_at=? WHERE run_id=? AND state='spawning' AND pid=?",
+                         (pid, store.now(), run_id, token))
         started.append(run_id)
     return {"checkpoints": asked, "drives": started}
 
@@ -122,9 +137,13 @@ def _notify(conn, run_id: str, key: str, text: str, question_id: str | None = No
 def autodrive(root: Path, conn, run_id: str) -> dict:
     """Body of the hidden `_autodrive RUN` command: one drive that adopts the run's due continuations."""
     from . import drive, questions
-    with store.tx(conn):
-        conn.execute("UPDATE continuations SET state='running', pid=?, updated_at=? WHERE run_id=? AND state IN"
-                     " ('pending','spawning','running','started')", (os.getpid(), store.now(), run_id))
+    with store.tx(conn):  # adopt rows nobody live owns (never steal another live drive's rows)
+        for r in conn.execute("SELECT cont_key, state, pid FROM continuations WHERE run_id=? AND state IN"
+                              " ('pending','spawning','running','started')", (run_id,)).fetchall():
+            if r["state"] in ("running", "started") and r["pid"] != os.getpid() and _alive(r["pid"]):
+                continue
+            conn.execute("UPDATE continuations SET state='running', pid=?, updated_at=? WHERE cont_key=?",
+                         (os.getpid(), store.now(), r["cont_key"]))
         mine = conn.execute("SELECT * FROM continuations WHERE run_id=? AND pid=? AND state='running'",
                             (run_id, os.getpid())).fetchall()
     told, lock = [], __import__("threading").Lock()

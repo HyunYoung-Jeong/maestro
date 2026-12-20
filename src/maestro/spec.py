@@ -146,6 +146,8 @@ def open_questions(brief: dict, plan: dict) -> list[dict]:
             q = {"id": f"open_questions.{i}", "text": q, "required": True}
         if bad := sorted(set(q.get("task_ids") or []) - set(tasks)):
             _fail("plan", f"open question {q['id']} names tasks not in the plan: {bad}")
+        if len(q.get("options") or []) > 25:  # the question box adds `hold` and shows at most 26 (A-Z)
+            _fail("brief", f"open question {q['id']} has more than 25 options")
         out.append({"key": q["id"], "text": q["text"], "required": q["required"],
                     "task_ids": q.get("task_ids") or tasks, "options": q.get("options") or []})
     return out

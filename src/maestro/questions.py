@@ -539,10 +539,12 @@ def register_open_questions(root: Path, conn, run_id: str, open_qs: list[dict]) 
                 store.append_event(conn, run_id, "open_question_noted", {"key": oq["key"], "required": False})
             out.append({"key": oq["key"], "required": False, "question_id": None})
             continue
-        prior = conn.execute("SELECT question_id FROM questions WHERE run_id=? AND issue=? AND brief_version=? AND"
-                             " state='answered' ORDER BY n DESC LIMIT 1", (run_id, issue, run["brief_version"])).fetchone()
-        if prior is not None:
-            out.append({"key": oq["key"], "required": True, "question_id": prior[0], "answered": True})
+        prior = conn.execute("SELECT question_id, state FROM questions WHERE run_id=? AND issue=? AND brief_version=?"
+                             " AND state IN ('answered','open') ORDER BY n DESC LIMIT 1",
+                             (run_id, issue, run["brief_version"])).fetchone()
+        if prior is not None:  # answered, or already asked (a retry after a crash, a drive start): never twice
+            out.append({"key": oq["key"], "required": True, "question_id": prior[0],
+                        "answered": prior[1] == "answered", "state": prior[1]})
             continue
         q = ask(root, conn, run_id, {"asker": "brief", "issue": issue, "text": oq["text"],
                                      "blocked_tasks": [{"task_id": t, "resume_point": "before_implementation"}

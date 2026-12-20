@@ -133,6 +133,22 @@ def checks_sha(root: Path, plan: dict) -> str:
     return checks_snapshot(root, plan)[1]
 
 
+def _retry_decided_after(conn, run_id: str, task_id: str, candidate_id: str) -> bool:
+    """A person answered `retry` (option template) after this candidate's last task_ready event."""
+    seqs = [e["seq"] for e in conn.execute("SELECT seq, payload FROM events WHERE run_id=? AND type='task_ready'",
+                                           (run_id,)) if (lambda p: p.get("task_id") == task_id
+                                                          and p.get("candidate_id") == candidate_id)(json.loads(e["payload"]))]
+    after = max(seqs or [0])
+    for q in conn.execute("SELECT q.options, d.choice, d.question_id FROM questions q JOIN question_decisions d"
+                          " USING (run_id, question_id) WHERE q.run_id=?", (run_id,)):
+        opt = next((o for o in json.loads(q["options"]) if o["id"] == q["choice"]), None) or {}
+        if opt.get("template") == "retry" and any(
+                json.loads(e["payload"]).get("question_id") == q["question_id"] for e in conn.execute(
+                    "SELECT payload FROM events WHERE run_id=? AND type='question_answered' AND seq>?", (run_id, after))):
+            return True
+    return False
+
+
 def _ready_row(conn, run_id, pv, task_id, candidate_id, ck):
     return conn.execute("SELECT * FROM ready_records WHERE run_id=? AND plan_version=? AND task_id=? AND"
                         " candidate_id=? AND checks_sha256=?", (run_id, pv, task_id, candidate_id, ck)).fetchone()
@@ -177,6 +193,14 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
             store.append_event(conn, run_id, "candidate_ready", {"task_id": task_id, "candidate_id": cand["candidate_id"],
                                                                  "candidate_sha": cand["candidate_sha"]})
     row, reused = _ready_row(conn, run_id, pv, task_id, cand["candidate_id"], ck), True
+    if row is not None and row["status"] == "not_ready" and not reviews._fixable(json.loads(row["result"])["checks"]) \
+            and _retry_decided_after(conn, run_id, task_id, cand["candidate_id"]):
+        # the check could not run (tool missing...) and a person chose `retry` since: run it again (a plain
+        # retry without that decision reuses the record). Its validation row stays as history.
+        with store.tx(conn):
+            conn.execute("DELETE FROM ready_records WHERE run_id=? AND plan_version=? AND task_id=? AND candidate_id=?"
+                         " AND checks_sha256=? AND status='not_ready'", (run_id, pv, task_id, cand["candidate_id"], ck))
+        row = None
     if row is None:  # the task's own validation (spec 4.3 step 2), on a checkout of the frozen commit
         tree = reviews._checkout(root, run_id, cand)
         try:

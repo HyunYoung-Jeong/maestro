@@ -42,7 +42,7 @@ def test_r02_r07_single_lead_fixes_its_failed_checks_and_the_fix_is_reviewed(rep
     assert out["state"] == "done", out
     assert calls(conn, run_id, mode) == 2 and calls(conn, run_id, f"{rev}_reviewer") == 1
     first, fix = prompts(repo, run_id)
-    assert "resume_same_job" not in first.split("Original request")[0] and "resume_same_job" in fix
+    assert "- CHECKS [blocking]" not in first and "- CHECKS [blocking]" in fix   # the failed check's own finding
     vals = conn.execute("SELECT v.passed, c.candidate_sha FROM validations v JOIN candidates c ON c.run_id=v.run_id AND "
                         "c.candidate_id=v.candidate_id WHERE v.run_id=? ORDER BY v.id", (run_id,)).fetchall()
     assert [v[0] for v in vals] == [0, 1] and vals[0][1] != vals[1][1]   # fail then pass, on two candidates
@@ -64,8 +64,9 @@ def test_r09_mode_c_task_check_failure_recalls_only_that_lead_and_reuses_the_oth
     rr = conn.execute("SELECT task_id, status FROM ready_records WHERE run_id=? ORDER BY created_at, task_id",
                       (run_id,)).fetchall()
     assert sorted(map(tuple, rr)) == sorted([("T-1", "not_ready"), ("T-1", "ready"), ("T-2", "ready")])
-    fix = prompts(repo, run_id, "T-1")[-1]
-    assert "resume_same_job" in fix and "BUG" not in prompts(repo, run_id, "T-1")[0].split("Context")[0]
+    first, fix = prompts(repo, run_id, "T-1")
+    assert "- CHECKS [blocking]" in fix and "- CHECKS [blocking]" not in first   # T-1's own failed-check evidence
+    assert all("- CHECKS [" not in p for p in prompts(repo, run_id, "T-2"))      # never sent to the other lead
     merged = conn.execute("SELECT candidate_sha FROM candidates WHERE run_id=? AND task_id='integration' "
                           "ORDER BY seq DESC LIMIT 1", (run_id,)).fetchone()[0]
     reviewed = {r[0] for r in conn.execute("SELECT c.candidate_sha FROM review_jobs j JOIN candidates c ON "

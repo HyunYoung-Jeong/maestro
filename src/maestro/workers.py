@@ -24,7 +24,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import MaestroError, integration, reviews, store, workspace
+from . import MaestroError, integration, packets, reviews, store, workspace
 
 REQUEST = "maestro-delegate.json"
 MAX_WORKERS = 3
@@ -44,8 +44,8 @@ def take_request(wt: Path) -> list[dict]:
     if not isinstance(workers, list) or len(workers) > MAX_WORKERS:
         raise MaestroError(f"{REQUEST}: at most {MAX_WORKERS} workers", code="invalid_delegation")
     for w in workers:
-        if not isinstance(w, dict) or w.get("kind") not in ("write", "research") or \
-                not isinstance(w.get("prompt"), str) or not w["prompt"].strip():
+        if not isinstance(w, dict) or not isinstance(w.get("id"), str) or w.get("kind") not in ("write", "research") \
+                or not isinstance(w.get("prompt"), str) or not w["prompt"].strip():
             raise MaestroError(f"{REQUEST}: each worker needs id, kind write|research and a prompt",
                                code="invalid_delegation")
         if w["kind"] == "write" and not w.get("owned_paths"):
@@ -57,6 +57,11 @@ def run(root: Path, conn, run, task: dict, st: dict, wt: Path, lead_job: str) ->
     """Run the workers the lead asked for; returns one summary per worker. Called after the lead's
     call succeeded and before its changes are scope-checked."""
     workers = take_request(wt)
+    canaries = packets.load_config(root)["canaries"]
+    for w in workers:  # a worker prompt goes to a model provider: same secret/canary rule as every packet
+        if packets.has_secret(w["prompt"], canaries):
+            raise MaestroError(f"{REQUEST}: worker {w['id']} prompt matches a secret pattern or canary; nothing sent",
+                               code="packet_blocked")
     out = []
     lead = st["role"].split("_")[0]
     for w in workers:
@@ -98,8 +103,13 @@ def _call(root, conn, run, role, cfg, cwd, prompt, task_id, st):
     import uuid
     job_id = f"worker-{task_id}-{uuid.uuid4().hex[:8]}"
     name = reviews._adapter_name(conn, root, run, role)
+    def guard(c):  # inside the reservation's tx: the run is still implementing under the same plan
+        now = store.get_run(c, run["run_id"])
+        if now["state"] != "implementing" or now["plan_version"] != run["plan_version"]:
+            raise MaestroError(f"the run is {now['state']} (plan v{now['plan_version']}); no worker call",
+                               code="invalid_state")
     inv_id, attempt_id, n = reviews._start_invocation(conn, run["run_id"], job_id, "implement", role, name,
-                                                      reviews.real_cap(conn, root, run["run_id"]))
+                                                      reviews.real_cap(conn, root, run["run_id"]), guard=guard)
     res = reviews._invoke(root, name, cfg, "implement", n, job_id, attempt_id, cwd,
                           lambda a: a.implement(cwd, Path(st["packet_dir"]), cfg, prompt=prompt,
                                                 out_dir=reviews._run_dir(root, run["run_id"]) / "workers" / "attempts",
@@ -120,6 +130,8 @@ def _land(root, conn, run, w, cwd, parent) -> dict:
     wc = integration.worker_check(root, conn, run["run_id"], w["id"])
     if wc["held"] or not wc["commits"]:
         return {"merged": False, "held": wc["held"], "violations": [v["path"] for v in wc["violations"]]}
+    if store.get_run(conn, run["run_id"])["state"] != "implementing":  # cancelled or parked meanwhile
+        return {"merged": False, "held": False, "reason": "run_not_implementing"}
     branch = f"maestro/{run['run_id']}/{w['id']}"
     reviews._git_env(parent, "merge", "--no-ff", "--no-edit", "-m", f"maestro: merge {w['id']}", branch,
                      env=reviews.RUNTIME_AUTHOR)

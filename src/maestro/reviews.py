@@ -1248,15 +1248,16 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
                        " IS NOT NULL ORDER BY id DESC LIMIT 1", (run_id, latest["candidate_id"])).fetchone()
     stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" \
         else _lead_problems(root, run, plan, latest, val)
-    if stale and not statuses:  # the reviewed integration is no longer what the worktrees hold
-        statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     ruling = finding_ruling(conn, run_id) if decided else None  # a person's answer to a needs_user park
     if ruling == "dismiss":
         statuses = [x for x in statuses if x != "needs_user"]
+        _record_dismissed(conn, run_id, jobs, resp, open_ids)
     elif ruling == "uphold":
         statuses = ["accepted" if x == "needs_user" else x for x in statuses]
     if ruling:
         info = {**info, "ruling": ruling}
+    if stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
+        statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if statuses:  # what a person deciding on this park needs to see
         info = {**info, "findings": [{"scope_id": j["scope_id"], "job_id": j["job_id"],
                                       **{k: f[k] for k in ("id", "severity", "location", "observed")}}
@@ -1788,8 +1789,22 @@ def _lead_attempts(conn, run_id: str, task_id: str) -> list[dict]:
 
 
 def _disputed(conn, job_id: str) -> set[str]:
+    """Findings of this job that owe no fix: disputed by the author, or dismissed by a person's ruling."""
     row = conn.execute("SELECT doc FROM responses WHERE job_id=? AND stale=0", (job_id,)).fetchone()
-    return {x["finding_id"] for x in json.loads(row[0])["responses"] if x["status"] == "disputed"} if row else set()
+    out = {x["finding_id"] for x in json.loads(row[0])["responses"] if x["status"] == "disputed"} if row else set()
+    for (p,) in conn.execute("SELECT e.payload FROM events e JOIN review_jobs j ON j.run_id=e.run_id WHERE j.job_id=?"
+                             " AND e.type='findings_dismissed'", (job_id,)):
+        out |= {f["finding_id"] for f in json.loads(p)["findings"] if f["job_id"] == job_id}
+    return out
+
+
+def _record_dismissed(conn, run_id: str, jobs, resp, open_ids) -> None:
+    """Inside tx: the needs_user findings a person dismissed, recorded once so later rounds owe no fix."""
+    found = [{"job_id": j["job_id"], "finding_id": r["finding_id"]} for j in jobs for r in resp[j["job_id"]]["responses"]
+             if r["status"] == "needs_user" and r["finding_id"] in open_ids[j["job_id"]]]
+    if found and not any(f in json.loads(p)["findings"] for (p,) in conn.execute(
+            "SELECT payload FROM events WHERE run_id=? AND type='findings_dismissed'", (run_id,)) for f in found):
+        store.append_event(conn, run_id, "findings_dismissed", {"findings": found})
 
 
 def _owes_fix(conn, root: Path, j) -> bool:

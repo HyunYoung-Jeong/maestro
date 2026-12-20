@@ -127,6 +127,8 @@ def _lead_calls(root: Path, conn, run_id: str, owed: list[str], pv: int, retry: 
             out[t] = None
         except MaestroError as e:
             out[t] = e
+        except Exception as e:  # noqa: BLE001 - a thread must never turn a crash into "no error"
+            out[t] = MaestroError(f"the lead call of {t} crashed: {type(e).__name__}: {e}", code="lead_thread_error")
         finally:
             spans[t][1] = time.monotonic()
     if not parallel or len(owed) < 2:
@@ -284,8 +286,10 @@ def _park(root: Path, conn, run_id: str, plan: dict, tasks: list[str], req: dict
             reason = "integration_checks_failed"
         else:
             reason = "checks_fix_budget_exhausted"
+    elif req.get("reason") == "packet_blocked":
+        reason = "packet_blocked"
     else:
-        reason = req.get("reason") or "review_not_started"
+        return None  # e.g. another client's validation in progress: not a decision, just stop this drive
     with store.tx(conn):
         if store.get_run(conn, run_id)["state"] not in ("implementing", "validating"):
             return None
@@ -322,6 +326,11 @@ def _drive(root: Path, conn, run_id: str, max_rounds: int | None, retry_failed_l
     if max_rounds is not None and max_rounds < 1:
         raise MaestroError("--max-rounds must be at least 1", code="invalid_input")
     plan = reviews.plan_of(conn, root, run)
+    if run["state"] not in STOP_STATES:  # submit registers them; a crash in between must not leave tasks unblocked
+        from .spec import open_questions
+        brief = reviews._frozen_json(conn, root, run_id, f"brief-v{run['brief_version']}.json")
+        questions.register_open_questions(root, conn, run_id, open_questions(brief, plan))
+        run = store.get_run(conn, run_id)
     parallel = plan["mode"] == "parallel"
     tasks = [t["task_id"] for t in plan["tasks"]] if parallel else [reviews.lead_task(plan)["task_id"]]
     driving = run["state"] not in STOP_STATES
