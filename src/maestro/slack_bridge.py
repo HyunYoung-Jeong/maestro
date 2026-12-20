@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import MaestroError
-from . import autopilot, questions, reviews, store
+from . import autopilot, neon_chat, questions, reviews, store
 from .questions import redact
 
 SCHEMA = """
@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 """
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
+NO_RUN_TEXT = "지금 진행 중인 작업도, 기다리는 결정도 없습니다."
+SORRY_TEXT = "지금은 답을 만들지 못했습니다. 잠시 뒤 다시 말씀해 주세요."
 SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
 UNKNOWN_GRACE_S = 60    # an unknown post may still be in flight: no repost before this, even if `find` is empty
 FIND_MAX_PAGES = 10     # reconciliation reads at most this many pages; beyond that the outcome stays unknown
@@ -237,6 +239,7 @@ class Bridge:
     def __init__(self, root: Path, conn, transport: SlackTransport):
         self.root, self.conn, self.t = root, conn, transport
         self.id = load_identity(root)
+        self.voice = neon_chat.enabled(root)  # Slack as a conversation with Neon (ADR-0020)
         self.hold_until = 0.0  # epoch: no outbound call before this (Slack's Retry-After)
 
     # --- inbound -------------------------------------------------------------------------------
@@ -332,6 +335,8 @@ class Bridge:
         posted = self._posted(msg.get("thread_ts"))
         if posted is None and msg.get("thread_ts") and self._unresolved():  # maybe a reply to a post not yet known
             return None
+        if posted is None and self.voice:  # Neon answers anything said outside a decision's thread
+            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")})
         if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
             return self._status(key)
         if posted is None:
@@ -344,6 +349,8 @@ class Bridge:
         option = questions.match_option(opts, text)
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
+        if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
+            return neon_chat.take(self.conn, key, text, evidence, q)
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -448,6 +455,11 @@ class Bridge:
                                       (store.now(), item["item_key"]))
                     cancelled += 1
                     continue
+                text = neon_chat.awaiting(self.conn, item) if self.voice else item["text"]
+                if text is None:  # Neon is still writing it; later items wait too, so the order holds
+                    self.conn.execute("UPDATE slack_outbox SET state='pending', updated_at=? WHERE item_key=?",
+                                      (store.now(), item["item_key"]))
+                    break
                 if item["state"] == "unknown" and item["channel"]:  # reconcile where the lost attempt went
                     channel, thread = item["channel"], item["thread_ts"]
                 else:
@@ -468,7 +480,7 @@ class Bridge:
                         continue
                 if ts is None:
                     posting = True
-                    ts = self.t.post(channel, item["text"], thread, item["item_key"], buttons)
+                    ts = self.t.post(channel, text, thread, item["item_key"], buttons)
             except Disconnected as e:
                 self._set(item, item["state"])  # back to where it was; nothing was sent
                 if e.retry_after:
@@ -663,7 +675,7 @@ def check_dm(transport: SlackTransport, ident: dict) -> None:
 
 
 def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None, once: bool = False,
-          emit=None, pilot: bool = True) -> int:
+          emit=None, pilot: bool = True, stop_when=None) -> int:
     """Socket Mode in -> durable inbox (ACK after persisting) -> process -> autopilot (checkpoint questions,
     a drive per run with a due continuation) -> sync -> report tick -> flush.
     A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed.
@@ -680,8 +692,10 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     end = time.monotonic() + seconds if seconds else None
     session, last_tick = None, None
     flushed = {"pending": 0, "deferred_s": 0}
+    neon = None
     try:
         b = Bridge(root, conn, SlackTransport(web))
+        neon = neon_chat.Worker(root) if b.voice else None
         check_dm(b.t, b.id)
         try:
             sm.connect()
@@ -711,20 +725,26 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
                 return bool(stop)
             flushed = b.flush(between)
             received += sum(late)
+            if neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
+                                                 " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone():
+                neon.kick()  # Neon writes on its own thread; the next passes post what it finished
             for f in flushed["failed"]:
                 emit(status="failed", **f)
             if received or processed or synced or reports or piloted["drives"] or piloted["checkpoints"] \
                     or any(flushed[k] for k in ("sent", "cancelled", "failed")):
                 emit(status="tick", received=received, outcomes=[r.get("outcome") for r in processed],
                      queued=synced, reports=reports, connected=sm.is_connected(), **piloted, **flushed)
-            if once or stop or (end is not None and time.monotonic() >= end):
+            if once or stop or (end is not None and time.monotonic() >= end) or (stop_when and stop_when()):
                 break
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
         sm.close()
+        if neon is not None:
+            neon.close()
     left = once and bool(flushed["pending"] or flushed["deferred_s"])
-    emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else "seconds",
+    emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else
+         "seconds" if end is not None and time.monotonic() >= end else "condition",
          pending=flushed["pending"], deferred_s=flushed["deferred_s"])
     return 1 if left else 0
 

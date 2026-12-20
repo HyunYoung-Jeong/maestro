@@ -1,0 +1,21 @@
+{
+  "title": "slack-chat-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reply"],
+  "properties": {
+    "reply": {"type": "string", "maxLength": 3000},
+    "intent": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["run_id", "question_id", "confident"],
+      "properties": {
+        "run_id": {"type": "string"},
+        "question_id": {"type": "string"},
+        "choice": {"type": ["string", "null"]},
+        "answer": {"type": ["string", "null"], "maxLength": 2000},
+        "confident": {"type": "boolean"}
+      }
+    }
+  }
+}
