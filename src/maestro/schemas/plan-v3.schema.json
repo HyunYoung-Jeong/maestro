@@ -46,7 +46,26 @@
         }
       }
     },
-    "specialist_jobs": {"type": "array"},
+    "specialist_jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id", "kind", "purpose", "depends_on", "inputs", "when", "required", "budget"],
+        "properties": {
+          "job_id": {"type": "string", "pattern": "^S-[1-9][0-9]{0,5}$"},
+          "kind": {"enum": ["advice", "document", "ops_report"]},
+          "purpose": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+          "inputs": {"type": "array", "maxItems": 18, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "when": {"enum": ["before_implementation", "after_tasks", "after_review"]},
+          "required": {"type": "boolean"},
+          "budget": {"type": "integer", "minimum": 1, "maximum": 50},
+          "reviewers": {"type": "array", "uniqueItems": true, "items": {"enum": ["claude", "codex"]}},
+          "output": {"type": "string", "minLength": 1, "maxLength": 250}
+        }
+      }
+    },
     "reason": {"type": "string", "minLength": 1},
     "contract_refs": {"type": "array", "items": {"type": "string"}},
     "tasks": {
