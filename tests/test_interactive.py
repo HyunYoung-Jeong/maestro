@@ -231,8 +231,9 @@ def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, s
     assert {r["adapter"] for r in rows} == {"claude", "codex"}
     assert [[(f["scope_id"], f["id"]) for f in r["findings"]] for r in out["rounds"]] == [[("T-1", "F-01")], []]
     leads = [r for r in rows if r["role"].endswith("_lead")]
-    assert [(r["role"], r["extra"].get("continued", False)) for r in leads] == \
-        [("claude_lead", False), ("codex_lead", False), ("claude_lead", False)]
+    pairs = [(r["role"], r["extra"].get("continued", False)) for r in leads]
+    # both first lead calls start at once (P1-1), so their order varies; then T-1's fix
+    assert sorted(pairs[:2]) == [("claude_lead", False), ("codex_lead", False)] and pairs[2:] == [("claude_lead", False)]
     # T-1's fix round could not continue its Claude session: Claude's review of T-2 had replaced it in the pane
 
 
@@ -389,3 +390,236 @@ def test_a_second_enter_goes_only_to_a_message_still_in_the_input_box():  # Code
     menu = stuck + "Switch to a cheaper model?\n> 1. Switch\n  enter select · esc back\n"
     assert not unsent(menu, m)                                                      # never answer a menu
     assert not unsent("■ You’ve hit your usage limit. Try again at 7:07 PM.\n" + stuck, m)
+
+
+# -- submit guard (S1-S4): a virtual clock and a fake pane; no real keys ----------------------------------
+class _Clock:
+    def __init__(self):
+        self.t, self.events = 0.0, []  # (time, fn)
+
+    def monotonic(self):
+        return self.t
+
+    def at(self, t, fn):
+        self.events.append((t, fn))
+
+    def sleep(self, s):
+        end = self.t + s
+        while (due := sorted((e for e in self.events if e[0] <= end), key=lambda e: e[0])):
+            self.events.remove(due[0])
+            self.t = max(self.t, due[0][0])
+            due[0][1]()
+        self.t = end
+
+
+class _Pane:
+    """An app in a pane: an input box under its history. `newline_first`: the first Enter is taken as a
+    new line (a paste). `delay`: a submitted message shows as running only after that many seconds."""
+
+    def __init__(self, clock, width=200, newline_first=False, delay=0.0, footer=("? for shortcuts",), borders=True):
+        self.clock, self.width, self.newline_first, self.delay = clock, width, newline_first, delay
+        self.borders = borders  # Claude's box; without: Codex's bare "›" line
+        self.footer, self.history, self.box = list(footer), [], ""
+        self.menu = self.running = self.exited = self.done = False
+        self.calls, self.works = [], []
+
+    def tmux(self, sock, *a, **k):
+        self.calls.append((self.clock.t, a))
+        if a[0] == "send-keys" and "-l" in a:
+            self.box += a[-1]
+        elif a[0] == "send-keys" and a[-1] == "Enter":
+            self._enter()
+        elif a[0] == "capture-pane":
+            return self.screen()
+        elif a[0] == "display-message":
+            return "codex ... L1"
+        return ""
+
+    def _enter(self):
+        if self.menu or not self.box:
+            return
+        if self.newline_first:
+            self.newline_first = False
+            return
+        text, self.box = self.box, ""
+        self.works.append(text)
+
+        def show():
+            self.history.append("> " + text)
+            self.running = True
+        self.clock.at(self.clock.t + self.delay, show) if self.delay else show()
+
+    def enters(self):
+        return [t for t, a in self.calls if a[0] == "send-keys" and a[-1] == "Enter"]
+
+    def screen(self):
+        w = self.width - 4
+        box = [self.box[i:i + w] for i in range(0, len(self.box), w)] or [""]
+        rule = "─" * (self.width - 2)
+        rows = [f"{'> ' if i == 0 else '  '}{c}" for i, c in enumerate(box)]
+        rows = [f"╭{rule}╮", *(f"│ {r} │" for r in rows), f"╰{rule}╯"] if self.borders else rows
+        lines = [*self.history, *(["• Working (3s • esc to interrupt)"] if self.running else []), *rows]
+        if self.menu:
+            lines += ["Switch to a cheaper model?", "> 1. Switch", "  enter select · esc back"]
+        return "\n".join(lines + self.footer) + "\n"
+
+
+MSG = "Read the file /x/prompt.txt.1 and do exactly what it says. [maestro:A-1:1]"
+
+
+def _run_submit(monkeypatch, pane, clock, deadline=30.0, msg=MSG):
+    from maestro.adapters import interactive
+    monkeypatch.setattr(interactive, "time", clock)
+    monkeypatch.setattr(interactive.terminal, "tmux", pane.tmux)
+    said = []
+    interactive._submit(None, "%1", msg, msg.rsplit(" ", 1)[-1], deadline, lambda: pane.exited,
+                        lambda: pane.done, said.append)
+    return said
+
+
+def test_s1_a_running_app_takes_the_first_submit_after_the_paste_pause(monkeypatch):
+    from maestro.adapters import interactive
+    clock = _Clock()
+    pane = _Pane(clock)
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 1 and pane.works == [MSG] and not said
+    typed = next(t for t, a in pane.calls if "-l" in a)
+    assert interactive.SUBMIT_PAUSE_S > 0 and pane.enters()[0] - typed >= interactive.SUBMIT_PAUSE_S  # paste fix
+
+
+def test_s2_an_enter_taken_as_a_new_line_is_retried_once_then_stops(monkeypatch):
+    clock = _Clock()
+    pane = _Pane(clock, newline_first=True)
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 2 and pane.works == [MSG] and not said
+
+
+@pytest.mark.parametrize("change", ["deadline", "exit", "menu"])
+def test_s3_a_change_before_the_first_enter_stops_every_key(monkeypatch, change):
+    clock = _Clock()
+    pane = _Pane(clock)
+    deadline = 30.0
+    if change == "deadline":
+        deadline = 0.25
+    elif change == "exit":
+        clock.at(0.25, lambda: setattr(pane, "exited", True))
+    else:
+        clock.at(0.25, lambda: setattr(pane, "menu", True))
+    said = _run_submit(monkeypatch, pane, clock, deadline)
+    assert pane.enters() == [] and pane.works == []
+    if change == "menu":  # it waited to the deadline, told the human once, and chose nothing
+        assert clock.t >= deadline and len(said) == 1 and "menu" in said[0]
+        assert not [a for _, a in pane.calls if a[0] == "send-keys" and "-l" not in a]
+
+
+def test_s3_a_menu_the_human_dismisses_lets_the_waiting_message_go_once(monkeypatch):
+    clock = _Clock()
+    pane = _Pane(clock)
+    clock.at(0.25, lambda: setattr(pane, "menu", True))
+    clock.at(5.0, lambda: setattr(pane, "menu", False))
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 1 and pane.enters()[0] >= 5.0 and pane.works == [MSG] and len(said) == 1
+
+
+def test_s4_after_this_requests_done_signal_no_key_reaches_the_humans_draft(monkeypatch):
+    clock = _Clock()
+    pane = _Pane(clock, footer=(), borders=False)  # the tail: old message, completion line, the human's draft
+
+    def finish():  # the turn ends at once; the human starts typing their own next message
+        pane.running, pane.done = False, True
+        pane.history.append("• Done.")
+        pane.box = "my own next question"
+    clock.at(0.6, finish)
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 1 and pane.works == [MSG] and pane.box == "my own next question" and not said
+
+
+def test_s4_without_a_done_signal_a_draft_under_the_old_message_is_ambiguous(monkeypatch):
+    clock = _Clock()
+    pane = _Pane(clock, footer=(), borders=False)
+
+    def finish():
+        pane.running = False
+        pane.history.append("• Done.")
+        pane.box = "my own next question"
+    clock.at(0.6, finish)
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 1 and pane.box == "my own next question"
+    assert len(said) == 1 and "could not prove" in said[0]
+
+
+@pytest.mark.parametrize("width", [24, 40])
+def test_a_long_message_wrapped_in_a_narrow_pane_is_still_recognized(monkeypatch, width):
+    clock = _Clock()
+    pane = _Pane(clock, width=width, newline_first=True)
+    long = "Read the file /a/very/long/path/to/the/attempt/dir/prompt.txt.3 and do exactly what it says. " \
+           "[maestro:A-20261220-123456-abcdef:3]"
+    said = _run_submit(monkeypatch, pane, clock, msg=long)
+    assert len(pane.enters()) == 2 and pane.works == [long] and not said
+
+
+def test_a_delayed_response_gets_no_extra_enter_once_it_shows(monkeypatch):
+    clock = _Clock()
+    pane = _Pane(clock, delay=0.7)  # taken at once, drawn as running 0.7 s later (before the 1 s re-check)
+    said = _run_submit(monkeypatch, pane, clock)
+    assert len(pane.enters()) == 1 and pane.works == [MSG] and not said
+
+
+def test_text_typed_after_the_marker_is_not_the_message_in_the_box():
+    from maestro.adapters.interactive import unsent
+    m = "[maestro:A-1:1]"
+    assert unsent(f"│ > do it. {m}   │\n╰────╯\n? for shortcuts\n", m)
+    assert not unsent(f"│ > do it. {m} and more │\n╰────╯\n", m)
+    assert not unsent(f"> do it. {m}\n• Done.\n> draft\n", m)
+    assert not unsent("│ > nothing typed │\n", m)
+
+
+def test_the_turn_waits_for_this_requests_signal_not_a_title_turn(tmp_path, monkeypatch):
+    """S4 through the real caller: the done callback reads this request's signal (a Codex title turn
+    that quotes the message does not count) and stops the retries."""
+    from maestro.adapters import interactive
+    from maestro.adapters.base import new_result
+    clock = _Clock()
+    pane = _Pane(clock, footer=())
+    it = interactive.Interactive(tmp_path, "codex", out=lambda m: None)
+    signal = tmp_path / "stdout"
+    signal.write_text(json.dumps({"type": "agent-turn-complete", "input-messages": ["old"]}) + "\n")
+    state_dir = tmp_path / ".maestro" / "studio"
+    state_dir.mkdir(parents=True)
+    (state_dir / "codex.json").write_text(json.dumps({"key": "k", "launch": "L1", "signal": str(signal), "pane": "%3",
+                                                      "socket": None, "tmux_session": "s", "session": "T"}))
+    monkeypatch.setattr(it, "_studio", lambda: {"panes": {"codex": "%3"}, "socket": None, "session": "s"})
+    monkeypatch.setattr(interactive, "time", clock)
+    monkeypatch.setattr(interactive.terminal, "tmux", pane.tmux)
+    done = []
+
+    def finish():  # a title turn quoting the message, then this message's own turn; the screen keeps it
+        with open(signal, "a") as f:
+            f.write(json.dumps({"type": "agent-turn-complete", "input-messages": [f"Title for: {MSG}"]}) + "\n")
+            f.write(json.dumps({"type": "agent-turn-complete", "input-messages": [MSG],
+                                "last-assistant-message": "fixed"}) + "\n")
+        pane.running, pane.box = False, MSG  # a screen that would otherwise look unsent
+        done.append(clock.t)
+    clock.at(0.6, finish)
+    assert interactive._finished({"type": "agent-turn-complete", "input-messages": [f"Title for: {MSG}"]},
+                                 "codex", "T", MSG) is False
+    res = new_result("codex", {"model_id": "m"}, "j", "A-1", tmp_path)
+    out = it._locked_turn(res, {}, "k", tmp_path, tmp_path, tmp_path / "p", MSG, 30, clock.t, False, None, False)
+    assert out == "fixed" and res.failure is None and done
+    assert len(pane.enters()) == 1 and pane.works == [MSG]
+
+
+def test_the_claude_reviewers_prompt_copy_is_traced_in_the_result(tmp_path, monkeypatch):
+    import hashlib
+    from maestro.adapters import interactive
+    from maestro.adapters.base import new_result
+    it = interactive.Interactive(tmp_path, "claude")
+    monkeypatch.setattr(it, "_locked_turn", lambda *a: "{}")
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    res = new_result("claude", {"model_id": "m"}, "j", "A-1", packet)
+    it._turn(res, {}, "review:j", packet, "review this", tmp_path / "attempts", 30, review=True)
+    copy = res.extra["prompt_copy"]
+    assert Path(copy["path"]).read_text() == "review this" and Path(copy["path"]).parent == packet
+    assert copy["source"] == str(tmp_path / "attempts" / "A-1" / "prompt.txt")
+    assert copy["sha256"] == hashlib.sha256(b"review this").hexdigest()
