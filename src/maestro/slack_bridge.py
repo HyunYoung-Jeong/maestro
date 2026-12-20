@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import MaestroError
-from . import questions, reviews, store
+from . import autopilot, questions, reviews, store
 from .questions import redact
 
 SCHEMA = """
@@ -338,7 +338,10 @@ class Bridge:
             return self._list(key)
         q = questions._q(self.conn, posted["run_id"], posted["question_id"])
         evidence.update(ts=msg.get("ts"), verbatim=text)
-        option = questions.match_option(json.loads(q["options"]), text)
+        opts = json.loads(q["options"])
+        if not opts and text.strip() and not text.rstrip().endswith("?"):  # a free-text question: the reply is the answer
+            return self._apply(q, {"answer": text.strip()}, key, evidence)
+        option = questions.match_option(opts, text)
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         qk = question_key(self.conn, q["run_id"], q["question_id"])
@@ -363,12 +366,11 @@ class Bridge:
                                      answer_key=f"slack:{key}", evidence=evidence)
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         with store.tx(self.conn):
-            if res["outcome"] == "applied":  # 'answer received' and 'work resumed' are separate replies
+            if res["outcome"] == "applied":  # 'answer received' now; 'work resumed' only once work starts (autopilot)
+                waiting = "후속 작업 대기 중, 실제로 시작되면 알려 드립니다" if res.get("resumed") or \
+                    res.get("run_state") not in ("needs_decision", "done", "cancelled") else "다른 결정을 기다립니다"
                 enqueue(self.conn, f"{qk}:ack", q["run_id"], q["question_id"], "ack",
-                        f"답변 접수: {q['question_id']} = {res.get('choice')}")
-                for r in res.get("resumed") or []:
-                    enqueue(self.conn, f"{qk}:resumed:{r['task_id']}", q["run_id"], q["question_id"], "resumed",
-                            f"작업 재개: {r['task_id']}")
+                        f"답변 접수: {q['question_id']} = {res.get('choice') or '자유 답변'} ({waiting})")
             elif res["outcome"] == "held":
                 enqueue(self.conn, f"{qk}:held:{key}", q["run_id"], q["question_id"], "ack",
                         f"{q['question_id']} 보류: 같은 스레드에서 다시 선택할 수 있습니다")
@@ -661,8 +663,9 @@ def check_dm(transport: SlackTransport, ident: dict) -> None:
 
 
 def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None, once: bool = False,
-          emit=None) -> int:
-    """Socket Mode in -> durable inbox (ACK after persisting) -> process -> sync -> report tick -> flush.
+          emit=None, pilot: bool = True) -> int:
+    """Socket Mode in -> durable inbox (ACK after persisting) -> process -> autopilot (checkpoint questions,
+    a drive per run with a due continuation) -> sync -> report tick -> flush.
     A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed.
     Returns 0; with `once`, 1 when outbox work is left (pending/unknown, or deferred by a rate limit)."""
     import queue
@@ -693,6 +696,7 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
                 session = sid
             received = _drain(inbox, sm, b, response_cls, emit, 1.0)
             processed = b.process()
+            piloted = autopilot.tick(root, conn) if pilot else {"checkpoints": [], "drives": []}
             synced = b.sync()
             reports = []
             if last_tick is None or time.monotonic() - last_tick >= TICK_EVERY_S:
@@ -709,9 +713,10 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             received += sum(late)
             for f in flushed["failed"]:
                 emit(status="failed", **f)
-            if received or processed or synced or reports or any(flushed[k] for k in ("sent", "cancelled", "failed")):
+            if received or processed or synced or reports or piloted["drives"] or piloted["checkpoints"] \
+                    or any(flushed[k] for k in ("sent", "cancelled", "failed")):
                 emit(status="tick", received=received, outcomes=[r.get("outcome") for r in processed],
-                     queued=synced, reports=reports, connected=sm.is_connected(), **flushed)
+                     queued=synced, reports=reports, connected=sm.is_connected(), **piloted, **flushed)
             if once or stop or (end is not None and time.monotonic() >= end):
                 break
     finally:

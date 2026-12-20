@@ -20,7 +20,8 @@ and evidence hashes; review rows are insert-only and a blocking review stays blo
 content. Jobs run synchronously in the CLI process (`flow specialists ID --submit FILE`); the job
 revision is claimed in a transaction first (with a lease frozen from its budget), and every
 invocation is reserved in a transaction that re-checks the attempt limit, the one fallback and
-that the run has not ended, so concurrent calls never exceed them.
+that the run has not ended, so concurrent calls never exceed them. Jobs a plan lists
+(`plan.specialist_jobs`, ADR-0019) run through the same path via `due_jobs` / `run_plan_job`.
 """
 
 from __future__ import annotations
@@ -616,6 +617,17 @@ def _resolve(root: Path, conn, run, ref: str) -> tuple[str, str]:
             raise MaestroError(f"input {ref} is missing or does not match its recorded hash", code="artifact_missing",
                                ref=ref)
         name = f"inputs/run/{rest}"
+    elif kind == "task" and ":" not in rest:  # task:<T>: its latest candidate and that candidate's validation
+        cand = reviews.latest_candidate(conn, run["run_id"], run["plan_version"], rest)
+        if cand is None:
+            raise MaestroError(f"input {ref}: task {rest} has no candidate", code="artifact_missing", ref=ref)
+        val = conn.execute("SELECT passed, results, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=?"
+                           " AND passed IS NOT NULL ORDER BY id DESC LIMIT 1",
+                           (run["run_id"], cand["candidate_id"])).fetchone()
+        data = pretty_json({"task_id": rest, "candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"],
+                            "validation": val and {"passed": bool(val["passed"]), "checks_sha256": val["checks_sha256"],
+                                                   "results": json.loads(val["results"])}})
+        name = f"inputs/task/{rest}/evidence.json"
     elif kind == "task":
         tid, _, path = rest.partition(":")
         if packets.path_problem(path):
@@ -630,7 +642,8 @@ def _resolve(root: Path, conn, run, ref: str) -> tuple[str, str]:
                                ref=ref)
         data, name = proc.stdout, f"inputs/task/{tid}/{path}"
     else:
-        raise MaestroError(f"input ref {ref!r} must be run:<artifact> or task:<T>:<path>", code="invalid_input")
+        raise MaestroError(f"input ref {ref!r} must be run:<artifact>, task:<T> or task:<T>:<path>",
+                           code="invalid_input")
     try:
         return name, data.decode("utf-8")
     except UnicodeDecodeError:
@@ -674,8 +687,11 @@ def _validate(doc) -> dict:
     required = doc.get("required", False) and doc["kind"] == "document"
     if required and sorted(reviewers) != sorted(DOC_REVIEWERS):
         raise MaestroError(f"a required document is reviewed by exactly {list(DOC_REVIEWERS)}", code="invalid_job")
+    extra = {k: doc[k] for k in ("output", "feedback", "plan_sha") if k in doc}  # optional; absent keys stay absent
+    if not all(isinstance(v, str) and v.strip() and len(v) <= 4000 for v in extra.values()):
+        raise MaestroError("output, feedback and plan_sha must be non-empty strings", code="invalid_job")
     return {"job_id": doc["job_id"], "kind": doc["kind"], "role": role, "purpose": doc["purpose"].strip(),
-            "input_refs": refs, "required": required, "reviewers": sorted(reviewers)}
+            "input_refs": refs, "required": required, "reviewers": sorted(reviewers), **extra}
 
 
 def _job(conn, run_id: str, job_id: str):
@@ -983,11 +999,185 @@ def _record_review(root: Path, conn, run_id: str, row, reviewer: str, key: dict,
 
 
 def required_pending(root: Path, conn, run) -> list[dict]:
-    """Required document jobs whose gate has not passed (running ones included): `done` waits for
-    them (spec 4.8 step 6)."""
-    return [{"job_id": r["job_id"], **st} for r in conn.execute(
+    """What `done` waits for (spec 4.8 step 6): required document jobs whose gate has not passed
+    (running ones included), and required plan specialist jobs (ADR-0019) that are not finished
+    (never started, failed, exhausted, or a document not yet approved by both reviewers)."""
+    out = [{"job_id": r["job_id"], **st} for r in conn.execute(
         "SELECT * FROM specialist_jobs WHERE run_id=? AND required=1 ORDER BY job_id", (run["run_id"],))
         if (st := gate_status(root, conn, run, r))["status"] != "passed"]
+    seen = {o["job_id"] for o in out}
+    return out + [st for st in plan_status(root, conn, run)
+                  if st["required"] and st["status"] != "finished" and st["job_id"] not in seen]
+
+
+# --- plan specialist jobs (ADR-0019) -----------------------------------------------------------------
+# plan.specialist_jobs run through the same machinery as `flow specialists --submit` (same table, same
+# claims, gate and reviews); the plan item fixes the request. A job is `finished` when done (a document:
+# its gate passed); a failure is retried as a new revision while its call budget lasts. Statuses:
+# waiting (dependencies) | ready | running | reviewing | revising | finished | exhausted (needs a person).
+
+PLAN_KINDS = {"advice": "advice", "document": "document", "ops_report": "ops"}
+_RUNNABLE = ("ready", "revising", "reviewing")
+_REFUSED = "specialist_plan_job_refused"
+
+
+def _plan_request(plan: dict, job: dict) -> dict:
+    base = {"job_id": job["job_id"], "kind": PLAN_KINDS[job["kind"]], "purpose": job["purpose"],
+            "input_refs": [f"run:brief-v{plan['brief_version']}.json" if r == "brief" else r for r in job["inputs"]],
+            "required": job["required"], **({"reviewers": job["reviewers"]} if job.get("reviewers") else {}),
+            **({"output": job["output"]} if job.get("output") else {})}
+    return {**base, "plan_sha": sha256(canonical_json(base))}  # the same plan item never re-calls a model
+
+
+def _calls_used(conn, run_id: str, job_id: str) -> int:
+    """Invocations under this job id (drafts of every revision, their reviews and fallbacks)."""
+    return conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND job_id LIKE ?",
+                        (run_id, f"{job_id}-r%")).fetchone()[0]
+
+
+def _task_ok(conn, run, task_id: str) -> bool:
+    """A task dependency is met by a latest candidate whose latest validation passed."""
+    cand = reviews.latest_candidate(conn, run["run_id"], run["plan_version"], task_id)
+    v = cand and conn.execute("SELECT passed FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT"
+                              " NULL ORDER BY id DESC LIMIT 1", (run["run_id"], cand["candidate_id"])).fetchone()
+    return bool(v and v[0])
+
+
+def _status(root: Path, conn, run, plan: dict, job: dict, dep_ok) -> dict:
+    jid, run_id = job["job_id"], run["run_id"]
+    req = _plan_request(plan, job)
+    row = conn.execute("SELECT * FROM specialist_jobs WHERE run_id=? AND job_id=?", (run_id, jid)).fetchone()
+    rev = row["revision"] if row else 0
+    info = {"job_id": jid, "kind": job["kind"], "required": job["required"], "when": job["when"], "revision": rev,
+            "state": row["state"] if row else None, "calls_used": _calls_used(conn, run_id, jid), "budget": job["budget"],
+            "result_ref": row["result_ref"] if row else None}
+    for (payload,) in conn.execute("SELECT payload FROM events WHERE run_id=? AND type=?", (run_id, _REFUSED)):
+        p = json.loads(payload)
+        if (p["job_id"], p["plan_sha"], p["revision"]) == (jid, req["plan_sha"], rev):
+            return {**info, "status": "exhausted", "reason": f"refused ({p['code']}): {p['detail']}"}
+    left = job["budget"] - info["calls_used"]
+    cost = 1 + (len(DOC_REVIEWERS) if job["kind"] == "document" else 0)
+
+    def redo(reason: str) -> dict:
+        if not all(dep_ok(d) for d in job["depends_on"]):
+            return {**info, "status": "waiting", "reason": f"{reason}; dependencies not finished"}
+        if left < cost:
+            return {**info, "status": "exhausted", "reason": f"{reason}; budget of {job['budget']} calls is used up"}
+        return {**info, "status": "ready" if row is None else "revising", "reason": reason}
+
+    if row is None or json.loads(row["request"]).get("plan_sha") != req["plan_sha"]:
+        return redo("not started" if row is None else "the plan changed this job")
+    if row["state"] == "running":
+        return redo("stale claim") if _stale_claim(row) else {**info, "status": "running"}
+    if row["state"] == "done":
+        if job["kind"] != "document":
+            return {**info, "status": "finished"}
+        g = gate_status(root, conn, run, row)
+        info["gate"] = g
+        if g["status"] == "passed":
+            return {**info, "status": "finished"}
+        if g["status"] == "pending" and g.get("missing"):
+            limit = _max_attempts(_routing(conn, root, run))
+            if left >= len(g["missing"]) and any(_prior(conn, run_id, f"{jid}-r{rev}-{r}")[0] < limit
+                                                 for r in g["missing"]):
+                return {**info, "status": "reviewing"}
+            return {**info, "status": "exhausted", "reason": f"reviews by {g['missing']} could not run (budget or attempts)"}
+        return redo(f"gate {g['status']}: {g.get('reason') or g.get('blocking')}")
+    if not conn.execute("SELECT 1 FROM invocations WHERE run_id=? AND job_id=?", (run_id, f"{jid}-r{rev}")).fetchone():
+        return {**info, "status": "exhausted", "reason": f"refused before any call ({row['failure']}): needs a person"}
+    return redo(f"r{rev} {row['state']}: {row['failure']}")
+
+
+def _statuses(root: Path, conn, run, plan: dict) -> dict[str, dict]:
+    by_id, out = {j["job_id"]: j for j in plan.get("specialist_jobs") or []}, {}
+
+    def st(jid: str) -> dict:  # dependencies are acyclic (validate_plan)
+        if jid not in out:
+            out[jid] = _status(root, conn, run, plan, by_id[jid], lambda d: st(d)["status"] == "finished"
+                               if d in by_id else _task_ok(conn, run, d))
+        return out[jid]
+    return {jid: st(jid) for jid in by_id}
+
+
+def plan_status(root: Path, conn, run) -> list[dict]:
+    """Read-only: the status of every plan specialist job of the run's current plan, in plan order
+    (optional failures are reported here as `exhausted` with their reason; they never block `done`)."""
+    if run["plan_version"] is None:
+        return []
+    return list(_statuses(root, conn, run, reviews.plan_of(conn, root, run)).values())
+
+
+def due_jobs(root: Path, conn, run_id: str, stage: str) -> list[str]:
+    """Plan job ids that can make progress now at `stage` (or were due at an earlier one): their
+    `when` is at or before `stage`, their dependencies are finished, and they are not finished,
+    running or exhausted. Read-only; an ended run has none."""
+    from .spec import SPECIALIST_STAGES
+    if stage not in SPECIALIST_STAGES:
+        raise MaestroError(f"stage must be one of {list(SPECIALIST_STAGES)}", code="invalid_input")
+    run = store.get_run(conn, run_id)
+    if run["state"] in TERMINAL or run["plan_version"] is None:
+        return []
+    upto = SPECIALIST_STAGES.index(stage)
+    return [st["job_id"] for st in plan_status(root, conn, run)
+            if SPECIALIST_STAGES.index(st["when"]) <= upto and st["status"] in _RUNNABLE]
+
+
+def _submission(conn, run, plan: dict, job: dict, revising: bool) -> dict:
+    doc = _plan_request(plan, job)
+    if not revising:
+        return doc
+    row = _job(conn, run["run_id"], job["job_id"])
+    refs = [f"run:{r[0]}" for r in conn.execute(  # the blocking reviews of the last draft, for the writer to fix
+        "SELECT result_ref FROM document_reviews WHERE run_id=? AND job_id=? AND revision=? AND blocking>0"
+        " ORDER BY created_at, rowid", (run["run_id"], job["job_id"], row["revision"]))]
+    notes = ([f"The previous draft r{row['revision']} failed ({row['failure']}): {row['failure_detail'] or ''}"]
+             if row["failure"] else []) + (["Fix every blocking finding in the review files under inputs/run/"
+                                            "specialists/."] if refs else [])
+    doc["input_refs"] = doc["input_refs"] + [r for r in refs if r not in doc["input_refs"]]
+    return {**doc, "rerun": True, **({"feedback": " ".join(notes)[:4000]} if notes else {})}
+
+
+def run_plan_job(root: Path, conn, run_id: str, job_id: str) -> dict:
+    """Drive one plan specialist job until it settles: draft (fake adapter in fake mode, packet dir
+    outside the repo, claims bound to input hashes), then for a document the claude and codex
+    reviews of exactly that draft; a failed draft or a blocking review starts a new revision (the
+    blocking reviews become its inputs) while the job's call budget lasts. Idempotent: a finished,
+    running, waiting or exhausted job makes no call. A refusal before any call (secret in an input,
+    unconfigured model) is recorded and leaves the job exhausted. Re-evaluates completion at the
+    end. Returns the job's status (plan_status entry) plus `calls` made by this invocation."""
+    run = store.get_run(conn, run_id)
+    plan = reviews.plan_of(conn, root, run)
+    job = next((j for j in plan["specialist_jobs"] if j["job_id"] == job_id), None)
+    if job is None:
+        raise MaestroError(f"{job_id} is not a specialist job of plan v{run['plan_version']}", code="unknown_job",
+                           job_id=job_id)
+    calls = 0
+    while True:
+        run = store.get_run(conn, run_id)
+        st = _statuses(root, conn, run, plan)[job_id]
+        if run["state"] in TERMINAL or st["status"] not in _RUNNABLE:
+            break
+        before = _calls_used(conn, run_id, job_id)
+        try:
+            if st["status"] == "reviewing":
+                gate(root, conn, run_id, job_id)
+            else:
+                submit(root, conn, run_id, _submission(conn, run, plan, job, st["status"] == "revising"))
+        except MaestroError as e:
+            if e.code == "job_busy":  # another process holds the claim
+                break
+            with store.tx(conn):
+                store.append_event(conn, run_id, _REFUSED, {"job_id": job_id, "plan_sha": _plan_request(plan, job)["plan_sha"],
+                                                            "revision": st["revision"], "code": e.code,
+                                                            "detail": str(e)[:500]})
+            break
+        made = _calls_used(conn, run_id, job_id) - before
+        calls += made
+        if not made:  # nothing could be called: the next status says why (never loops without progress)
+            break
+    _complete(root, conn, run_id)
+    run = store.get_run(conn, run_id)
+    return {**_statuses(root, conn, run, plan)[job_id], "calls": calls}
 
 
 # --- listing -----------------------------------------------------------------------------------------
@@ -1024,5 +1214,5 @@ def listing(root: Path, conn, run_id: str, job_id: str | None = None) -> dict:
         return view(root, conn, run, _job(conn, run_id, job_id))
     jobs = [view(root, conn, run, r) for r in conn.execute(
         "SELECT * FROM specialist_jobs WHERE run_id=? ORDER BY job_id", (run_id,))]
-    return {"run_id": run_id, "state": run["state"], "jobs": jobs,
+    return {"run_id": run_id, "state": run["state"], "jobs": jobs, "plan_jobs": plan_status(root, conn, run),
             "neon_calls": _calls(conn, run_id, "classify-") + _calls(conn, run_id, "report-")}

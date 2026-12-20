@@ -7,7 +7,9 @@ Maestro is a model-agnostic **multi-LLM orchestration runtime**. A human (or the
 ## What it does
 - **Lead and review loop:** one model implements, the other provider reviews the exact commit, findings are fixed and re-reviewed until done or a stop. Modes: `claude_lead`, `codex_lead`, and `parallel` (both lead separate tasks and cross-review). Runs on the real Claude Code and Codex CLIs.
 - **Isolation:** reviewers work on frozen packets under macOS `sandbox-exec`; every run, decision and artifact is recorded with hashes.
-- **Questions and approvals:** a blocked task asks a question; you answer in the terminal or from your phone over Slack, and the run resumes exactly once.
+- **Questions and approvals:** a blocked task, a spent budget, failed checks or a required `brief.open_questions` item asks a question; you answer in the terminal or from your phone over Slack, and the autopilot carries the run on by itself (`maestro slack serve` or `maestro autopilot`), telling you when work really resumed and how it ended.
+- **Recovery and parallel work:** failed checks go back to the lead that owns them (in `parallel` mode only that task's lead); the two leads of `parallel` mode work at the same time; a lead can hand bounded sub-tasks to runtime-managed workers (`maestro-delegate.json`).
+- **Result report:** every run that ends or parks gets `.maestro/runs/<run>/result.md` next to `metrics.json`.
 - **Specialists:** Gemini roles for routing questions and reports, advice and document drafts (behind a Claude + Codex review gate), and operations.
 - **Memory:** project context from Git-tracked docs and decisions through a provider API. The File provider (keyword/FTS search) is the default; an experimental hierarchical provider (`provider: tree`) passes the same contract but has not beaten it on [our benchmark](docs/benchmarks/p10/README.md).
 
@@ -32,7 +34,7 @@ The demo creates a small example repo in a temp dir, runs implement → review (
 **The studio** (`./dev/flow start --studio`) shows the real apps instead: Antigravity (agy) as the conductor you talk to, Claude Code and Codex in their own panes, and a console where `drive` runs (`--studio --drive <run_id>` starts it there). A plan task with `"controller": "interactive"` runs its lead and its reviews in those apps, with the same scope checks, OS-sandboxed reviews and finding checks as background calls. The apps use your own CLI setup and folder trust: the studio starts Claude Code and Codex idle when it opens, so a new repository's trust prompt shows up right away in each pane (answer it there; no model call is made). If an app shows a menu later (Codex's rate-limit or update menu), Maestro waits for you to answer it before typing its next message; interactive calls report no cost, so they are limited by `[review] interactive_timeout_seconds` and the run's call and round caps (ADR-0014). Try it with `maestro demo --real --interactive`.
 
 ## Slack (optional)
-`pip install 'maestro-runtime[slack]'` (or `extras = ["slack"]` in the template's `[runtime]` pin), then run `maestro slack serve` next to a run. It uses Socket Mode, reads its tokens from the macOS Keychain, and only accepts answers from the approver and DM you configure.
+`pip install 'maestro-runtime[slack]'` (or `extras = ["slack"]` in the template's `[runtime]` pin), then run `maestro slack serve` next to a run. It also runs the autopilot, so an answer from your phone alone resumes the run. It uses Socket Mode, reads its tokens from the macOS Keychain, and only accepts answers from the approver and DM you configure.
 
 ## Requirements
 macOS, Python ≥ 3.11, git, SQLite with FTS5, and the CLIs `claude`, `codex` and `agy`, each logged in with your own account. tmux and iTerm2 for the optional session layout; a Slack app for optional remote approvals.

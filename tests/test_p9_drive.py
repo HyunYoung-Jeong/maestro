@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from maestro import MaestroError, drive, integration, reviews, store
+from maestro import MaestroError, drive, integration, questions, reviews, store
 from maestro.cli import main
 from maestro.examples.demo import prepare
 
@@ -37,14 +37,14 @@ def test_drive_command_runs_a_submitted_run_to_done_and_writes_metrics(tmp_path,
     code, out = _flow(capsys, "drive", run_id)
     assert code == 0 and out["ok"] and out["state"] == "done" and out["outcome"] == {"stopped": "done"}
     assert [[f["id"] for f in r["findings"]] for r in out["rounds"]] == [["F-01"], []]
-    assert Path(out["metrics"]).is_file() and out["policy"] == "answer_fixed"
+    assert Path(out["metrics"]).is_file() and out["policy"] == "answer_accepted"
     # the policy is on record: every answer carries the note, and one event per answered job
     notes = [r["note"] for (d,) in p.conn.execute("SELECT doc FROM responses WHERE run_id=?", (run_id,))
              for r in json.loads(d)["responses"]]
     assert notes == [drive.NOTE]
     ev = [json.loads(r[0]) for r in p.conn.execute(
         "SELECT payload FROM events WHERE run_id=? AND type='drive_findings_answered'", (run_id,))]
-    assert [(e["policy"], e["finding_ids"]) for e in ev] == [("answer_fixed", ["F-01"]), ("answer_fixed", [])]
+    assert [(e["policy"], e["finding_ids"]) for e in ev] == [("answer_accepted", ["F-01"]), ("answer_accepted", [])]
     # a rerun on a finished run calls nothing and says why it stopped
     code, again = _flow(capsys, "drive", run_id)
     assert code == 0 and again["outcome"] == {"stopped": "done"} and again["rounds"] == []
@@ -124,8 +124,10 @@ def test_review_budget_exhausted_parks_the_run_and_writes_metrics(tmp_path):
     doc["codex_reviewer#2"] = doc["codex_reviewer#1"]                # round 2 finds F-01 again
     scenario.write_text(json.dumps(doc))
     out = drive.drive(p.root, p.conn, run_id)
-    assert out["state"] == "needs_decision" and out["outcome"] == {"stopped": "needs_decision"}
+    assert out["state"] == "needs_decision" and out["outcome"]["stopped"] == "needs_decision"
     assert out["decision_reason"] == "review_budget_exhausted" and Path(out["metrics"]).is_file()
+    q = questions._q(p.conn, run_id, out["outcome"]["question_id"])  # a checkpoint question a person can answer
+    assert q["route"] == "human" and q["park_seq"] is not None and "extra_review_round" in q["options"]
 
 
 @needs_seatbelt
@@ -242,8 +244,9 @@ def test_failed_checks_stop_once_the_round_cap_is_spent_also_on_a_rerun(tmp_path
     assert out["outcome"]["stopped"] == "review_not_started" and out["outcome"]["reason"] == "checks_not_passed"
     cap = reviews._limits(p.conn, run_id, reviews.plan_of(p.conn, p.root, store.get_run(p.conn, run_id)))[0]
     assert _calls(p.conn, run_id) == {"claude_lead.implement": cap + 1}
-    again = drive.drive(p.root, p.conn, run_id)  # a rerun buys no more fix calls
-    assert again["outcome"]["stopped"] == "checks_not_passed"
+    assert out["outcome"]["parked"] == "checks_fix_budget_exhausted" and out["state"] == "needs_decision"
+    again = drive.drive(p.root, p.conn, run_id)  # a rerun buys no more fix calls: the run waits for a person
+    assert again["outcome"]["stopped"] == "needs_decision"
     assert _calls(p.conn, run_id) == {"claude_lead.implement": cap + 1}
 
 
@@ -255,6 +258,7 @@ def test_checks_the_lead_cannot_fix_stop_without_looping(tmp_path):
     cfg.write_text(text[:start] + 'command = ["/nonexistent/tool"]' + text[text.index("\n", start):])
     out = drive.drive(p.root, p.conn, run_id)
     assert out["outcome"]["stopped"] == "review_not_started" and out["outcome"]["reason"] == "checks_not_passed"
+    assert out["outcome"]["parked"] == "checks_environment_error"     # never a code fix: a person is asked
     assert _calls(p.conn, run_id) == {"claude_lead.implement": 1}
 
 
@@ -368,3 +372,15 @@ def test_drive_relays_the_review_workers_notes(tmp_path, capsys):  # a trust pro
     log.write_text(log.read_text() + '{"ok": true}\n')
     assert drive._relay(log, told) == 1 and capsys.readouterr().err == ""  # each note once
     assert drive._relay(tmp_path / "missing.log", 0) == 0
+
+
+def test_a_restarted_drive_neither_repeats_nor_drops_review_notes(tmp_path, capsys):
+    from maestro import drive
+    log = tmp_path / "worker.log"
+    log.write_text("[maestro] note one\n")
+    drive._relay(log, None)
+    assert capsys.readouterr().err == "[maestro] note one\n"
+    # drive restarts: its in-memory count is gone
+    assert drive._relay(log, None) == 1 and capsys.readouterr().err == ""
+    log.write_text(log.read_text() + "[maestro] note two\n")
+    assert drive._relay(log, None) == 2 and capsys.readouterr().err == "[maestro] note two\n"

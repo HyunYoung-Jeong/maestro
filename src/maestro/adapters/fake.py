@@ -7,6 +7,8 @@ Scenario: {(role, n): step, role: step} where n is the 1-based call number for t
     {"failure": "<kind>"}           any of base.FAILURES
     {"delay": seconds}              sleeps; >= budget.timeout_s yields "timeout"
     {"write": {"rel/path": "text"}} implement: files written into the worktree
+    {"if_prompt": [{"contains": [..], "write": {..}}]}  implement: extra writes of the first rule
+                                    whose every needle is in the prompt (a model following its input)
     {"classification": {...}}       classify (question routing): the payload
     {"output": {...}}               any specialist call (structured): the payload
 Missing step -> review returns {"findings": []}, implement writes nothing, structured returns its default.
@@ -107,9 +109,18 @@ class FakeAdapter:
                   attempt_id: str | None = None) -> InvocationResult:
         res, step = self._step("implement", role_cfg, job_id, budget, attempt_id, worktree)
         res.session_id = session or f"fake-session-{job_id}"
+        if out_dir is not None:  # what the model boundary received, for tests that check the lead's input
+            d = Path(out_dir) / (attempt_id or job_id)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "prompt.txt").write_text(prompt, encoding="utf-8")
         if res.failure:
             return res
-        for rel, text in (step.get("write") or {}).items():
+        writes = dict(step.get("write") or {})
+        for rule in step.get("if_prompt") or ():  # a model that follows its input: first matching rule wins
+            if all(needle in prompt for needle in rule["contains"]):
+                writes.update(rule.get("write") or {})
+                break
+        for rel, text in writes.items():
             path = _inside(Path(worktree), rel)
             if path is None:  # nothing outside the worktree is ever touched
                 return res.fail("adapter_error", f"fake write {rel!r} leaves the worktree")

@@ -58,6 +58,28 @@
     },
     "constraints": {"type": "array", "items": {"type": "string"}},
     "delegated_decisions": {"type": "array", "items": {"type": "string"}},
-    "open_questions": {"type": "array"}
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {"type": "string", "minLength": 1},
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "text", "required"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^OQ-[1-9][0-9]*$"},
+              "text": {"type": "string", "minLength": 1},
+              "required": {"type": "boolean"},
+              "task_ids": {"type": "array", "items": {"type": "string", "pattern": "^T-[1-9][0-9]*$"}},
+              "criteria": {"type": "array", "items": {"type": "string"}},
+              "options": {"type": "array", "items": {
+                "type": "object", "additionalProperties": false, "required": ["label"],
+                "properties": {"label": {"type": "string", "minLength": 1}}}}
+            }
+          }
+        ]
+      }
+    }
   }
 }

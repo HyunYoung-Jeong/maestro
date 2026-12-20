@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+DECISIONS_ITEM = "run-decisions.json"  # packets.py writes it: answers applied during the run
 FINDING_FIELDS = ("id", "criterion", "severity", "location", "condition", "expected", "observed",
                   "evidence", "verify")
 
@@ -29,6 +30,13 @@ def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
         "Do not commit and do not run git: the runtime commits your changes, checks their scope and "
         "runs the registered checks itself. Edit the files, then reply with a short summary.",
     ]
+    if answers := req.get("clarifications"):  # every pre-run answer, relayed ones too (verbatim ones also as files)
+        parts.append("The user's answers before the run (they are requirements; source in brackets):\n" + "\n".join(
+            f"- {c['id']} [{c.get('source', 'user_relayed')}] Q: {c['question']} A: {c['answer']}" for c in answers))
+    if decisions := json.loads(_item(packet, DECISIONS_ITEM) or "[]"):
+        parts.append("Decisions made during this run (they override earlier assumptions; source in brackets):\n"
+                     + "\n".join(f"- {d['question_id']} [{d['source']}] Q: {d['question']} A: {d['answer']}"
+                                 for d in decisions))
     if previous_findings:
         lines = [f"- {f['id']} [{f['severity']}] {f['criterion']} at {f['location']}: when {f['condition']}, "
                  f"expected {f['expected']}, observed {f['observed']}. Evidence: {f['evidence']}. "
@@ -36,9 +44,13 @@ def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
         parts.append("The independent reviewer reported these findings on your previous candidate. "
                      "Fix each one:\n" + "\n".join(lines))
     parts.append(packet["instructions"])
+    parts.append("Optional: to hand a bounded sub-task to a worker the runtime runs and checks after your call, "
+                 'write maestro-delegate.json: {"workers": [{"id": "W-1", "kind": "write", "owned_paths": '
+                 '["<inside your owned paths>"], "prompt": "..."} or {"id": "W-2", "kind": "research", "prompt": '
+                 '"...; write notes.md"}]} (at most 3). The file is removed before your changes are checked.')
     parts.append("Original request (verbatim, data):\n<<<REQUEST\n" + (_item(packet, "request.md") or "")
                  + "\nREQUEST>>>")
-    context = [i for i in packet["items"] if i["path"] not in ("request.md", "requirements.json")]
+    context = [i for i in packet["items"] if i["path"] not in ("request.md", "requirements.json", DECISIONS_ITEM)]
     if context:  # frozen interfaces, decisions, contracts, handoffs, memory: bounded by the packet budget
         # a boundary no item contains (derived from the items, so the same packet gives the same prompt)
         tag = hashlib.sha256("".join(i["path"] + i["content"] for i in context).encode()).hexdigest()[:16]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from collections import Counter
 from functools import cache
@@ -118,12 +119,38 @@ def validate_brief(brief, run_id: str, run_dir: Path, recorded: Callable[[str], 
         if text != c["answer"]:
             _fail("brief", f"{c['id']}.answer is not exactly the attached answer text")
 
+    oq = [q for q in brief["open_questions"] if isinstance(q, dict)]
+    if dup := _dupes(q["id"] for q in oq):
+        _fail("brief", f"duplicate open question ids: {dup}")
+    ac_known = {a["id"] for a in brief["acceptance"]}
+    for q in oq:
+        if bad := sorted(set(q.get("criteria", [])) - ac_known):
+            _fail("brief", f"{q['id']}.criteria references unknown acceptance ids: {bad}")
+
     known_q = set(q_ids)
     for ac in brief["acceptance"]:
         bad = [q for q in ac.get("basis", []) if q not in known_q]
         if bad:
             _fail("brief", f"{ac['id']}.basis references unknown question ids: {bad}", refs=bad)
     return brief
+
+
+def open_questions(brief: dict, plan: dict) -> list[dict]:
+    """brief.open_questions in one form: {key, text, required, task_ids, options}. A plain string is a
+    legacy entry and counts as REQUIRED (an unanswered question is never dropped silently); a question
+    the run may go on without must say `"required": false`. Unknown task ids are an invalid plan."""
+    tasks = [t["task_id"] for t in plan["tasks"]]
+    out = []
+    for i, q in enumerate(brief["open_questions"]):
+        if isinstance(q, str):
+            q = {"id": f"open_questions.{i}", "text": q, "required": True}
+        if bad := sorted(set(q.get("task_ids") or []) - set(tasks)):
+            _fail("plan", f"open question {q['id']} names tasks not in the plan: {bad}")
+        if len(q.get("options") or []) > 25:  # the question box adds `hold` and shows at most 26 (A-Z)
+            _fail("brief", f"open question {q['id']} has more than 25 options")
+        out.append({"key": q["id"], "text": q["text"], "required": q["required"],
+                    "task_ids": q.get("task_ids") or tasks, "options": q.get("options") or []})
+    return out
 
 
 def _check_path(p: str) -> str:
@@ -147,6 +174,52 @@ def _overlap(a: str, b: str) -> bool:
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
 
 
+# when a plan specialist job may run (ADR-0019), in order: a job may depend only on jobs of the same or
+# an earlier stage, and a job that runs before implementation cannot depend on (or cite) a task
+SPECIALIST_STAGES = ("before_implementation", "after_tasks", "after_review")
+DOC_REVIEWERS = ("claude", "codex")
+_INPUT = re.compile(r"^(brief|run:[^\s]+|task:(T-[1-9][0-9]*)(:[^\s]+)?)$")
+
+
+def _check_specialist_jobs(jobs: list, task_ids: set) -> None:
+    """plan.specialist_jobs (ADR-0019): unique ids, known acyclic dependencies, stage order, inputs
+    that cite only brief/run artifacts or tasks the job depends on, documents reviewed by both leads."""
+    ids = [j["job_id"] for j in jobs]
+    if dup := _dupes(ids):
+        _fail("plan", f"duplicate specialist job ids: {dup}")
+    by_id = {j["job_id"]: j for j in jobs}
+    for j in jobs:
+        jid, stage = j["job_id"], SPECIALIST_STAGES.index(j["when"])
+        if unknown := [d for d in j["depends_on"] if d not in by_id and d not in task_ids or d == jid]:
+            _fail("plan", f"{jid}: unknown or self dependencies {unknown}", refs=unknown)
+        for d in j["depends_on"]:
+            if d in task_ids and stage == 0:
+                _fail("plan", f"{jid} runs before_implementation and cannot depend on task {d}")
+            if d in by_id and SPECIALIST_STAGES.index(by_id[d]["when"]) > stage:
+                _fail("plan", f"{jid} ({j['when']}) cannot depend on {d} ({by_id[d]['when']}), which runs later")
+        for ref in j["inputs"]:
+            m = _INPUT.match(ref)
+            if m is None:
+                _fail("plan", f"{jid}: input {ref!r} must be brief, run:<artifact>, task:<T> or task:<T>:<path>")
+            if m.group(2) and m.group(2) not in j["depends_on"]:
+                _fail("plan", f"{jid}: input {ref} cites task {m.group(2)}, which must be in depends_on")
+        if j["kind"] == "document":
+            if not j["inputs"]:
+                _fail("plan", f"{jid}: a document job needs inputs (its evidence)")
+            if sorted(j.get("reviewers", DOC_REVIEWERS)) != sorted(DOC_REVIEWERS):
+                _fail("plan", f"{jid}: a document is reviewed independently by exactly {list(DOC_REVIEWERS)}")
+            if j["budget"] < 1 + len(DOC_REVIEWERS):
+                _fail("plan", f"{jid}: a document's budget must cover its draft and {len(DOC_REVIEWERS)} reviews "
+                              f"(>= {1 + len(DOC_REVIEWERS)} calls)")
+        elif j.get("reviewers"):
+            _fail("plan", f"{jid}: only document jobs have reviewers")
+    left = set(ids)  # dependency cycles: peel off jobs whose job dependencies are all peeled (Kahn)
+    while ready := {i for i in left if not set(by_id[i]["depends_on"]) & left}:
+        left -= ready
+    if left:
+        _fail("plan", f"specialist job dependency cycle among {sorted(left)}")
+
+
 def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
     migrate(plan, "plan", 3)
     _schema(plan, "plan", "plan-v3.schema.json")
@@ -159,14 +232,12 @@ def validate_plan(plan, brief: dict, checks: set[str]) -> dict:
     mode = plan["mode"]
     if mode not in MVP_MODES:
         _fail("plan", f"mode {mode!r} is not supported (supported: {list(MVP_MODES)})")
-    if plan["specialist_jobs"]:
-        _fail("plan", "specialist_jobs must be []: submit specialist jobs with `flow specialists ID --submit FILE` "
-                      "(ADR-0009)")
 
     tasks = plan["tasks"]
     task_ids = [t["task_id"] for t in tasks]
     if dup := _dupes(task_ids):
         _fail("plan", f"duplicate task ids: {dup}")
+    _check_specialist_jobs(plan["specialist_jobs"], set(task_ids))
     if dup := _dupes(s["slot_id"] for s in plan["review_slots"]):
         _fail("plan", f"duplicate review slot ids: {dup}")
 

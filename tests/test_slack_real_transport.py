@@ -110,6 +110,7 @@ class FakeSocket:
 
 def run_serve(repo, conn, web, sock, **kw):
     lines = []
+    kw.setdefault("pilot", False)  # the autopilot (it starts drives) is tested in test_acceptance_hitl.py
     assert serve(repo.root, conn, web, sock, SocketModeResponse, once=True, emit=lambda **kv: lines.append(kv),
                  **kw) == 0
     assert sock.closed
@@ -263,7 +264,8 @@ def test_reply_in_thread_applies_and_is_acked_after_persisting(asked_real, repo)
     assert env_id == "env-Ev7" and json.loads(inbox_then[0])["event_id"] == "Ev7"   # persisted before the ACK
     assert questions._q(conn, run_id, qid)["state"] == "answered" and len(resumed_events(conn, run_id)) == 1
     assert any(l.get("outcomes") == ["applied"] for l in lines)
-    assert [p["thread_ts"] for p in web.posted if p.get("thread_ts")][-2:] == [parent, parent]  # ack + resumed
+    assert [p["thread_ts"] for p in web.posted if p.get("thread_ts")][-1:] == [parent]  # ack; resumed comes from the drive
+    assert not any(p["text"].startswith("작업 재개") for p in web.posted)
 
 
 def test_button_click_from_a_real_payload_applies_once(asked_real, repo):

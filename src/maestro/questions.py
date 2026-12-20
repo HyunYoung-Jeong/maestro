@@ -172,6 +172,8 @@ def _check_options(options) -> None:
         if not isinstance(effect, dict):
             raise bad(f"option {o['id']}: effect must be a mapping")
         for k, v in effect.items():
+            if k == "findings" and v in ("uphold", "dismiss") or k == "fix_task" and isinstance(v, str) and v:
+                continue  # runtime-built rulings (checkpoint questions), never from a model's option
             if k not in ("extra_review_rounds", "extra_real_calls") or isinstance(v, bool) or not isinstance(v, int) \
                     or v < 0:
                 raise bad(f"option {o['id']}: effect {k!r} is not allowed")
@@ -186,6 +188,11 @@ OPTION_TEMPLATES = {
     "extra_review_round": {"label": "이번 run만 리뷰 1회 추가", "aliases": ["이번 run만 한 번 더", "이번만 한 번 더 해"],
                            "effect": {"extra_review_rounds": 1}},
     "hold": {"label": "이 작업 보류", "aliases": ["보류"], "hold": True},
+    "extra_real_calls": {"label": "이번 run만 실제 호출 3회 추가", "aliases": ["호출 추가"],
+                         "effect": {"extra_real_calls": 3}},
+    "retry": {"label": "다시 시도", "aliases": ["다시 해", "재시도"]},
+    "uphold_findings": {"label": "지적대로 수정", "aliases": ["수정해"], "effect": {"findings": "uphold"}},
+    "dismiss_findings": {"label": "지적 기각", "aliases": ["기각"], "effect": {"findings": "dismiss"}},
 }
 
 
@@ -445,8 +452,12 @@ def _next_n(conn, root: Path, run) -> int:
     return max(used, default=0) + 1
 
 
-def ask(root: Path, conn, run_id: str, doc) -> dict:
+def ask(root: Path, conn, run_id: str, doc, runtime_options: list[dict] | None = None) -> dict:
+    """`runtime_options`: options the runtime itself built (ids, effects); never from a model or a file."""
     doc = _validate_ask(doc)
+    if runtime_options is not None:
+        _check_options(runtime_options)
+        doc["options"] = runtime_options
     task_id = doc.get("task_id") or doc["blocked_tasks"][0]["task_id"]
     blocks = [{"task_id": b["task_id"], "resume_point": b.get("resume_point")} for b in doc["blocked_tasks"]]
     with store.tx(conn):  # every check sees the state this write commits against
@@ -497,7 +508,13 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
             store.append_event(conn, run_id, "question_registered",
                                {"question_id": qid, "asker": doc["asker"], "owner_lead": owner,
                                 "tasks": [b["task_id"] for b in blocks]})
-    if not merged:
+    if not merged and doc.get("checkpoint") and doc["asker"] == "runtime":  # ensure_checkpoint: a person answers
+        with store.tx(conn):
+            conn.execute("UPDATE questions SET route='human', route_detail='checkpoint', updated_at=? WHERE run_id=? AND"
+                         " question_id=?", (store.now(), run_id, qid))
+            store.append_event(conn, run_id, "decision_requested", {"question_id": qid, "route": "human",
+                                                                    "checkpoint": True})
+    elif not merged:
         try:
             _classify(root, conn, run_id, qid)
         except Exception as e:  # noqa: BLE001  the question stays unclassified and parks like any other
@@ -507,6 +524,93 @@ def ask(root: Path, conn, run_id: str, doc) -> dict:
         park_if_idle(root, conn, run_id)
     return {"run_id": run_id, "merged": merged, **view(_q(conn, run_id, qid)),
             "run_state": store.get_run(conn, run_id)["state"]}
+
+
+def register_open_questions(root: Path, conn, run_id: str, open_qs: list[dict]) -> list[dict]:
+    """After a submit: every REQUIRED brief.open_questions entry becomes a runtime question blocking its
+    tasks (so they cannot run or complete unanswered); optional ones are recorded for reference only.
+    An entry answered already under the same brief version is not asked again (a plan-only change)."""
+    run = store.get_run(conn, run_id)
+    out = []
+    for oq in open_qs:
+        issue = f"brief open question {oq['key']}"
+        if not oq["required"]:
+            with store.tx(conn):
+                store.append_event(conn, run_id, "open_question_noted", {"key": oq["key"], "required": False})
+            out.append({"key": oq["key"], "required": False, "question_id": None})
+            continue
+        prior = conn.execute("SELECT question_id, state FROM questions WHERE run_id=? AND issue=? AND brief_version=?"
+                             " AND state IN ('answered','open') ORDER BY n DESC LIMIT 1",
+                             (run_id, issue, run["brief_version"])).fetchone()
+        if prior is not None:  # answered, or already asked (a retry after a crash, a drive start): never twice
+            out.append({"key": oq["key"], "required": True, "question_id": prior[0],
+                        "answered": prior[1] == "answered", "state": prior[1]})
+            continue
+        q = ask(root, conn, run_id, {"asker": "brief", "issue": issue, "text": oq["text"],
+                                     "blocked_tasks": [{"task_id": t, "resume_point": "before_implementation"}
+                                                       for t in oq["task_ids"]],
+                                     "task_id": oq["task_ids"][0],
+                                     "options": [{"label": o["label"]} for o in oq["options"]]})
+        out.append({"key": oq["key"], "required": True, "question_id": q["question_id"], "state": q["state"]})
+    return out
+
+
+CHECKPOINT_OPTIONS = {  # park reason -> option templates that resolve it (hold always last)
+    "review_budget_exhausted": ["extra_review_round"],
+    "checks_fix_budget_exhausted": ["extra_review_round"],
+    "real_call_cap": ["extra_real_calls"],
+    "needs_user": ["uphold_findings", "dismiss_findings"],
+}
+REASON_TEXT = {
+    "review_budget_exhausted": "리뷰 예산을 모두 썼는데 해결되지 않은 지적이 남았습니다",
+    "checks_fix_budget_exhausted": "등록된 검사가 계속 실패했고 수정 호출 한도를 모두 썼습니다",
+    "checks_environment_error": "검사를 실행할 수 없습니다(도구 없음 등 환경 문제). 환경을 고친 뒤 다시 시도할 수 있습니다",
+    "real_call_cap": "이 run의 실제 모델 호출 한도에 도달했습니다",
+    "needs_user": "리뷰 지적 중 사람의 판단이 필요한 항목이 있습니다",
+    "lead_no_changes": "리드 호출이 아무 파일도 바꾸지 않았습니다",
+    "packet_blocked": "컨텍스트 패킷이 막혔습니다(필수 자료 누락 또는 비밀 정보)",
+    "integration_checks_failed": "각 작업의 검사는 통과했지만 통합 검사가 실패했습니다. 어느 작업이 고칠지 정해 주세요",
+}
+
+
+def ensure_checkpoint(root: Path, conn, run_id: str) -> dict | None:
+    """A run parked in needs_decision for a reason other than open questions gets ONE answerable question
+    linked to that park (checkpoint), with options that resolve it, so a person can answer from Slack.
+    Returns the question view, or None (not parked, parked on questions, or already asked)."""
+    run = store.get_run(conn, run_id)
+    if run["state"] != "needs_decision" or run["plan_version"] is None:
+        return None
+    park = conn.execute("SELECT seq, payload FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq DESC"
+                        " LIMIT 1", (run_id,)).fetchone()
+    info = json.loads(park["payload"]) if park else {}
+    if park is None or info.get("reason") == "open_questions" or conn.execute(
+            "SELECT 1 FROM questions WHERE run_id=? AND park_seq=?", (run_id, park["seq"])).fetchone():
+        return None
+    reason = info.get("reason") or "unknown"
+    plan = reviews.plan_of(conn, root, run)
+    tasks = [t["task_id"] for t in plan["tasks"]]
+    runtime = None
+    if reason == "integration_checks_failed":
+        runtime = [{"id": chr(ord("A") + i), "label": f"{t['task_id']} ({t['owner']}) 이 수정",
+                    "effect": {"fix_task": t["task_id"]}} for i, t in enumerate(plan["tasks"])]
+        runtime.append({"id": chr(ord("A") + len(runtime)), **OPTION_TEMPLATES["hold"], "template": "hold"})
+        options = []
+    else:
+        options = [{"template": t} for t in CHECKPOINT_OPTIONS.get(reason, ["retry"]) + ["hold"]]
+    detail = []
+    for f in info.get("findings") or []:
+        detail.append(f"- {f.get('scope_id', '')} {f.get('id')} [{f.get('severity')}] {f.get('location', '')}")
+    for c in info.get("checks") or []:
+        if c.get("status") != "passed":
+            detail.append(f"- 검사 {c.get('check')}: {c.get('status')} ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})")
+    if info.get("statuses"):
+        detail.append(f"- 응답 상태: {', '.join(info['statuses'])}")
+    text = (f"[{run_id}] {REASON_TEXT.get(reason, reason)}." + ("\n" + "\n".join(detail[:12]) if detail else "")
+            + "\n선택지 중 하나를 골라 주세요.")
+    return ask(root, conn, run_id, {"asker": "runtime", "issue": f"checkpoint {reason} @{park['seq']}", "text": text,
+                                    "checkpoint": True, "task_id": tasks[0], "options": options,
+                                    "blocked_tasks": [{"task_id": t, "resume_point": f"checkpoint:{reason}"} for t in tasks]},
+               runtime_options=runtime)
 
 
 # --- classification -------------------------------------------------------------------------------
@@ -637,6 +741,8 @@ def _record_decision(root, conn, run_id, q, source: str, option: dict | None, an
                        {"question_id": q["question_id"], "decision_id": decision_id, "source": source,
                         "choice": option and option["id"], "path": rel, "park_seq": q["park_seq"]})
     _add_resumes(conn, run_id, q["question_id"], decision_id, json.loads(q["blocks"]))
+    from . import autopilot  # late: the follow-up is owed in the same transaction as the decision
+    autopilot.schedule(conn, run_id, decision_id, f"question {q['question_id']} answered ({source})", q["question_id"])
     return {"decision_id": decision_id, "path": rel, "resolution_source": source,
             "choice": option and option["id"]}
 

@@ -1,6 +1,7 @@
 """`.maestro/runs/<run>/metrics.json`: orchestration metrics of one run, derived only from the state DB
 and the run's recorded artifacts. Written when a run ends (`done`, `cancelled`) or is left in
-`needs_decision`; `flow metrics ID` regenerates it. Same DB -> same bytes (no generation timestamp).
+`needs_decision`, together with result.md (result_report); `flow metrics ID` regenerates both.
+Same DB -> same bytes (no generation timestamp).
 
 Every metric is {"value": ..., ...}; a value that the recorded data cannot support is null with a
 `reason`. Nothing is estimated. Times come from event timestamps (one-second resolution).
@@ -186,7 +187,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
         for r in (responses.get(j["job_id"]) or {}).get("responses", []):
             answered[r["status"]] += 1
             policy += r.get("note") == drive.NOTE
-            if r["status"] == "fixed":
+            if r["status"] in ("accepted", "fixed"):  # accepted: the author will fix it
                 f = next((f for f in fs if f["id"] == r["finding_id"]), None)
                 if f:
                     fixed.append((j["plan_version"], j["scope_id"], j["round"], j["candidate_id"], f))
@@ -204,7 +205,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
         "answers": _m(sum(answered.values()), by_status=dict(answered), by_drive_policy=policy),
         "findings_confirmed_by_fix": _m(
             confirmed, fixed_answers=len(fixed), not_rereviewed=unverifiable, rereview_incomplete=incomplete,
-            basis="answered fixed, and the next completed review of the same scope on a newer candidate did not "
+            basis="answered accepted or fixed, and the next completed review of the same scope on a newer candidate did not "
                   "report the same criterion at the same location (heuristic, not a human label)"),
         "known_defect_recall": _m(None, "no known-defect list is recorded for this run"),
         "false_positives": _m(None, "no ground-truth labels; disputed answers are not confirmed false positives",
@@ -406,13 +407,38 @@ def path(root: Path, run_id: str) -> Path:
     return reviews._run_dir(root, run_id) / "metrics.json"
 
 
+def result_path(root: Path, run_id: str) -> Path:
+    return reviews._run_dir(root, run_id) / "result.md"
+
+
+def _snapshot(root: Path, conn, run_id: str) -> tuple[dict, bytes | None, Exception | None]:
+    """metrics doc and result.md bytes from one read transaction; a result.md render error is returned,
+    so metrics.json is still written."""
+    from . import result_report  # late: it imports specialists, which imports this package's modules
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        doc = _compute(root, conn, run_id)
+        try:
+            md = result_report.render(root, conn, run_id, doc, _invocations(conn, run_id)).encode("utf-8")
+            return doc, md, None
+        except Exception as e:  # noqa: BLE001 - re-raised by write() after metrics.json is safe
+            return doc, None, e
+    finally:
+        if own:
+            conn.execute("ROLLBACK")  # read-only
+
+
 def write(root: Path, conn, run_id: str) -> Path:
-    """Regenerate metrics.json from the DB (idempotent: unchanged data rewrites the same bytes). Atomic
-    (tmp + os.replace) under a lock file; a document from an older snapshot (lower last_event_seq, or
-    fewer invocation rows or finished rows) never replaces a newer one; equal keys with different
-    invocation data are rewritten (the latest data wins)."""
-    out = path(root, run_id)
-    doc = compute(root, conn, run_id)
+    """Regenerate metrics.json and result.md from the DB (idempotent: unchanged data rewrites the same
+    bytes; a missing file is recreated; no model call). Both are atomic (tmp + os.replace) under a lock
+    file; a document from an older snapshot (lower last_event_seq, or fewer invocation rows or finished
+    rows) never replaces a newer one; equal keys with different invocation data are rewritten (the latest
+    data wins). result.md is written after metrics.json, from the same snapshot; if rendering it fails,
+    metrics.json is still written and the error is raised (the next write recreates result.md)."""
+    out, res = path(root, run_id), result_path(root, run_id)
+    doc, md, err = _snapshot(root, conn, run_id)
     data = pretty_json(doc)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out.with_name(out.name + ".lock"), "a") as lock:
@@ -426,4 +452,9 @@ def write(root: Path, conn, run_id: str) -> Path:
             mine == theirs and old["invocation_fingerprint"]["sha256"] != doc["invocation_fingerprint"]["sha256"])
         if newer and (not out.is_file() or out.read_bytes() != data):  # a malformed document is replaced
             replace_file(out, data)
+        current = newer or mine == theirs  # same snapshot as the file on disk: recreate a missing result.md
+        if md is not None and current and (not res.is_file() or res.read_bytes() != md):
+            replace_file(res, md)
+    if err is not None:
+        raise err
     return out

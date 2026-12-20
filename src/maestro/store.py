@@ -175,10 +175,10 @@ def connect(state_dir: Path) -> sqlite3.Connection:
                            f"v{SCHEMA_VERSION}: recreate .maestro state (move it aside and start a new run)",
                            code="schema_outdated", found=v, expected=SCHEMA_VERSION)
     conn.executescript(SCHEMA)
-    from . import (decisions, integration, memory_bridge, questions, reporting, slack_bridge,  # late: they
-                   specialists)  # import this module
+    from . import (autopilot, decisions, integration, memory_bridge, questions, reporting, slack_bridge,  # late:
+                   specialists)  # they import this module
     conn.executescript(memory_bridge.SCHEMA + decisions.SCHEMA + questions.SCHEMA + slack_bridge.SCHEMA
-                       + reporting.SCHEMA + integration.SCHEMA + specialists.SCHEMA)
+                       + reporting.SCHEMA + integration.SCHEMA + specialists.SCHEMA + autopilot.SCHEMA)
     return conn
 
 

@@ -25,6 +25,7 @@ commits, validates findings and decides exactly as for headless calls).
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -157,34 +158,82 @@ def modal(screen: str) -> bool:
     return any(_lead(line).startswith(mark) for line in tail for mark in MODAL_MARKS)  # a footer starts its line
 
 
+_BOX = re.compile(r"^[\s\u2500-\u257f]+|[\s\u2500-\u257f]+$")  # spaces and box-drawing borders (Claude's input box)
+# A line that starts with one of these is content, not the footer under the input box: a prompt line
+# (the human's own text in the box) or an app's output or status line.
+CONTENT_MARKS = (">", "›", "❯", "•", "⏺", "●", "■", "✻", "⎿", "└")
+INPUT_TAIL = 5  # the input box (a narrow pane wraps it over lines) and the footer under it
+
+
+def _lines(screen: str) -> list[str]:
+    return [line for line in (_BOX.sub("", raw) for raw in screen.splitlines()) if line]
+
+
 def unsent(screen: str, marker: str) -> bool:
-    """The typed message still sits in the app's input box: its marker ends one of the last three lines
-    (the input box and the footer under it; a narrow pane wraps it) and the app shows no running turn,
-    menu or usage limit. A marker further up is history, and then the input box may hold the human's own
-    text: no key is sent."""
-    lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    tail = "".join(lines[-3:])
-    return marker in tail and "esc to interrupt" not in screen.lower() and not modal(screen) \
-        and limit_line(screen) is None
+    """The typed message provably still sits at the end of the app's input box: its marker ends a line
+    near the bottom (rejoined when a narrow pane wrapped it), nothing is typed after it, only footer
+    lines follow, and the app shows no running turn, menu or usage limit. A marker further up, or
+    followed by a prompt or output line, is history: the box may hold the human's own text."""
+    if "esc to interrupt" in screen.lower() or modal(screen) or limit_line(screen) is not None:
+        return False
+    tail = _lines(screen)[-INPUT_TAIL:]
+    for k in range(len(tail) - 1, -1, -1):
+        if "".join(tail[:k + 1]).endswith(marker):
+            return not any(line.startswith(CONTENT_MARKS) for line in tail[k + 1:])
+    return False
+
+
+def _draft_after(screen: str, marker: str) -> bool:
+    """Below the line the marker ends (near the bottom), a prompt line holds text."""
+    tail = _lines(screen)[-INPUT_TAIL:]
+    k = next((k for k in range(len(tail)) if marker in "".join(tail[:k + 1])), None)
+    return k is not None and any(re.match(r"[>›❯]\s*\S", line) for line in tail[k + 1:])
 
 
 SUBMIT_PAUSE_S = 0.5
 
 
-def _submit(sock, pane: str, message: str, marker: str, deadline: float, exited, tries: int = 2) -> None:
+def _submit(sock, pane: str, message: str, marker: str, deadline: float, exited, done, say, tries: int = 2) -> None:
     """Type the message, then Enter. The apps take keys that arrive together as a paste, where Enter is
-    a new line and not a submit (seen in codex-cli 0.177.4): pause first. While the message is still in
-    the input box (`unsent`), press Enter again, checking everything right before each key."""
+    a new line and not a submit (seen in codex-cli 0.177.4): pause first. Right before EVERY Enter (the
+    first one too) check: time left, the app still alive (`exited`), no end of THIS request's turn
+    (`done`), no menu (wait for the human, never answer it) or usage limit, and the message provably
+    still at the end of the input box (`unsent`). While it is, press Enter again, up to `tries` times.
+    When the screen cannot prove it, send no key and tell the human (`say`)."""
     terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
     time.sleep(SUBMIT_PAUSE_S)
-    terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
-    for _ in range(tries):
-        time.sleep(SUBMIT_PAUSE_S * 2)
-        if time.monotonic() >= deadline or exited():
-            return
-        if not unsent(terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False), marker):
+    told = False
+    for n in range(tries + 1):
+        while True:
+            if time.monotonic() >= deadline or exited() or done():
+                return
+            screen = terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False)
+            if not modal(screen):
+                break
+            if not told:
+                say("shows a menu: answer it there; the typed message waits (no key is sent to a menu)")
+                told = True
+            time.sleep(max(0.0, min(POLL_S, deadline - time.monotonic())))
+        if limit_line(screen) is not None:
+            return  # the turn's wait spots it and fails
+        if not unsent(screen, marker):
+            # sent; unless the text was never seen at the box's end, or no turn runs and a prompt line
+            # with text follows it (the human's draft? the message not taken?): who typed what is unclear
+            if n == 0 or ("esc to interrupt" not in screen.lower() and _draft_after(screen, marker)):
+                say(f"could not prove the message {marker} was submitted: no key was sent; "
+                    "if it still waits in the input box, press Enter there")
             return
         terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
+        time.sleep(SUBMIT_PAUSE_S * 2)
+
+
+def _finished(doc: dict, name: str, session: str, message: str) -> bool:
+    """`doc` (a signal line) is the end of the turn of `message`: Claude's Stop for its session; Codex's
+    turn whose input IS the message (its title turn quotes it inside its own prompt)."""
+    if name == "claude":
+        return doc.get("hook_event_name") == "Stop" and doc.get("session_id") == session
+    return doc.get("type") == "agent-turn-complete" and \
+        any(str(m).strip() == message for m in doc.get("input-messages") or [])
 
 
 def last_json(text: str):
@@ -301,6 +350,9 @@ class Interactive:
         if review and self.name == "claude" and not continue_only:  # a follow-up is typed in full  # in its (trusted) packet dir: no --add-dir, which Claude
             readable = Path(workdir) / f".maestro-{pfile.name}"  # Code 2.1.353 asks about for each new dir
             readable.write_text(prompt, "utf-8")
+            # not in the packet manifest (it is not reviewed content): its origin and hash go in the result
+            res.extra["prompt_copy"] = {"path": str(readable), "source": str(pfile),
+                                        "sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
         marker = f"[maestro:{res.attempt_id}:{n}]"
         # a follow-up into a running sandboxed app is typed in full: its profile allows only the files of its launch
         message = f"{' '.join(prompt.split())} {marker}" if continue_only else \
@@ -379,7 +431,10 @@ class Interactive:
                 return None
             start = len(lines)
             _submit(sock, pane, message, message.rsplit(" ", 1)[-1], t0 + timeout,  # the marker ends it
-                    lambda: any(d.get("maestro_exited") == state["launch"] for d in _signal_lines(signal)))
+                    lambda: not self._alive(state, studio, _signal_lines(signal)),
+                    lambda: any(_finished(d, self.name, state["session"], message)
+                                for d in _signal_lines(signal)[start:]),
+                    lambda m: self.say(f"[maestro] the {self.name} pane {m}"))
             res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
             res.extra["continued"] = True
         elif continue_only:
@@ -426,19 +481,17 @@ class Interactive:
                     res.fail("aborted", f"the {self.name} app exited before finishing the turn")
                     replace_file(state_file, b"{}")
                     return None
-                if (self.name == "claude" and doc.get("hook_event_name") == "Stop"
-                        and doc.get("session_id") == state["session"]):
+                if not _finished(doc, self.name, state["session"], message):
+                    continue
+                if self.name == "claude":
                     res.duration_s = round(time.monotonic() - t0, 3)
                     return doc.get("last_assistant_message") or ""
-                # the turn whose input IS our message: Codex's title turn quotes it inside its own prompt
-                if (self.name == "codex" and doc.get("type") == "agent-turn-complete"
-                        and any(str(m).strip() == message for m in doc.get("input-messages") or [])):
-                    if doc.get("thread-id") and doc["thread-id"] != state["session"]:
-                        state = {**state, "session": doc["thread-id"]}
-                        replace_file(state_file, json.dumps(state).encode())
-                    res.session_id = state["session"] or None
-                    res.duration_s = round(time.monotonic() - t0, 3)
-                    return doc.get("last-assistant-message") or ""
+                if doc.get("thread-id") and doc["thread-id"] != state["session"]:  # Codex
+                    state = {**state, "session": doc["thread-id"]}
+                    replace_file(state_file, json.dumps(state).encode())
+                res.session_id = state["session"] or None
+                res.duration_s = round(time.monotonic() - t0, 3)
+                return doc.get("last-assistant-message") or ""
             if time.monotonic() - t0 >= timeout:
                 res.duration_s = round(time.monotonic() - t0, 3)
                 res.fail("timeout", f"no finished turn from the {self.name} app after {timeout:.0f}s "
