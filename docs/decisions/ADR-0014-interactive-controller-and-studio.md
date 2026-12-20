@@ -104,3 +104,10 @@ asks for folder trust once per git repository, even inside an already trusted fo
   app: in mode C, T-1's fix round starts a fresh Claude session because Claude's review of T-2 ran in
   the claude pane meanwhile. Turns stay whole (pane lock) and the run finishes; only the continuity of
   the lead's conversation is lost. One pane per task would keep it, at the cost of a larger studio.
+
+## Amendment (2026-12-20): the real fix loop
+The first real interactive fix loop (codex-cli 0.177.4, Claude Code 2.1.353) found four things, all fixed:
+- **A typed message must be submitted, not pasted.** Codex takes text and an Enter that arrive together as a paste, where Enter is a new line: the round-2 message sat in its input box until the timeout. Maestro now pauses before Enter and presses it again while the message's marker is still on screen and the app shows no running turn (at most three times; it stops once the turn has ended).
+- **A Claude reviewer reads its prompt in its packet dir.** Claude Code 2.1.353 asks about every new `--add-dir` directory, and each review has a new attempt dir. The reviewer's prompt is now copied into its packet dir (its working dir), and the reviewer gets no `--add-dir`.
+- **Reviewer folder trust is asked once, for `maestro-studio/` itself.** Claude's prompt for a review folder trusts only that folder. Trusting the parent (`cd <temp>/maestro-studio && claude`) once covers every later review folder (seen in the real run). The trust hint now says so.
+- **Background review notes reach the human.** A review runs in a worker; its notes (a trust prompt, a menu) went only to its log. `drive` now relays the worker's `[maestro]` lines while it waits.
