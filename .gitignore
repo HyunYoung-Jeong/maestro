@@ -25,3 +25,6 @@ dist/
 # OS
 .DS_Store
 .claude/scheduled_tasks.lock
+
+# External review: local only, never tracked
+/docs/Maestro_v0.4.5_Review_KO.md
