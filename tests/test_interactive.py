@@ -28,13 +28,17 @@ def sock():
 
 @needs_tmux
 @needs_seatbelt
-@pytest.mark.parametrize("execution,lead", [("claude_lead", "claude"), ("codex_lead", "codex")])
+@pytest.mark.parametrize("execution,lead,tui", [("claude_lead", "claude", ""), ("codex_lead", "codex", ""),
+                                                ("codex_lead", "codex", "paste")])
 def test_interactive_lead_runs_in_its_pane_and_continues_the_session(tmp_path, capsys, stub_clis, sock,
-                                                                     execution, lead):
+                                                                     execution, lead, tui, monkeypatch):
+    # tui "paste": the app takes the typed text and its Enter as a paste and waits for another Enter
+    # (real codex-cli 0.177.4 did: the round-2 message sat in its input box until the timeout)
+    monkeypatch.setenv("STUB_TUI", tui)
     d = tmp_path / "d"
     rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", execution, "--dir", str(d)])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 0 and out["final_state"] == "done", out
+    assert rc == 0 and out["final_state"] == "done", json.dumps(out)[-1500:]
     assert [[f["id"] for f in r["findings"]] for r in out["rounds"]] == [["F-01"], []]
     studio = json.loads((d / ".maestro" / "studio.json").read_text())
     assert studio["socket"] == sock and set(studio["panes"]) == set(terminal.STUDIO_PANES)
@@ -220,7 +224,7 @@ def test_interactive_parallel_mode_shares_the_provider_panes(tmp_path, capsys, s
     d = tmp_path / "d"
     rc = main(["demo", "--real", "--interactive", "--socket", sock, "--execution", "parallel", "--dir", str(d)])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 0 and out["final_state"] == "done", out
+    assert rc == 0 and out["final_state"] == "done", json.dumps(out)[-1500:]
     with sqlite3.connect(d / ".maestro" / "state.sqlite3") as db:
         rows = [json.loads(r) for (r,) in db.execute("SELECT result FROM invocations ORDER BY id")]
     assert rows and all(r["failure"] is None and r["extra"]["controller"] == "interactive" for r in rows)

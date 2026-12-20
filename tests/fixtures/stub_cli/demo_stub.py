@@ -61,7 +61,17 @@ def tui():
     global prompt
     sid = args[args.index("--session-id") + 1] if "--session-id" in args else "thr-tui"
     import itertools
-    for message in itertools.chain([args[-1]], (line.strip() for line in sys.stdin)):  # lazily: one turn per line
+    typed = (line.strip() for line in sys.stdin)
+    if os.environ.get("STUB_TUI") == "paste":  # like the real app: an Enter right after typed text is a new line
+        def pasted(lines):
+            for line in lines:
+                if line:  # the text and its Enter: still in the input box until another Enter
+                    print(f"› {line}", flush=True)
+                    while next(lines, None) not in ("", None):
+                        pass
+                    yield line
+        typed = pasted(typed)
+    for message in itertools.chain([args[-1]], typed):  # lazily: one turn per line
         if not message:
             continue
         if os.environ.get("STUB_TUI") == "exit":

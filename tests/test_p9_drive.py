@@ -357,3 +357,14 @@ def test_only_a_clean_check_failure_is_the_leads_to_fix():
     assert not reviews._fixable([ran, {"check": None, "status": "failed", "reason": "tree_modified"}])
     assert not reviews._fixable([ran, {"check": "lint", "status": "not_run", "reason": "executable not found: x"}])
     assert not reviews._fixable([{"check": "unit", "status": "passed"}])
+
+
+def test_drive_relays_the_review_workers_notes(tmp_path, capsys):  # a trust prompt in a background review
+    from maestro import drive
+    log = tmp_path / "worker.log"
+    log.write_text("noise\n[maestro] the claude pane asks whether you trust its folder: answer it there\n")
+    told = drive._relay(log, 0)
+    assert told == 1 and "trust its folder" in capsys.readouterr().err
+    log.write_text(log.read_text() + '{"ok": true}\n')
+    assert drive._relay(log, told) == 1 and capsys.readouterr().err == ""  # each note once
+    assert drive._relay(tmp_path / "missing.log", 0) == 0

@@ -157,6 +157,32 @@ def modal(screen: str) -> bool:
     return any(_lead(line).startswith(mark) for line in tail for mark in MODAL_MARKS)  # a footer starts its line
 
 
+def unsent(screen: str, marker: str) -> bool:
+    """The typed message may still sit in the app's input box: its marker is on screen (a narrow pane
+    wraps it) and the app shows no running turn ("esc to interrupt", in both apps' busy line). A turn
+    that already ended also looks like this; the extra Enter then lands on an empty input box."""
+    text = "".join(line.strip() for line in screen.splitlines())
+    return marker in text and "esc to interrupt" not in screen.lower()
+
+
+SUBMIT_PAUSE_S = 0.5
+
+
+def _submit(sock, pane: str, message: str, marker: str, tries: int = 3, done=None) -> None:
+    """Type the message, then Enter. The apps take keys that arrive together as a paste, where Enter is
+    a new line and not a submit (seen in codex-cli 0.177.4): pause first, and press Enter again while
+    the message is still in the input box."""
+    terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
+    for _ in range(tries):
+        time.sleep(SUBMIT_PAUSE_S)
+        terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
+        time.sleep(SUBMIT_PAUSE_S * 2)
+        if not unsent(terminal.tmux(sock, "capture-pane", "-p", "-t", pane, check=False), marker):
+            return
+        if done is not None and done():  # the turn already ended: no more keys
+            return
+
+
 def last_json(text: str):
     """The JSON object a reviewer's last message ENDS with: the whole text, a closing ```json fence,
     or the shortest trailing {...} that parses. An earlier example in the reply is never taken.
@@ -243,8 +269,9 @@ class Interactive:
                    ["--permission-mode", "acceptEdits", "--tools", LEAD_TOOLS]
             return [exe, "--session-id", session, "--model", model, *flags, "--setting-sources", "project",
                     "--strict-mcp-config", "--disable-slash-commands", *mode,
-                    # a lead's later prompts are written to sibling attempt dirs of its task
-                    "--add-dir", str(attempt if review else attempt.parent),
+                    # a lead's later prompts are written to sibling attempt dirs of its task; a reviewer's
+                    # prompt is in its packet dir (its cwd)
+                    *([] if review else ["--add-dir", str(attempt.parent)]),
                     "--settings", settings, message]
         script = f"printf '%s\\n' \"$1\" >> {shlex.quote(str(signal))}"
         notify = json.dumps(["/bin/sh", "-c", script, "sh"])  # codex appends the event JSON as the last argument
@@ -266,10 +293,14 @@ class Interactive:
         n = len(list(attempt.glob(f"{PROMPT}*")))
         pfile = attempt / (PROMPT if n == 0 else f"{PROMPT}.{n}")
         pfile.write_text(prompt, "utf-8")
+        readable = pfile
+        if review and self.name == "claude":  # in its (trusted) packet dir: no --add-dir, which Claude
+            readable = Path(workdir) / f".maestro-{pfile.name}"  # Code 2.1.353 asks about for each new dir
+            readable.write_text(prompt, "utf-8")
         marker = f"[maestro:{res.attempt_id}:{n}]"
         # a follow-up into a running sandboxed app is typed in full: its profile allows only the files of its launch
         message = f"{' '.join(prompt.split())} {marker}" if continue_only else \
-            f"Read the file {pfile} and do exactly what it says. {marker}"
+            f"Read the file {readable} and do exactly what it says. {marker}"
         res.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         t0 = time.monotonic()  # the timeout covers waiting for the pane too
         try:
@@ -343,8 +374,8 @@ class Interactive:
                 res.fail("timeout", f"no time left to send the message after {timeout:.0f}s")
                 return None
             start = len(lines)
-            terminal.tmux(sock, "send-keys", "-t", pane, "-l", message)
-            terminal.tmux(sock, "send-keys", "-t", pane, "Enter")
+            _submit(sock, pane, message, message.rsplit(" ", 1)[-1],  # the [maestro:...] marker ends it
+                    done=lambda: len(_signal_lines(signal)) > start)
             res.argv = ["<send-keys>", f"<prompt: {pfile}>"]
             res.extra["continued"] = True
         elif continue_only:
@@ -420,7 +451,11 @@ class Interactive:
                     return None
                 low = screen.lower()
                 if not hinted and "trust" in low and any(w in low for w in ("folder", "project", "repository")):
-                    self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there")
+                    parent = Path(os.path.realpath(sb.system_tmp())) / sb.STUDIO_PARENT
+                    extra = (f". Each review has its own folder: to be asked only once, trust {parent} itself "
+                             f"(cd {parent} && {self.name}, then answer)") \
+                        if Path(os.path.realpath(workdir)).is_relative_to(parent) else ""
+                    self.say(f"[maestro] the {self.name} pane asks whether you trust its folder: answer it there{extra}")
                     hinted = True
             time.sleep(POLL_S)
 

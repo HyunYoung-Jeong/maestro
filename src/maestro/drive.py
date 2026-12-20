@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -50,6 +51,18 @@ def _event(conn, run_id: str, type_: str, payload: dict) -> None:
         store.append_event(conn, run_id, type_, payload)
 
 
+def _relay(log: Path, told: int) -> int:
+    """Pass on the review worker's `[maestro]` notes (an app asking for folder trust, a menu): the worker
+    runs in the background, so its own messages reach only its log. Returns the notes relayed so far."""
+    try:
+        notes = [line for line in log.read_text("utf-8", "replace").splitlines() if line.startswith("[maestro]")]
+    except OSError:
+        return told
+    for line in notes[told:]:
+        print(line, file=sys.stderr, flush=True)
+    return len(notes)
+
+
 def _wait_round(root: Path, conn, run_id: str) -> bool:
     """Wait for every unfinished job of the current round; False if none was unfinished."""
     jobs = reviews.round_jobs(conn, run_id, store.get_run(conn, run_id)["plan_version"])
@@ -60,8 +73,10 @@ def _wait_round(root: Path, conn, run_id: str) -> bool:
         spec = json.loads(byid[job_id]["spec"]) if byid[job_id]["spec"] else {}
         t = interactive.timeout_s(root) if reviews._interactive(spec) else reviews._budget(root).timeout_s
         deadline = time.monotonic() + 2 * t + 60  # an interactive review may first wait for its pane
+        log, told = reviews._job_dir(root, byid[job_id]) / "worker.log", 0
         try:
             while reviews.wait(root, conn, run_id, job_id)["state"] != "done":
+                told = _relay(log, told)
                 if time.monotonic() > deadline:
                     raise MaestroError(f"review job {job_id} did not finish", code="drive_timeout", job_id=job_id)
         except MaestroError as e:
