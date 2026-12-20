@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.5 — 2026-12-20
 
 Found by the first real interactive fix loop (ADR-0014 amendment).
 
