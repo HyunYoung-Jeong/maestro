@@ -335,7 +335,10 @@ class Bridge:
         if posted is None and msg.get("thread_ts") and self._unresolved():  # maybe a reply to a post not yet known
             return None
         if posted is None and self.voice:  # Neon answers anything said outside a decision's thread
-            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")})
+            parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
+                                       (msg.get("thread_ts"),)).fetchone() if msg.get("thread_ts") else None
+            run_id = parent["run_id"] if parent is not None and parent["run_id"] else neon_chat.pick_run(self.conn)
+            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")}, run_id)
         if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
             return self._status(key)
         if posted is None:
@@ -349,7 +352,8 @@ class Bridge:
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
-            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"]}, q)
+            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"]},
+                                  q["run_id"], q["question_id"])
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -726,7 +730,8 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             flushed = b.flush(between)
             received += sum(late)
             if neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
-                                                 " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone():
+                                                 " SELECT 1 FROM slack_turns WHERE state IN ('pending','working')"
+                                                 " LIMIT 1").fetchone():
                 neon.kick()  # Neon writes on its own thread; the next passes post what it finished
             for f in flushed["failed"]:
                 emit(status="failed", **f)
@@ -742,9 +747,12 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
         sm.close()
         if neon is not None:
             neon.close()  # finishes the item in hand (one Neon call at most), starts no other
-    neon_left = neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
-                                                  " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone()
-    left = once and bool(flushed["pending"] or flushed["deferred_s"] or neon_left)
+    if neon is not None:  # counted after the worker stopped: what it queued while stopping is still owed
+        flushed["pending"] = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"
+            " + (SELECT COUNT(*) FROM slack_voice WHERE state='pending')"
+            " + (SELECT COUNT(*) FROM slack_turns WHERE state IN ('pending','working'))").fetchone()[0]
+    left = once and bool(flushed["pending"] or flushed["deferred_s"])
     emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else
          "seconds" if end is not None and time.monotonic() >= end else "condition",
          pending=flushed["pending"], deferred_s=flushed["deferred_s"])

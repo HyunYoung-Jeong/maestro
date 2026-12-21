@@ -36,3 +36,16 @@ The Codex review (12 findings) led to these changes. Each has a regression test 
 - **Stopping (F11).** `serve` lets the Neon item in hand finish and starts no other. `--once` reports pending Neon work as left.
 - **Checks (F12).** The shortened-SHA exception applies only to hex prefixes (7+) of a 40+ character hex token. Ids glued to Korean text (`질문Q-1`) and hex ids without a digit (`r-abcdef…`) are caught.
 - **F01 (confidence alone) is kept by decision.** If Neon is confident, its reading is applied, and the defences above bound that. The live test now checks that the applied option is the one the person meant.
+
+## Amendment 2 (2026-12-21): after the Codex re-review
+The re-review found 4 of those fixes incomplete and 10 new issues. Each fix below has a regression test in `tests/test_neon_chat_rereview_fixes.py`; all fail on 314dca8 except the serve-responsiveness test, which only strengthens a test.
+- **The run is pinned when a message arrives (N03).** A reply under any message the bot sent for a run (report, Neon's reply ...) is about that run (N02). Otherwise the run is chosen when the message arrives: the only run with open decisions, else the newest active run. It is never recomputed, even after a restart.
+- **A worker claims a turn before it calls Neon (N04).** Two `serve` processes never read the same message. A claim whose worker died is taken over after 10 minutes.
+- **Order is receipt order, not clock time (F05, N05).** A turn records the last decision row when its message arrived. A decision or hold recorded after that makes it stale. A Slack event received after the message but not processed yet holds the decision back. Neon's checked reading is kept, and the turn is decided after that event, with no second call.
+- **Every Neon decision carries the option version the person saw (F03, F06, N01).** Options added while Neon reads make it stale.
+- **Neon's reply is sent only if the runtime applied, held or could act on what it says (N06).** When Neon is sure but the runtime cannot apply it, the person gets a fixed "not applied" message instead.
+- **A turn ends once (N07).** An error after the decision commits does not add a refusal.
+- **Stopping (F11).** No retry starts after stop, and `--once` counts what the worker left after it stopped.
+- **Checks (N08).** An id in Slack markup (`_Q-1_`, `*Q-1*`) is caught. A sign or leading point is part of a number (`-3` is not `3`).
+- **Tests (N09, N10).** The live test requires the applied answer to come from the thread reply, with those words on record, and the top-level message to decide nothing. A serve test delivers a Slack event during a Neon call and requires its ACK before the Neon call ends.
+

@@ -140,7 +140,8 @@ def test_an_unsure_reading_applies_nothing_and_neon_asks_back(repo):
     b.receive(thread_reply("E2", "Q-9은 그냥 진행해", ts))
     b.process(), neon_chat.work(repo.root, conn), b.flush()
     assert questions._q(conn, run_id, qid)["state"] == "open"
-    assert [m["text"] for m in b.t.messages[-2:]] == ["한 번 더 고칠지, 멈출지 중에 어느 쪽일까요?", "그 질문은 이미 없어요."]
+    assert [m["text"] for m in b.t.messages[-2:]] == ["한 번 더 고칠지, 멈출지 중에 어느 쪽일까요?", neon_chat.NOT_APPLIED]
+    # a confident reading of a question that is not open: the runtime says nothing was applied (N06)
     assert all(m["thread_ts"] == ts for m in b.t.messages[-2:])
     assert autopilot.status(conn, run_id) == []
 

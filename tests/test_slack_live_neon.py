@@ -83,7 +83,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     def done():
         top = conn.execute("SELECT COUNT(*) FROM slack_turns WHERE question_id IS NULL AND state='done'").fetchone()[0]
         busy = conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL SELECT 1 FROM slack_turns"
-                            " WHERE state='pending' UNION ALL SELECT 1 FROM slack_outbox WHERE state NOT IN"
+                            " WHERE state IN ('pending','working') UNION ALL SELECT 1 FROM slack_outbox WHERE state NOT IN"
                             " ('sent','cancelled','failed') LIMIT 1").fetchone()
         return questions._q(conn, run_id, qid)["state"] == "answered" and top >= 1 and not busy
 
@@ -100,7 +100,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     print("[answer]", ans["outcome"], ev.get("verbatim"), ev.get("interpreted_by", {}).get("intent"))
     assert ans["outcome"] == "applied"
     voiced = conn.execute("SELECT state, text, detail FROM slack_voice").fetchall()
-    turns = conn.execute("SELECT text, result FROM slack_turns ORDER BY created_at").fetchall()
+    turns = conn.execute("SELECT text, question_id, result FROM slack_turns ORDER BY created_at").fetchall()
     for v in voiced:
         print("[voice]", v["state"], (v["text"] or json.loads(v["detail"]))[:200] if v["text"] else json.loads(v["detail"]))
     for t in turns:
@@ -112,6 +112,10 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     assert all(r["adapter"] != "fake" for r in neon)
     assert "interpreted_by" in ev, ev                              # applied through Neon's reading
     assert ev["interpreted_by"]["intent"]["choice"] == "A", ev      # ...and the option the person meant
+    applied = [t for t in turns if json.loads(t["result"]).get("outcome") == "answer_applied"]
+    assert len(applied) == 1 and applied[0]["question_id"] == qid, [tuple(t) for t in turns]  # by the thread reply,
+    assert ev["verbatim"] == applied[0]["text"]                    # whose words are the ones on record
+    assert all(json.loads(t["result"]).get("outcome") == "chat" for t in turns if t["question_id"] is None)
     assert any(v["state"] == "done" for v in voiced)               # at least the question went out in Neon's words
     assert conn.execute("SELECT COUNT(*) FROM invocations WHERE role IN ('claude_lead','codex_lead','claude_reviewer',"
                         "'codex_reviewer')").fetchone()[0] == 0     # no lead or reviewer ever ran
