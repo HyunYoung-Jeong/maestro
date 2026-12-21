@@ -297,12 +297,12 @@ def _guard(run_id: str, job_id: str, limit: int, fallback: bool, method: str, sl
 
 
 def call(root: Path, conn, run, role: str, method: str, job_id: str, inputs: dict[str, str], schema: Path,
-         prompt: str, default: dict | None = None, timeout_s: float | None = None):
+         prompt: str, default: dict | None = None, timeout_s: float | None = None, stop=None):
     """One specialist call as `role` (from the frozen routing): the primary, then at most one
     approved fallback, within policy.max_attempts_per_job attempts for this `job_id` (counted from
     the invocation rows inside each reservation's transaction). Returns (result or None if nothing
     ran, attempts). Every refusal is in `attempts`; config is validated before any invocation is
-    reserved."""
+    reserved. `stop()` true: no fallback starts."""
     run_id = run["run_id"]
     routing = _routing(conn, root, run)
     spec = routing["roles"].get(role)
@@ -317,6 +317,9 @@ def call(root: Path, conn, run, role: str, method: str, job_id: str, inputs: dic
     for i, cfg in enumerate(tries):
         info = {"role": role, "model_ref": cfg["model_ref"], "effort": cfg["effort"]}
         fallback = None
+        if i and stop is not None and stop():
+            attempts.append({**info, "refused": "stopping", "detail": "the caller is stopping"})
+            break
         if i:
             approval = _approved(conn, routing, run_id, role, cfg)
             if approval is None:

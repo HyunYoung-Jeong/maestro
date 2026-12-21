@@ -748,11 +748,11 @@ def _record_decision(root, conn, run_id, q, source: str, option: dict | None, an
 
 
 def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, source: str, answer_key: str,
-                 evidence: dict, after_answer: int | None = None, within=None) -> dict:
+                 evidence: dict, superseded=None, within=None) -> dict:
     """The one apply path for terminal and Slack answers. `answer` is {"choice": id,
     "option_version"?: n} | {"hold": true} | {"answer": "text"} (delegate/free text).
-    `after_answer` (an answer read later, e.g. by Neon): the last `question_answers` id when the message
-    arrived; stale if the question was answered or held by a later row (commit order, not clock time).
+    `superseded(conn)` (an answer read later, e.g. by Neon): true when a newer instruction already decided
+    or held the question; checked inside the transaction, the answer is then stale.
     `within(conn, result)` runs in the same transaction: the caller's records commit with the decision, and
     raising there rolls the decision back."""
     if not isinstance(answer, dict) or not ({"choice", "hold", "answer"} & set(answer)):
@@ -764,9 +764,7 @@ def apply_answer(root: Path, conn, run_id: str, qid: str, answer: dict, *, sourc
             result = {**json.loads(prior[0]), "duplicate": True}
         else:
             run, q = store.get_run(conn, run_id), _q(conn, run_id, qid)
-            later = after_answer is not None and conn.execute(
-                "SELECT 1 FROM question_answers WHERE run_id=? AND question_id=? AND id>? AND outcome IN"
-                " ('applied','held')", (run_id, qid, after_answer)).fetchone()
+            later = superseded is not None and superseded(conn)
             result = {"run_id": run_id, "question_id": qid, "outcome": "stale",
                       "reason": "answered or held after this message"} if later else \
                 _apply(root, conn, run, q, answer, source)

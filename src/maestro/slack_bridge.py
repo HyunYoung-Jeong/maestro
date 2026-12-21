@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS slack_inbox (
   payload TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('received','done')),
   result TEXT,
+  context TEXT,                       -- with voice: what the message is read against, as of receipt
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS slack_outbox (
@@ -253,8 +254,10 @@ class Bridge:
             gate = None
         payload = {"type": event.get("type"), "stub": gate} if gate else _redact_obj(event)
         with store.tx(self.conn):
-            new = self.conn.execute("INSERT OR IGNORE INTO slack_inbox (dedup_key, payload, state, created_at)"
-                                    " VALUES (?,?, 'received', ?)", (key, json.dumps(payload), store.now())).rowcount
+            ctx = json.dumps(neon_chat.receipt(self.conn)) if self.voice and not gate else None
+            new = self.conn.execute("INSERT OR IGNORE INTO slack_inbox (dedup_key, payload, state, context,"
+                                    " created_at) VALUES (?,?, 'received', ?, ?)",
+                                    (key, json.dumps(payload), ctx, store.now())).rowcount
         return {"ack": True, "dedup_key": key, "duplicate": not new}
 
     def process(self) -> list[dict]:
@@ -281,12 +284,12 @@ class Bridge:
         return dict(row) if row else None
 
     def _unresolved(self, run_id: str | None = None, qid: str | None = None) -> bool:
-        """A question post whose outcome is not known yet (being posted, or unknown): Slack may have
-        published it, so a click or reply on it can arrive before we learn its ts."""
-        sql = "SELECT 1 FROM slack_outbox WHERE kind='question' AND state IN ('sending','unknown')"
+        """A post whose outcome is not known yet (being posted, or unknown): Slack may have published it, so a
+        click or reply on it can arrive before we learn its ts. With `run_id`: that question's posts."""
+        sql = "SELECT 1 FROM slack_outbox WHERE state IN ('sending','unknown')"
         args = ()
         if run_id is not None:
-            sql, args = sql + " AND run_id=? AND question_id=?", (run_id, qid)
+            sql, args = sql + " AND kind='question' AND run_id=? AND question_id=?", (run_id, qid)
         return self.conn.execute(sql + " LIMIT 1", args).fetchone() is not None
 
     def _gate(self, ev: dict) -> dict | None:
@@ -337,8 +340,8 @@ class Bridge:
         if posted is None and self.voice:  # Neon answers anything said outside a decision's thread
             parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
                                        (msg.get("thread_ts"),)).fetchone() if msg.get("thread_ts") else None
-            run_id = parent["run_id"] if parent is not None and parent["run_id"] else neon_chat.pick_run(self.conn)
-            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")}, run_id)
+            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")},
+                                  parent["run_id"] if parent is not None else None)
         if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
             return self._status(key)
         if posted is None:
@@ -347,13 +350,13 @@ class Bridge:
         evidence.update(ts=msg.get("ts"), verbatim=text)
         opts = json.loads(q["options"])
         if not opts and text.strip() and not text.rstrip().endswith("?"):  # a free-text question: the reply is the answer
-            return self._apply(q, {"answer": text.strip()}, key, evidence)
+            return self._apply(q, {"answer": text.strip(), "option_version": posted["option_version"]}, key, evidence)
         option = questions.match_option(opts, text)
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
             return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"]},
-                                  q["run_id"], q["question_id"])
+                                  q["run_id"], q["question_id"], posted["option_version"])
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -696,6 +699,7 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     session, last_tick = None, None
     flushed = {"pending": 0, "deferred_s": 0}
     neon = None
+    lock = _serve_lock(root)
     try:
         b = Bridge(root, conn, SlackTransport(web))
         neon = neon_chat.Worker(root) if b.voice else None
@@ -730,8 +734,7 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             flushed = b.flush(between)
             received += sum(late)
             if neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
-                                                 " SELECT 1 FROM slack_turns WHERE state IN ('pending','working')"
-                                                 " LIMIT 1").fetchone():
+                                                 " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone():
                 neon.kick()  # Neon writes on its own thread; the next passes post what it finished
             for f in flushed["failed"]:
                 emit(status="failed", **f)
@@ -747,16 +750,31 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
         sm.close()
         if neon is not None:
             neon.close()  # finishes the item in hand (one Neon call at most), starts no other
-    if neon is not None:  # counted after the worker stopped: what it queued while stopping is still owed
-        flushed["pending"] = conn.execute(
-            "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"
-            " + (SELECT COUNT(*) FROM slack_voice WHERE state='pending')"
-            " + (SELECT COUNT(*) FROM slack_turns WHERE state IN ('pending','working'))").fetchone()[0]
+        lock.close()
+    flushed["pending"] = conn.execute(  # counted after the worker stopped: anything still owed to the person
+        "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"
+        " + (SELECT COUNT(*) FROM slack_inbox WHERE state='received')"
+        " + (SELECT COUNT(*) FROM slack_voice WHERE state='pending')"
+        " + (SELECT COUNT(*) FROM slack_turns WHERE state='pending')").fetchone()[0]
     left = once and bool(flushed["pending"] or flushed["deferred_s"])
     emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else
          "seconds" if end is not None and time.monotonic() >= end else "condition",
          pending=flushed["pending"], deferred_s=flushed["deferred_s"])
     return 1 if left else 0
+
+
+def _serve_lock(root: Path):
+    """One `serve` per project (an OS lock, released when the process ends): two would answer the same
+    messages and post the same items."""
+    import fcntl
+    f = open(root / ".maestro" / "slack-serve.lock", "a")  # noqa: SIM115  held for the serve's life
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise MaestroError("another `maestro slack serve` is running for this project",
+                           code="slack_serve_running") from None
+    return f
 
 
 def _drain(inbox, sm, b: Bridge, response_cls, emit, wait: float) -> int:

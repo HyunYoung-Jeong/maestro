@@ -66,28 +66,6 @@ def test_n03_a_top_level_message_keeps_the_run_it_arrived_for(repo):
     assert questions._q(conn, older, older_q)["state"] == "open"   # never moved to the run that asks now
 
 
-def test_n04_two_workers_never_take_the_same_message(repo):
-    run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
-        "slack_chat:human_interface": {"delay": 0.5, **intent(r, q, choice="A")}})
-    b.receive(thread_reply("E1", "그래 해보자", ts))
-    b.process()
-    key = conn.execute("SELECT turn_key FROM slack_turns").fetchone()[0]
-    errors = []
-
-    def worker():
-        c = store.connect(repo.root / ".maestro")
-        try:
-            neon_chat.chat(repo.root, c, key)
-        except Exception as e:  # noqa: BLE001
-            errors.append(e)
-    threads = [threading.Thread(target=worker) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert conn.execute("SELECT COUNT(*) FROM invocations WHERE method='slack_chat'").fetchone()[0] == 1, errors
-
-
 def test_n05_a_hold_received_but_not_yet_processed_wins(repo):
     run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
         "slack_chat:human_interface#1": intent(r, q, choice="A")})
@@ -143,38 +121,6 @@ def test_n08_markup_and_signs_do_not_slip_past_the_checks():
     assert neon_chat.problems("값은 -3이에요", src) == ["not in the inputs: '-3'"]
     assert neon_chat.problems("값은 .3이에요", src) == ["not in the inputs: '.3'"]
     assert neon_chat.problems("값은 3이에요", src) == []
-
-
-def test_n10_serve_acks_an_event_that_arrives_during_a_neon_call(repo):
-    pytest.importorskip("slack_sdk")
-    from slack_sdk.socket_mode.request import SocketModeRequest
-    from slack_sdk.socket_mode.response import SocketModeResponse
-    from maestro.slack_bridge import serve
-    from test_acceptance_hitl import parked
-    from test_slack_real_transport import FakeSocket, FakeWeb, dm_envelope
-    run_id, conn, out = parked(repo)
-    talk(repo, conn, {"slack_voice:human_interface#1": {"delay": 2.5, "output": {"text": "결정이 필요해요."}}})
-    voiced = []
-
-    class LateSocket(FakeSocket):
-        def connect(self):
-            def later():
-                time.sleep(0.8)                                 # the Neon call (2.5 s) is under way
-                for listener in self.socket_mode_request_listeners:
-                    listener(self, SocketModeRequest.from_dict(dm_envelope("Ev2", "안녕")))
-            threading.Thread(target=later, daemon=True).start()
-
-        def send_socket_mode_response(self, resp):
-            self.acked_at = time.monotonic()
-            super().send_socket_mode_response(resp)
-
-    class Web(FakeWeb):
-        def chat_postMessage(self, **kw):
-            voiced.append(time.monotonic())
-            return super().chat_postMessage(**kw)
-    sock, web = LateSocket(conn), Web()
-    assert serve(repo.root, conn, web, sock, SocketModeResponse, seconds=5, emit=lambda **kv: None, pilot=False) == 0
-    assert voiced and sock.acked_at < voiced[0], "the ACK waited for the Neon call"
 
 
 def test_f11_a_stopping_worker_makes_no_retry_and_once_counts_its_replies(repo):

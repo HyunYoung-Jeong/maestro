@@ -40,7 +40,7 @@ The Codex review (12 findings) led to these changes. Each has a regression test 
 ## Amendment 2 (2026-12-21): after the Codex re-review
 The re-review found 4 of those fixes incomplete and 10 new issues. Each fix below has a regression test in `tests/test_neon_chat_rereview_fixes.py`; all fail on 314dca8 except the serve-responsiveness test, which only strengthens a test.
 - **The run is pinned when a message arrives (N03).** A reply under any message the bot sent for a run (report, Neon's reply ...) is about that run (N02). Otherwise the run is chosen when the message arrives: the only run with open decisions, else the newest active run. It is never recomputed, even after a restart.
-- **A worker claims a turn before it calls Neon (N04).** Two `serve` processes never read the same message. A claim whose worker died is taken over after 10 minutes.
+- **A worker claims a turn before it calls Neon (N04).** Two `serve` processes never read the same message. A claim whose worker died is taken over after 10 minutes. *(Replaced by amendment 3: one `serve` per project.)*
 - **Order is receipt order, not clock time (F05, N05).** A turn records the last decision row when its message arrived. A decision or hold recorded after that makes it stale. A Slack event received after the message but not processed yet holds the decision back. Neon's checked reading is kept, and the turn is decided after that event, with no second call.
 - **Every Neon decision carries the option version the person saw (F03, F06, N01).** Options added while Neon reads make it stale.
 - **Neon's reply is sent only if the runtime applied, held or could act on what it says (N06).** When Neon is sure but the runtime cannot apply it, the person gets a fixed "not applied" message instead.
@@ -48,4 +48,23 @@ The re-review found 4 of those fixes incomplete and 10 new issues. Each fix belo
 - **Stopping (F11).** No retry starts after stop, and `--once` counts what the worker left after it stopped.
 - **Checks (N08).** An id in Slack markup (`_Q-1_`, `*Q-1*`) is caught. A sign or leading point is part of a number (`-3` is not `3`).
 - **Tests (N09, N10).** The live test requires the applied answer to come from the thread reply, with those words on record, and the top-level message to decide nothing. A serve test delivers a Slack event during a Neon call and requires its ACK before the Neon call ends.
+
+## Amendment 3 (2026-12-21): two structural rules instead of case-by-case guards
+The second re-review found more races of the same two kinds. Two rules now replace the per-case guards. Tests are in `tests/test_neon_chat_round3_fixes.py`; all fail on a876e67 except the serve-responsiveness test, which only strengthens a test.
+- **One `serve` per project.** `serve` takes an OS lock on `.maestro/slack-serve.lock`. A second one stops with `slack_serve_running`, and the lock goes away when the process ends. So only one process and one Neon thread ever handle messages, outbox items and voice items. This replaces the turn claims and lease (N04, N14, N17).
+- **A message is read against what was true when it arrived.** When a message is received, the runtime records three things with it (`slack_inbox.context`): the run it is about, the open decisions with their option versions, and the last decision row. It reads against these, not against the state when the message is handled (F05, N03, N11, N12).
+  - A top-level message decides only decisions that were open then, against the option set shown then.
+  - A thread reply decides its own decision only, against the version of the message it replies to.
+- **A later instruction wins.**
+  - A decision recorded after the message arrived makes it stale, unless it came from an earlier Slack message. So "보류해" then "아니 진행해" ends in "진행" (N15).
+  - A message about the same run that is newer and not handled yet holds the decision back.
+  - A Slack event that is not processed yet holds it back for at most 60 s, so an event stuck on an unresolved post cannot block it forever (N05, N16).
+- **Smaller fixes.**
+  - A direct free-text reply carries its message's option version (N13).
+  - A reply under any post whose outcome is not yet known waits, like a reply under a question post (N02).
+  - `--once` counts received but unprocessed messages (N18).
+  - A stopping caller starts no fallback (F11).
+  - Unicode dashes are read as minus, and `-.3` is its own number (N19).
+- **Schema version 4 (N20).** A database from an earlier version is refused with the existing "recreate .maestro state" message. It is never half-used.
+- **Tests (N09, N10).** The live test also requires the applied words to say "raise an error". The serve test delivers the event only once the Neon call has started, and requires its ACK before the call ends.
 
