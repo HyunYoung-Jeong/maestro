@@ -269,8 +269,8 @@ def _start_invocation(conn, run_id, job_id, method, role, adapter, cap: int | No
         if guard is not None:
             guard(conn)
         if cap is not None:
-            used = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND adapter!='fake'",
-                                (run_id,)).fetchone()[0]
+            used = conn.execute("SELECT COUNT(*) FROM invocations WHERE run_id=? AND adapter!='fake' AND method NOT IN"
+                                " ('slack_voice','slack_chat')", (run_id,)).fetchone()[0]  # Slack talk: own cap
             if used >= cap:
                 raise MaestroError(f"real-call cap reached ({used}/{cap})", code="real_call_cap",
                                    used=used, cap=cap)

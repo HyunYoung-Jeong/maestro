@@ -1,0 +1,9 @@
+{
+  "title": "slack-voice-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["text"],
+  "properties": {
+    "text": {"type": "string", "minLength": 1, "maxLength": 3000}
+  }
+}

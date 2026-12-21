@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import MaestroError
-from . import autopilot, questions, reviews, store
+from . import autopilot, neon_chat, questions, reviews, store
 from .questions import redact
 
 SCHEMA = """
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS slack_inbox (
   payload TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('received','done')),
   result TEXT,
+  context TEXT,                       -- with voice: what the message is read against, as of receipt
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS slack_outbox (
@@ -53,6 +54,9 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 """
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
+NO_RUN_TEXT = "지금 진행 중인 작업도, 기다리는 결정도 없습니다."
+UNKNOWN_THREAD_TEXT = "어느 메시지에 대한 답인지 찾지 못했어요. 결정은 질문 메시지의 스레드에서 답해 주세요."
+UNRESOLVED_WAIT_S = 600  # a reply waits at most this long for an unknown post to be reconciled
 SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
 UNKNOWN_GRACE_S = 60    # an unknown post may still be in flight: no repost before this, even if `find` is empty
 FIND_MAX_PAGES = 10     # reconciliation reads at most this many pages; beyond that the outcome stays unknown
@@ -209,12 +213,13 @@ def load_identity(root: Path) -> dict:
 
 
 def enqueue(conn, item_key: str, run_id: str | None, question_id: str | None, kind: str, text: str,
-            option_version: int | None = None) -> bool:
-    """Inside tx. One outbox item per key: re-enqueueing is a no-op."""
+            option_version: int | None = None, thread_ts: str | None = None) -> bool:
+    """Inside tx. One outbox item per key: re-enqueueing is a no-op. `thread_ts`: post in that thread
+    (a reply where the person wrote), else in its question's current thread."""
     return bool(conn.execute("INSERT OR IGNORE INTO slack_outbox (item_key, run_id, question_id, kind, text, state,"
-                             " option_version, created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?, ?, ?)",
-                             (item_key, run_id, question_id, kind, redact(text), option_version, store.now(),
-                              store.now())).rowcount)
+                             " option_version, thread_ts, created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?,"
+                             " ?, ?, ?)", (item_key, run_id, question_id, kind, redact(text), option_version, thread_ts,
+                                           store.now(), store.now())).rowcount)
 
 
 def question_key(conn, run_id: str, qid: str) -> str:
@@ -237,6 +242,7 @@ class Bridge:
     def __init__(self, root: Path, conn, transport: SlackTransport):
         self.root, self.conn, self.t = root, conn, transport
         self.id = load_identity(root)
+        self.voice = neon_chat.enabled(root)  # Slack as a conversation with Neon (ADR-0020)
         self.hold_until = 0.0  # epoch: no outbound call before this (Slack's Retry-After)
 
     # --- inbound -------------------------------------------------------------------------------
@@ -251,8 +257,10 @@ class Bridge:
             gate = None
         payload = {"type": event.get("type"), "stub": gate} if gate else _redact_obj(event)
         with store.tx(self.conn):
-            new = self.conn.execute("INSERT OR IGNORE INTO slack_inbox (dedup_key, payload, state, created_at)"
-                                    " VALUES (?,?, 'received', ?)", (key, json.dumps(payload), store.now())).rowcount
+            ctx = json.dumps(neon_chat.receipt(self.conn)) if self.voice and not gate else None
+            new = self.conn.execute("INSERT OR IGNORE INTO slack_inbox (dedup_key, payload, state, context,"
+                                    " created_at) VALUES (?,?, 'received', ?, ?)",
+                                    (key, json.dumps(payload), ctx, store.now())).rowcount
         return {"ack": True, "dedup_key": key, "duplicate": not new}
 
     def process(self) -> list[dict]:
@@ -274,18 +282,24 @@ class Bridge:
         """The question message posted at `ts` (and the option version it shows), if any."""
         if not isinstance(ts, str) or not ts:
             return None
-        row = self.conn.execute("SELECT run_id, question_id, option_version FROM slack_outbox WHERE kind='question'"
-                                " AND state='sent' AND slack_ts=?", (ts,)).fetchone()
+        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
+                                " kind IN ('question','proposal') AND state='sent' AND slack_ts=?", (ts,)).fetchone()
         return dict(row) if row else None
 
     def _unresolved(self, run_id: str | None = None, qid: str | None = None) -> bool:
-        """A question post whose outcome is not known yet (being posted, or unknown): Slack may have
-        published it, so a click or reply on it can arrive before we learn its ts."""
-        sql = "SELECT 1 FROM slack_outbox WHERE kind='question' AND state IN ('sending','unknown')"
+        """A post whose outcome is not known yet (being posted, or unknown): Slack may have published it, so a
+        click or reply on it can arrive before we learn its ts. With `run_id`: that question's posts."""
+        sql = "SELECT 1 FROM slack_outbox WHERE state IN ('sending','unknown')"
         args = ()
         if run_id is not None:
-            sql, args = sql + " AND run_id=? AND question_id=?", (run_id, qid)
+            sql, args = sql + " AND kind IN ('question','proposal') AND run_id=? AND question_id=?", (run_id, qid)
         return self.conn.execute(sql + " LIMIT 1", args).fetchone() is not None
+
+    def _waited(self, key: str) -> bool:
+        """True once a message has waited UNRESOLVED_WAIT_S for its thread's post to be known."""
+        row = self.conn.execute("SELECT created_at FROM slack_inbox WHERE dedup_key=?", (key,)).fetchone()
+        return row is not None and (datetime.now(timezone.utc) - datetime.fromisoformat(row[0])).total_seconds() \
+            >= UNRESOLVED_WAIT_S
 
     def _gate(self, ev: dict) -> dict | None:
         """The outcome of an event that can never count, or None."""
@@ -321,6 +335,19 @@ class Bridge:
                 return {"outcome": "ignored", "reason": "button is not on a posted message of this question"}
             if posted["option_version"] != ov:
                 return {"outcome": "invalid", "reason": "button option version differs from its message"}
+            if posted["kind"] == "proposal":  # Neon's reading, confirmed by this click
+                offer = neon_chat.proposal(self.conn, posted["item_key"]) or {}
+                if offer.get("choice") != choice:
+                    return {"outcome": "invalid", "reason": "button is not the option this message proposed"}
+                if "answer" in offer:  # a free answer: the person's own words, confirmed by this click
+                    q = questions._q(self.conn, run_id, qid)
+                    evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=ov,
+                                    verbatim=offer["answer"], interpreted_by={
+                                        "role": neon_chat.ROLE, "attempt_id": offer.get("attempt_id"),
+                                        "verbatim": offer.get("verbatim")})
+                    return self._apply(q, {"answer": offer["answer"], "option_version": ov}, key, evidence)
+                evidence["interpreted_by"] = {"role": neon_chat.ROLE, "attempt_id": offer.get("attempt_id"),
+                                              "verbatim": offer.get("verbatim")}
             q = questions._q(self.conn, run_id, qid)
             evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=ov,
                             label=next((o["label"] for o in json.loads(q["options"]) if o["id"] == choice), None))
@@ -329,9 +356,19 @@ class Bridge:
         text = msg.get("text") or ""
         if not isinstance(text, str):
             raise TypeError("text is not a string")
-        posted = self._posted(msg.get("thread_ts"))
-        if posted is None and msg.get("thread_ts") and self._unresolved():  # maybe a reply to a post not yet known
-            return None
+        thread = msg.get("thread_ts")
+        posted = self._posted(thread)
+        parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
+                                   (thread,)).fetchone() if thread else None
+        if posted is None and parent is None and thread and self._unresolved() and not self._waited(key):
+            return None  # maybe a reply to a post whose outcome is not known yet (bounded wait)
+        if posted is None and self.voice and thread and parent is None:  # a thread we cannot place: decide nothing
+            with store.tx(self.conn):
+                enqueue(self.conn, f"chat:{key}", None, None, "chat", UNKNOWN_THREAD_TEXT, thread_ts=thread)
+            return {"outcome": "unknown_thread"}
+        if posted is None and self.voice:  # Neon answers anything said outside a decision's thread
+            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts"), "thread_ts": thread},
+                                  parent["run_id"] if parent is not None else None)
         if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
             return self._status(key)
         if posted is None:
@@ -339,11 +376,15 @@ class Bridge:
         q = questions._q(self.conn, posted["run_id"], posted["question_id"])
         evidence.update(ts=msg.get("ts"), verbatim=text)
         opts = json.loads(q["options"])
-        if not opts and text.strip() and not text.rstrip().endswith("?"):  # a free-text question: the reply is the answer
-            return self._apply(q, {"answer": text.strip()}, key, evidence)
+        if not self.voice and not opts and text.strip() and not text.rstrip().endswith("?"):  # the reply is the answer
+            return self._apply(q, {"answer": text.strip(), "option_version": posted["option_version"]}, key, evidence)
         option = questions.match_option(opts, text)
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
+        if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
+            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"],
+                                                         "thread_ts": thread},
+                                  q["run_id"], q["question_id"], posted["option_version"])
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
         with store.tx(self.conn):
@@ -374,6 +415,10 @@ class Bridge:
             elif res["outcome"] == "held":
                 enqueue(self.conn, f"{qk}:held:{key}", q["run_id"], q["question_id"], "ack",
                         f"{q['question_id']} 보류: 같은 스레드에서 다시 선택할 수 있습니다")
+            elif res["outcome"] == "duplicate" and "choice" in answer and \
+                    res.get("choice") != answer.get("choice"):  # decided another way (also on a replay: same key)
+                enqueue(self.conn, f"{qk}:stale:{key}", q["run_id"], q["question_id"], "stale",
+                        f"{q['question_id']}: 이미 다른 선택({res.get('choice') or '자유 답변'})으로 정해져 있어 적용하지 않았습니다")
             elif res["outcome"] in ("stale", "invalid"):
                 enqueue(self.conn, f"{qk}:stale:{key}", q["run_id"], q["question_id"], "stale",
                         f"{q['question_id']}: 적용하지 않았습니다 ({res['reason']})")
@@ -448,14 +493,25 @@ class Bridge:
                                       (store.now(), item["item_key"]))
                     cancelled += 1
                     continue
+                text = neon_chat.awaiting(self.conn, item) if self.voice else item["text"]
+                if text is None:  # Neon is still writing it; later items wait too, so the order holds
+                    self.conn.execute("UPDATE slack_outbox SET state='pending', updated_at=? WHERE item_key=?",
+                                      (store.now(), item["item_key"]))
+                    break
                 if item["state"] == "unknown" and item["channel"]:  # reconcile where the lost attempt went
                     channel, thread = item["channel"], item["thread_ts"]
                 else:
                     channel = self.id["dm_channel"]
-                    thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
+                    thread = item["thread_ts"] or (q["slack_ts"] if q is not None and item["kind"] != "question"
+                                                   else None)
                     self.conn.execute("UPDATE slack_outbox SET channel=?, thread_ts=? WHERE item_key=?",
                                       (channel, thread, item["item_key"]))
-            buttons = _buttons(q, item) if item["kind"] == "question" else None
+            buttons = _buttons(q, item) if item["kind"] == "question" else \
+                _confirm(self.conn, q, item) if item["kind"] == "proposal" else None
+            if item["kind"] == "proposal" and buttons is None:  # decided or changed meanwhile: say so instead
+                text = text.split("\n\n", 1)[0].replace(neon_chat.CONFIRM_HINT, neon_chat.EXPIRED)
+                self.conn.execute("UPDATE slack_outbox SET text=? WHERE item_key=?", (text, item["item_key"]))
+                # ^ what was shown is what Neon's history reads
             first = item["first_attempt_at"]
             posting = False
             try:
@@ -468,7 +524,7 @@ class Bridge:
                         continue
                 if ts is None:
                     posting = True
-                    ts = self.t.post(channel, item["text"], thread, item["item_key"], buttons)
+                    ts = self.t.post(channel, text, thread, item["item_key"], buttons)
             except Disconnected as e:
                 self._set(item, item["state"])  # back to where it was; nothing was sent
                 if e.retry_after:
@@ -512,6 +568,17 @@ def _buttons(q, item) -> list[dict] | None:
     return [{"id": o["id"], "label": redact(f"{o['id']}. {o['label']}"),
              "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{o['id']}"}
             for o in json.loads(q["options"])]
+
+
+def _confirm(conn, q, item) -> list[dict] | None:
+    """A proposal's one button: the option Neon read, on the option set the person saw."""
+    offer = neon_chat.proposal(conn, item["item_key"])
+    if q is None or offer is None or q["state"] not in ("open", "held") or q["option_version"] != item["option_version"]:
+        return None  # decided meanwhile, or the options moved on: the text alone (it decides nothing)
+    label = next((o["label"] for o in json.loads(q["options"]) if o["id"] == offer["choice"]), None) \
+        if "answer" not in offer else offer["answer"]
+    return [{"id": offer["choice"], "label": "이 선택으로 확정",
+             "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{offer['choice']}"}] if label else None
 
 
 def _dedup_key(ev: dict) -> str:
@@ -663,7 +730,7 @@ def check_dm(transport: SlackTransport, ident: dict) -> None:
 
 
 def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None, once: bool = False,
-          emit=None, pilot: bool = True) -> int:
+          emit=None, pilot: bool = True, stop_when=None) -> int:
     """Socket Mode in -> durable inbox (ACK after persisting) -> process -> autopilot (checkpoint questions,
     a drive per run with a due continuation) -> sync -> report tick -> flush.
     A new Socket Mode session (startup or reconnect) re-asks open questions: replies may have been missed.
@@ -680,8 +747,13 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     end = time.monotonic() + seconds if seconds else None
     session, last_tick = None, None
     flushed = {"pending": 0, "deferred_s": 0}
+    neon = None
+    lock = _serve_lock(root)
     try:
         b = Bridge(root, conn, SlackTransport(web))
+        neon = neon_chat.Worker(root, lambda: bool(stop)) if b.voice else None
+        if not b.voice:
+            neon_chat.retire(conn)  # left by an earlier serve with voice on: answered in the runtime's words
         check_dm(b.t, b.id)
         try:
             sm.connect()
@@ -701,7 +773,8 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
             reports = []
             if last_tick is None or time.monotonic() - last_tick >= TICK_EVERY_S:
                 last_tick = time.monotonic()
-                for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"):
+                for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE state != 'cancelled' ORDER BY created_at"
+                                              ).fetchall():  # no open read cursor while tick writes
                     if (r := reporting.tick(root, conn, run_id)) is not None:
                         reports.append(f"{run_id}:{r['report_key']}")
             late = []
@@ -711,22 +784,48 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
                 return bool(stop)
             flushed = b.flush(between)
             received += sum(late)
+            if neon is not None and conn.execute("SELECT 1 FROM slack_voice WHERE state='pending' UNION ALL"
+                                                 " SELECT 1 FROM slack_turns WHERE state='pending' LIMIT 1").fetchone():
+                neon.kick()  # Neon writes on its own thread; the next passes post what it finished
             for f in flushed["failed"]:
                 emit(status="failed", **f)
             if received or processed or synced or reports or piloted["drives"] or piloted["checkpoints"] \
                     or any(flushed[k] for k in ("sent", "cancelled", "failed")):
                 emit(status="tick", received=received, outcomes=[r.get("outcome") for r in processed],
                      queued=synced, reports=reports, connected=sm.is_connected(), **piloted, **flushed)
-            if once or stop or (end is not None and time.monotonic() >= end):
+            if once or stop or (end is not None and time.monotonic() >= end) or (stop_when and stop_when()):
                 break
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
         sm.close()
+        if neon is not None:
+            neon.close()  # finishes the item in hand (one Neon call at most), starts no other
+        lock.close()
+    flushed["pending"] = conn.execute(  # counted after the worker stopped: anything still owed to the person
+        "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"
+        " + (SELECT COUNT(*) FROM slack_inbox WHERE state='received')"
+        " + (SELECT COUNT(*) FROM slack_voice WHERE state='pending')"
+        " + (SELECT COUNT(*) FROM slack_turns WHERE state='pending')").fetchone()[0]
     left = once and bool(flushed["pending"] or flushed["deferred_s"])
-    emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else "seconds",
+    emit(ok=not left, status="stopped", reason="signal" if stop else "once" if once else
+         "seconds" if end is not None and time.monotonic() >= end else "condition",
          pending=flushed["pending"], deferred_s=flushed["deferred_s"])
     return 1 if left else 0
+
+
+def _serve_lock(root: Path):
+    """One `serve` per project (an OS lock, released when the process ends): two would answer the same
+    messages and post the same items."""
+    import fcntl
+    f = open(root / ".maestro" / "slack-serve.lock", "a")  # noqa: SIM115  held for the serve's life
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise MaestroError("another `maestro slack serve` is running for this project",
+                           code="slack_serve_running") from None
+    return f
 
 
 def _drain(inbox, sm, b: Bridge, response_cls, emit, wait: float) -> int:
