@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 — unreleased
+
+Everything merged after 0.4.5, plus context selection.
+
+- **Context selection (ADR-0021):** a document that reaches a packet as a contract, from the context bundle and from memory is one item that keeps every origin. Optional documents are ranked by explicit reference, relevance to the task, topic and recency instead of path order, so unrelated old decisions no longer fill the budget and push out retrieved knowledge. The lead prompt names what was left out.
+- **Unattended runs (ADR-0018):** a parked run asks its own question; an answer from Slack or the terminal alone carries it on (`maestro autopilot`); failed checks go back to the lead that owns them, in `parallel` mode too; disputes and rulings on findings; structured `brief.open_questions` (`required`, `task_ids`, `options`); the two leads of `parallel` mode work at the same time; runtime-managed workers (fake-tested only).
+- **Specialist jobs in the plan (ADR-0019)** and a **result report** (`result.md`) next to `metrics.json`.
+- **Slack as a conversation with Neon (ADR-0020):** opt-in with `[slack] voice`; only the person's click decides. Known limits are listed in the ADR.
+- **Studio:** Maestro checks an app's pane before every Enter.
+- **Upgrading:** the state schema is now 4 and there are no migrations: finish runs in progress, then move `.maestro/state.sqlite3*`, `.maestro/runs/` and `.maestro/memory/` aside. A decision every task must follow needs a `topic: global` line (or `decision_refs`): an untagged one is now included only when it fits the task.
+
 ## 0.4.5 — 2026-12-20
 
 Found by the first real interactive fix loop (ADR-0014 amendment).
