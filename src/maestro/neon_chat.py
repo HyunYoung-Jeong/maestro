@@ -72,7 +72,7 @@ def cap(root: Path) -> int:
 # --- facts ---------------------------------------------------------------------------------------
 
 _TOKEN = re.compile(r"(?<![0-9A-Za-z])[-+]?\.?[0-9A-Za-z](?:[0-9A-Za-z._:/+-]|,(?=[0-9]))*")  # -3, .3, 1,500
-_SHA_WORD = re.compile(r"[0-9a-f]{7,40}")  # a SHA may have no digit (deadbeef)
+_SHA_WORD = re.compile(r"[0-9a-fA-F]{7,40}")  # a SHA may have no digit (deadbeef, DEADBEEF)
 _DASHES = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe63\uff0d"})
 
 
@@ -86,8 +86,13 @@ _HEX = re.compile(r"[0-9a-f]+")
 
 def _facts(s: str) -> set[str]:
     """Tokens that carry a digit (numbers, ids, SHAs, versions), as written."""
-    return {t.rstrip("._:/+-") for t in _TOKEN.findall(_norm(s))
-            if any(c.isdigit() for c in t) or _SHA_WORD.fullmatch(t.rstrip("._:/+-"))}
+    out = set()
+    for t in _TOKEN.findall(_norm(s)):
+        t = t.rstrip("._:/+-")
+        if any(c.isdigit() for c in t):
+            out.add(t)
+        out |= {p.lower() for p in re.split(r"[:/._+-]", t) if _SHA_WORD.fullmatch(p) and not p.isdigit()}
+    return out
 
 
 def problems(text: str, sources: str) -> list[str]:
@@ -249,32 +254,50 @@ def pick_run(conn) -> str | None:
 
 
 def receipt(conn) -> dict:
-    """Inside Bridge.receive's transaction: what a message is read against, fixed when it arrives."""
-    open_ = {}
-    for q in _open_questions(conn):  # only decisions shown in Slack, with the option set last shown
-        seen = conn.execute("SELECT option_version FROM slack_outbox WHERE kind='question' AND state='sent' AND"
-                            " run_id=? AND question_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                            (q["run_id"], q["question_id"])).fetchone()
-        if seen is not None:
-            open_.setdefault(q["run_id"], {})[q["question_id"]] = seen[0]
-    return {"at": time.time(), "run": pick_run(conn), "open": open_,
-            "answers_seen": conn.execute("SELECT COALESCE(MAX(id), 0) FROM question_answers").fetchone()[0]}
+    """Inside Bridge.receive's transaction: what a message is read against, fixed when it arrives. `shown`:
+    every open decision posted to Slack, with the option set and Slack ts of its last post."""
+    shown = []
+    for q in _open_questions(conn):
+        post = conn.execute("SELECT option_version, slack_ts FROM slack_outbox WHERE kind='question' AND"
+                            " state='sent' AND run_id=? AND question_id=? ORDER BY updated_at DESC, rowid DESC"
+                            " LIMIT 1", (q["run_id"], q["question_id"])).fetchone()
+        if post is not None:
+            shown.append([q["run_id"], q["question_id"], post["option_version"], post["slack_ts"]])
+    return {"at": time.time(), "run": shown[0][0] if len(shown) == 1 else pick_run(conn), "shown": shown,
+            "answers_seen": conn.execute("SELECT COALESCE(MAX(id), 0) FROM question_answers").fetchone()[0],
+            "events_seen": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]}
+
+
+def _before(post_ts, msg_ts) -> bool:
+    try:
+        return float(post_ts) < float(msg_ts)
+    except (TypeError, ValueError):
+        return False
 
 
 def take(conn, key: str, text: str, evidence: dict, run_id: str | None = None, question_id: str | None = None,
          option_version: int | None = None) -> dict:
-    """Inside Bridge.process: a DM text for Neon, read against what was true when it arrived: its run (the
-    thread's, else the one picked at receipt) and the decisions then open (a thread reply: its own only)."""
+    """Inside Bridge.process: a DM text for Neon, read against what was true when it arrived. A reply in a
+    decision's thread decides that decision only. Anything else decides only when exactly one decision was
+    shown in Slack then, posted before the message (its options are the ones the person saw); with several,
+    it decides nothing and the person is asked to answer in the decision's thread."""
     inbox = conn.execute("SELECT id, context FROM slack_inbox WHERE dedup_key=?", (key,)).fetchone()
     ctx = json.loads(inbox["context"] or "{}")
+    shown = ctx.get("shown") or []
     run_id = run_id or ctx.get("run")
-    snap = {question_id: option_version} if question_id else (ctx.get("open") or {}).get(run_id, {})
+    if question_id:
+        snap = {question_id: option_version}
+    elif len(shown) == 1 and shown[0][0] == run_id and _before(shown[0][3], evidence.get("ts")):
+        snap = {shown[0][1]: shown[0][2]}
+    else:
+        snap = {}
     with store.tx(conn):
         conn.execute("INSERT OR IGNORE INTO slack_turns (turn_key, run_id, question_id, text, evidence, inbox_id,"
                      " context, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?, 'pending', ?, ?)",
                      (key, run_id, question_id, text, json.dumps(evidence, ensure_ascii=False), inbox["id"],
-                      json.dumps({"answers_seen": ctx.get("answers_seen", 0), "open": snap}), store.now(),
-                      store.now()))
+                      json.dumps({"answers_seen": ctx.get("answers_seen", 0), "events_seen": ctx.get("events_seen", 0),
+                                  "open": snap, "several": not question_id and len(shown) > 1}),
+                      store.now(), store.now()))
     return {"outcome": "neon", **({"question_id": question_id} if question_id else {})}
 
 
@@ -302,6 +325,9 @@ def _finish_turn(conn, key: str, result: dict, item: tuple | None) -> dict:
 
 SORRY = "지금은 답을 만들지 못했습니다. 잠시 뒤 다시 말씀해 주세요."
 NOT_APPLIED = "말씀하신 내용을 결정으로 반영하지 못했어요. 버튼으로 고르시거나, 선택지 가운데 하나를 골라 다시 말씀해 주세요."
+SEVERAL = "기다리는 결정이 여러 개라 어느 것에 대한 말씀인지 정할 수 없어요. 해당 질문 메시지의 스레드에서 답해 주세요."
+UNREAD_LATER = ("뒤이어 보내신 말씀을 읽지 못해서, 앞서 말씀하신 결정도 적용하지 않았어요. "
+                "원하시는 결정을 다시 말씀해 주세요.")
 
 
 class _Later(Exception):
@@ -315,6 +341,14 @@ def _newer_pending(c, turn) -> bool:
     now = time.time()
     return any(now - json.loads(r[0] or "{}").get("at", 0) < HOLD_BACK_S for r in c.execute(
         "SELECT context FROM slack_inbox WHERE state='received' AND id>?", (turn["inbox_id"],)))
+
+
+def _later_unread(conn, turn) -> bool:
+    """A later message about the same run ended without Neon's reading (failed, or decided nothing): it may
+    have been a correction, so an earlier answer held back for it is not applied."""
+    return any(json.loads(r[0] or "{}").get("outcome") not in ("answer_applied", "answer_held", "answer_stale")
+               for r in conn.execute("SELECT result FROM slack_turns WHERE run_id IS ? AND inbox_id>? AND state IN"
+                                     " ('done','failed')", (turn["run_id"], turn["inbox_id"])))
 
 
 def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
@@ -359,16 +393,23 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
                             (f"chat:{key}", run_id, thread_q, "chat", reply))
     if answer is None:  # Neon was sure, but of nothing the runtime can apply: never let its reply say otherwise
         return _finish_turn(conn, key, {**info, "outcome": "not_applicable", "intent": intent, "draft": reply},
-                            (f"chat:{key}", run_id, thread_q, "chat", NOT_APPLIED))
+                            (f"chat:{key}", run_id, thread_q, "chat", SEVERAL if ctx.get("several") else NOT_APPLIED))
+    if turn["neon"] and _later_unread(conn, turn):  # held back for a later message that could not be read
+        return _finish_turn(conn, key, {**info, "outcome": "later_unread", "intent": intent, "draft": reply},
+                            (f"chat:{key}", run_id, thread_q, "chat", UNREAD_LATER))
     qid = target["question_id"]
     qk = question_key(conn, run_id, qid)
     evidence = {**ev, "verbatim": turn["text"], "interpreted_by": {"role": ROLE, "attempt_id": attempt, "intent": intent}}
     done = {**info, "intent": intent}
 
-    def superseded(c) -> bool:  # decided or held since this arrived, by anything but an earlier Slack message
+    def superseded(c) -> bool:  # decided or held since this arrived, by anything but an earlier Slack message,
+        # or a run decision made in the terminal since (it may grant the same thing)
         return c.execute("SELECT 1 FROM question_answers WHERE run_id=? AND question_id=? AND id>? AND outcome IN"
                          " ('applied','held') AND answer_key NOT IN (SELECT 'slack:' || dedup_key FROM slack_inbox"
-                         " WHERE id<?)", (run_id, qid, ctx["answers_seen"], turn["inbox_id"])).fetchone() is not None
+                         " WHERE id<?)", (run_id, qid, ctx["answers_seen"], turn["inbox_id"])).fetchone() is not None \
+            or c.execute("SELECT 1 FROM events WHERE run_id=? AND seq>? AND type='run_decision_recorded' AND"
+                         " json_extract(payload, '$.question') IS NULL",
+                         (run_id, ctx.get("events_seen", 0))).fetchone() is not None
 
     def within(c, result):  # the reply and the turn's end commit with the decision, or nothing does
         if _newer_pending(c, turn):

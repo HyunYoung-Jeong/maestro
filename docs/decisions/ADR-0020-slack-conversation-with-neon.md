@@ -86,3 +86,23 @@ Each fix has a test in `tests/test_neon_chat_round4_fixes.py` that fails on fd27
 - **N21:** Button clicks and exact option replies are applied when processed, without the receipt-order check that conversational answers have. This is the existing Slack bridge path. A terminal hold made between the click's receipt and its processing (one `serve` pass, normally under a second) loses to the click. A follow-up may give buttons the same `superseded` check.
 - **N26:** `reporting.drafter = "human_interface"` drafts reports synchronously in `serve`'s loop. This predates this ADR. With voice on, that draft is rewritten once more. Keep the drafter unset when voice is on. A follow-up may move drafting to the Neon worker.
 
+## Amendment 5 (2026-12-22): a top-level message decides only when the decision is certain
+The fourth re-review again found that guessing which decision a message outside a thread is about creates races (N33, N34, N35). Thread-only decisions were rejected as too inconvenient on a phone. The middle rule:
+- **A reply in a decision's thread** decides that decision, against the option set of the post it replies to. This is unchanged.
+- **Any other message** decides only when both hold at receipt. This covers a top-level message and a reply under a report, a list or a Neon reply.
+  - Exactly one open decision (over all runs) had been posted to Slack.
+  - Its last post's Slack ts is earlier than the message's ts, so the person saw those options.
+- **With several shown decisions,** such a message decides nothing. The person gets "기다리는 결정이 여러 개라 … 해당 질문 메시지의 스레드에서 답해 주세요". Conversation still works.
+- **Run guessing is no longer used for decisions.** `pick_run` now only chooses which run's records Neon talks about.
+
+Two more fixes:
+- **N31:** A run decision recorded in the terminal (`flow decide`) after the message arrived makes Neon's reading stale.
+- **N32:** If an answer was held back for a later message about the same run, and that later message ended without a decision Neon read (failed, chat or not applicable), the earlier answer is not applied. The person is asked again.
+
+Test changes:
+- **N29:** Hex words are checked case-insensitively and inside labels (`SHA:deadbeef`).
+- **N10:** The serve test times the ACK against the fake model's own sleep.
+- **N09:** A keyword test cannot judge free wording. The live test now has the person type a fixed sentence and requires the applied words to be exactly that sentence. The reading is still Neon's, from words, not a button.
+
+Tests are in `tests/test_neon_chat_round5_fixes.py`. They fail on 9b188c6, except the timing test, which only strengthens a test. N36–N40 (medium and low) are not addressed in this amendment.
+

@@ -71,7 +71,7 @@ def test_n12_a_decision_opened_after_the_message_is_not_decided_by_it(repo):
     run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {})
     b.receive(top("E1", "그래 그렇게 해"))
     with store.tx(conn):                                     # as if it opened after the message arrived
-        conn.execute("UPDATE slack_inbox SET context=json_set(context, '$.open', json('{}'))")
+        conn.execute("UPDATE slack_inbox SET context=json_set(context, '$.shown', json('[]'))")
     sc = repo.root / "orchestration" / "scenario.json"
     sc.write_text(json.dumps({**json.loads(sc.read_text()),
                               "slack_chat:human_interface#1": intent(run_id, qid, choice="A")}))

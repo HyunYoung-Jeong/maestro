@@ -3,6 +3,7 @@ chat message and answers free text; a confident reading as an answer is applied 
 the same path as a button. Facts in Neon's text must come from its inputs, else the runtime's text is sent."""
 
 import json
+import time
 
 from maestro import autopilot, neon_chat, questions, store
 from maestro.slack_bridge import Bridge, FakeTransport
@@ -22,9 +23,11 @@ def talk(repo, conn, scenario_extra=None, slack_extra=""):
     return Bridge(repo.root, conn, FakeTransport())
 
 
-def top(eid, text):
+def top(eid, text, ts=None):
+    """A top-level DM; its Slack ts (seconds) is now, i.e. after anything the fake transport posted."""
     return {"type": "event_callback", "event_id": eid, "team_id": "T0",
-            "event": {"type": "message", "channel": "D0", "user": "U0", "text": text, "ts": f"{eid}.1"}}
+            "event": {"type": "message", "channel": "D0", "user": "U0", "text": text,
+                      "ts": ts or f"{time.time():.6f}"}}
 
 
 def test_facts_must_come_from_the_inputs():

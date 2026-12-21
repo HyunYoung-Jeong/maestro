@@ -62,6 +62,8 @@ def project() -> tuple[Path, Project, str]:
     return root, p, run_id
 
 
+PHRASE = "빈 리스트는 오류로 처리해 줘"  # means option A; Neon must read it, the runtime applies it
+
 def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     pytest.importorskip("slack_sdk")
     root, p, run_id = project()
@@ -76,7 +78,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     q = questions._q(conn, run_id, qid)
     assert q["route"] == "human", dict(q)
     print(f"\n[live] {run_id}: question {qid} goes to Slack in Neon's words. On the phone: (1) say anything at the"
-          " top level, (2) in its thread, say in your own words that an empty list should raise an error.", flush=True)
+          f" top level, (2) in its thread, type exactly: {PHRASE}", flush=True)
 
     deadline = time.monotonic() + float(os.environ.get("MAESTRO_REAL_SLACK_SECONDS", "600"))
 
@@ -115,9 +117,8 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     applied = [t for t in turns if json.loads(t["result"]).get("outcome") == "answer_applied"]
     assert len(applied) == 1 and applied[0]["question_id"] == qid, [tuple(t) for t in turns]  # by the thread reply,
     assert ev["verbatim"] == applied[0]["text"]                    # whose words are the ones on record
-    said = ev["verbatim"].lower()
-    assert any(w in said for w in ("오류", "에러", "예외", "error")), said
-    assert not any(w in said for w in ("말고", "않", "안 ", "없이", "대신", "말아", "아니", "never", "not ")), said
+    assert ev["verbatim"].strip().rstrip(".") == PHRASE.rstrip("."), ev["verbatim"]  # a known meaning: raise an error
+    # (a keyword test cannot judge free wording; the reading itself stays Neon's, from words, not a button)
     # ...and say "raise an error": a reply about something else read as A fails here
     assert all(json.loads(t["result"]).get("outcome") == "chat" for t in turns if t["question_id"] is None)
     assert any(v["state"] == "done" for v in voiced)               # at least the question went out in Neon's words
