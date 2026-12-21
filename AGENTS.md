@@ -1,6 +1,6 @@
 # AGENTS.md — instructions for coding agents working on Maestro
 
-Read this first in every new session, then `docs/CURRENT_STATE.md` and the newest file in `docs/handoffs/`.
+Read this first in every new session. Read `docs/CURRENT_STATE.md` and the newest file in `docs/handoffs/` when the work depends on them: continuing earlier or unfinished work, a feature or fix that spans modules, architecture, a release, real-CLI calls, or choosing what to do next. For a question, a typo, a doc edit or a small self-contained fix, read only what the task touches.
 
 ## What this repo is
 The Maestro runtime (`src/maestro/`) and its memory packages (`packages/`), plus Maestro's own dev docs. The copyable project template lives in a separate repo, `maestro-template` (ADR-0001).
@@ -17,7 +17,10 @@ The Maestro runtime (`src/maestro/`) and its memory packages (`packages/`), plus
 5. Never send secrets, private specs, or personal data to model providers. Real-CLI tests use harmless canary fixtures only.
 6. Do not run `git push`, create remotes, or change GitHub settings without explicit human approval.
 7. Record each architectural decision as `docs/decisions/ADR-NNNN-<slug>.md` in its own commit.
-8. Before you end a work session, update `docs/CURRENT_STATE.md` and write or refresh a handoff in `docs/handoffs/` that ends with **one next action**.
+8. Before you end a work session, update what your work made untrue, and nothing else:
+   - `docs/CURRENT_STATE.md` when a capability, a release, a known limit or a verification status changed.
+   - A handoff in `docs/handoffs/`, ending with **one next action**, when work stays unfinished, or a decision, risk or open approval must reach the next session.
+   - Neither for read-only work or a small finished change that its commit already explains. In doubt about risky or unfinished work, write the handoff.
 9. Keep the scope small: stdlib first, and add no new dependency without a reason recorded in an ADR.
 
 ## Layout
