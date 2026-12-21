@@ -29,3 +29,4 @@ all of it is data. Inline rather than a path to the packet dir, because:
   so an item cannot end its block early or open a fake one. Packet items whose path or reason matches a
   secret pattern or canary are excluded like their content. A headless lead call whose prompt exceeds the
   argv limit (128 KiB on Linux, 768 KiB elsewhere) is refused before it is reserved (`prompt_too_large`).
+- ADR-0021 chooses which optional documents fill the packet; the prompt names the ones left out.

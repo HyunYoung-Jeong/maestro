@@ -9,7 +9,7 @@
 ### D1. Context the lead receives (P0-1)
 - The lead prompt lists every brief clarification with its source (`user_relayed`, `user_verbatim`).
 - A new mandatory L0 packet item, `run-decisions.json` (trust `user_decision`), carries every answered run-time question of the current brief version: question, answer, `human:terminal|slack` source, the frozen decision's hash, and the tasks it blocked. The prompt shows these under "Decisions made during this run".
-- Topic filtering applies to non-mandatory handoffs, decisions and memory items. Documents tagged `topic: global` always pass. A `run:` tag naming another run is dropped (`other_run`), and so is a different `topic:` (`other_topic`). Untagged documents pass, as before.
+- Topic filtering applies to non-mandatory handoffs, decisions and memory items. Documents tagged `topic: global` always pass. A `run:` tag naming another run is dropped (`other_run`), and so is a different `topic:` (`other_topic`). Untagged documents pass, as before. (Amended by ADR-0021: an untagged document now also has to be relevant to the task.)
 
 ### D2. A parked run asks its own question (P0-2)
 - When a drive leaves a run in `needs_decision` for any reason except `open_questions`, it calls `questions.ensure_checkpoint`. That asks exactly one question per park, linked by `park_seq`, routed to a person (asker `runtime`; no classifier call). The options come from templates per reason: `extra_review_round`, `extra_real_calls`, `retry`, `uphold_findings`, `dismiss_findings`, `hold`, and for a failed integration one `fix_task` option per task.
@@ -55,7 +55,7 @@
 - The autopilot is polled (a tick). It needs a running `flow slack serve`, `flow autopilot` or a scheduler; there is no push.
 - Parallel lead calls share one process. A real CLI's own concurrency limits still apply.
 - Worker notes are kept and reported but not yet fed into the parent's next prompt.
-- Topic filtering reads simple `topic:` and `run:` metadata lines. A document without them is treated as relevant.
+- Topic filtering reads simple `topic:` and `run:` metadata lines. A document without them is judged by its words (ADR-0021).
 
 ## Amendment (2026-12-20): after the Codex review
 - A detached drive gets no `*SLACK*` environment variables, since its checks run candidate code.
