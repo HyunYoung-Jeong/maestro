@@ -71,7 +71,8 @@ def cap(root: Path) -> int:
 
 # --- facts ---------------------------------------------------------------------------------------
 
-_TOKEN = re.compile(r"(?<![0-9A-Za-z])[-+]?\.?[0-9A-Za-z][0-9A-Za-z._:/+-]*")  # -3, .3, -.3 are not 3
+_TOKEN = re.compile(r"(?<![0-9A-Za-z])[-+]?\.?[0-9A-Za-z](?:[0-9A-Za-z._:/+-]|,(?=[0-9]))*")  # -3, .3, 1,500
+_SHA_WORD = re.compile(r"[0-9a-f]{7,40}")  # a SHA may have no digit (deadbeef)
 _DASHES = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe63\uff0d"})
 
 
@@ -85,7 +86,8 @@ _HEX = re.compile(r"[0-9a-f]+")
 
 def _facts(s: str) -> set[str]:
     """Tokens that carry a digit (numbers, ids, SHAs, versions), as written."""
-    return {t.rstrip("._:/+-") for t in _TOKEN.findall(_norm(s)) if any(c.isdigit() for c in t)}
+    return {t.rstrip("._:/+-") for t in _TOKEN.findall(_norm(s))
+            if any(c.isdigit() for c in t) or _SHA_WORD.fullmatch(t.rstrip("._:/+-"))}
 
 
 def problems(text: str, sources: str) -> list[str]:
@@ -249,8 +251,12 @@ def pick_run(conn) -> str | None:
 def receipt(conn) -> dict:
     """Inside Bridge.receive's transaction: what a message is read against, fixed when it arrives."""
     open_ = {}
-    for q in _open_questions(conn):
-        open_.setdefault(q["run_id"], {})[q["question_id"]] = q["option_version"]
+    for q in _open_questions(conn):  # only decisions shown in Slack, with the option set last shown
+        seen = conn.execute("SELECT option_version FROM slack_outbox WHERE kind='question' AND state='sent' AND"
+                            " run_id=? AND question_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                            (q["run_id"], q["question_id"])).fetchone()
+        if seen is not None:
+            open_.setdefault(q["run_id"], {})[q["question_id"]] = seen[0]
     return {"at": time.time(), "run": pick_run(conn), "open": open_,
             "answers_seen": conn.execute("SELECT COALESCE(MAX(id), 0) FROM question_answers").fetchone()[0]}
 
@@ -282,8 +288,9 @@ def _end_turn(c, key: str, result: dict, item: tuple | None) -> bool:
                      ("done" if item is not None else "failed", json.dumps(result, ensure_ascii=False, default=str),
                       store.now(), key)).rowcount:
         return False
-    if item is not None:
-        enqueue(c, *item)
+    if item is not None:  # in the thread the person wrote in, even if the question was posted again since
+        ev = json.loads(c.execute("SELECT evidence FROM slack_turns WHERE turn_key=?", (key,)).fetchone()[0])
+        enqueue(c, *item, thread_ts=ev.get("thread_ts"))
     return True
 
 
@@ -343,8 +350,10 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
         version = snap[target["question_id"]]
         if target["options"] and intent.get("choice"):
             answer = {"choice": intent["choice"], "option_version": version}
-        elif not target["options"] and (intent.get("answer") or "").strip():
-            answer = {"answer": intent["answer"].strip(), "option_version": version}
+        elif not target["options"] and (intent.get("answer") or "").strip() and not problems(
+                intent["answer"], turn["text"] + json.dumps(target, ensure_ascii=False)):
+            answer = {"answer": intent["answer"].strip(), "option_version": version}  # nothing the person or
+            # the decision did not say: a number Neon made up is never recorded as the person's decision
     if intent.get("confident") is not True:
         return _finish_turn(conn, key, {**info, "outcome": "chat", "intent": intent or None},
                             (f"chat:{key}", run_id, thread_q, "chat", reply))
@@ -386,6 +395,20 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
         return _finish_turn(conn, key, {**done, "outcome": "answer_invalid", "reason": e.code},
                             (f"{qk}:stale:{key}", run_id, qid, "stale", f"{qid}: 적용하지 않았습니다 ({e.code})"))
     return done
+
+
+VOICE_OFF = "지금은 대화로 답할 수 없어요. 결정은 버튼이나 선택지 문구로 답해 주세요."
+
+
+def retire(conn) -> None:
+    """`serve` without voice: what an earlier serve left for Neon is settled with the runtime's own text."""
+    with store.tx(conn):
+        conn.execute("UPDATE slack_voice SET state='failed', detail=?, updated_at=? WHERE state='pending'",
+                     (json.dumps({"failure": "voice turned off"}), store.now()))
+        for t in conn.execute("SELECT turn_key, run_id, question_id FROM slack_turns WHERE state='pending'"
+                              ).fetchall():
+            _end_turn(conn, t["turn_key"], {"outcome": "voice_off"},
+                      (f"chat:{t['turn_key']}", t["run_id"], t["question_id"], "chat", VOICE_OFF))
 
 
 # --- worker --------------------------------------------------------------------------------------

@@ -68,3 +68,21 @@ The second re-review found more races of the same two kinds. Two rules now repla
 - **Schema version 4 (N20).** A database from an earlier version is refused with the existing "recreate .maestro state" message. It is never half-used.
 - **Tests (N09, N10).** The live test also requires the applied words to say "raise an error". The serve test delivers the event only once the Neon call has started, and requires its ACK before the call ends.
 
+## Amendment 4 (2026-12-22): after the third re-review
+Each fix has a test in `tests/test_neon_chat_round4_fixes.py` that fails on fd27082. The exception is the ACK-timing test, which only strengthens a test.
+- **Neon's free-text decision is checked like its replies (N25).** For a decision without options, every number or SHA in Neon's answer must appear in the person's message or in the decision itself. Otherwise nothing is applied, and the person is told so.
+- **Waiting for an unknown post (N22, N23).**
+  - A reply under any known post goes to that post's run at once.
+  - A reply under an unknown parent waits for unresolved posts for at most 10 minutes.
+  - With voice on, a reply under a post that cannot be placed decides nothing. It gets a fixed "어느 메시지에 대한 답인지 찾지 못했어요" reply and never goes to another run.
+- **The option set last shown (N24).** At receipt, a decision counts as open only if its question was posted to Slack. Its option version is the one in its last sent post, not a newer one still waiting for Neon's voice.
+- **Turning voice off (N27).** `serve` without voice answers turns an earlier serve left pending with a fixed text. It also settles pending voice rows, so `--once` does not report them forever.
+- **Replies stay in the thread the person wrote in (N28),** even if the question was posted again since.
+- **Number check (N29).** `1,500` is one number. A 7–40 character hex word counts as a SHA even without a digit.
+- **Stopping (F11).** The reservation transaction checks the stop flag again before a fallback starts.
+- **Live test (N09, N30).** The applied words must say "error" without a negation. Every outbox item must be delivered, and each message the person wrote must have its reply delivered.
+
+### Known limits, kept on purpose (outside this feature)
+- **N21:** Button clicks and exact option replies are applied when processed, without the receipt-order check that conversational answers have. This is the existing Slack bridge path. A terminal hold made between the click's receipt and its processing (one `serve` pass, normally under a second) loses to the click. A follow-up may give buttons the same `superseded` check.
+- **N26:** `reporting.drafter = "human_interface"` drafts reports synchronously in `serve`'s loop. This predates this ADR. With voice on, that draft is rewritten once more. Keep the drafter unset when voice is on. A follow-up may move drafting to the Neon worker.
+

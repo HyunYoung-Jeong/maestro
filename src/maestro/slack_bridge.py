@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS slack_outbox (
 
 STATUS_QUERIES = ("보고", "status", "어디까지")
 NO_RUN_TEXT = "지금 진행 중인 작업도, 기다리는 결정도 없습니다."
+UNKNOWN_THREAD_TEXT = "어느 메시지에 대한 답인지 찾지 못했어요. 결정은 질문 메시지의 스레드에서 답해 주세요."
+UNRESOLVED_WAIT_S = 600  # a reply waits at most this long for an unknown post to be reconciled
 SENDING_LEASE_S = 600   # a claimed post not finished within this is treated as an unknown outcome
 UNKNOWN_GRACE_S = 60    # an unknown post may still be in flight: no repost before this, even if `find` is empty
 FIND_MAX_PAGES = 10     # reconciliation reads at most this many pages; beyond that the outcome stays unknown
@@ -211,12 +213,13 @@ def load_identity(root: Path) -> dict:
 
 
 def enqueue(conn, item_key: str, run_id: str | None, question_id: str | None, kind: str, text: str,
-            option_version: int | None = None) -> bool:
-    """Inside tx. One outbox item per key: re-enqueueing is a no-op."""
+            option_version: int | None = None, thread_ts: str | None = None) -> bool:
+    """Inside tx. One outbox item per key: re-enqueueing is a no-op. `thread_ts`: post in that thread
+    (a reply where the person wrote), else in its question's current thread."""
     return bool(conn.execute("INSERT OR IGNORE INTO slack_outbox (item_key, run_id, question_id, kind, text, state,"
-                             " option_version, created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?, ?, ?)",
-                             (item_key, run_id, question_id, kind, redact(text), option_version, store.now(),
-                              store.now())).rowcount)
+                             " option_version, thread_ts, created_at, updated_at) VALUES (?,?,?,?,?, 'pending', ?,"
+                             " ?, ?, ?)", (item_key, run_id, question_id, kind, redact(text), option_version, thread_ts,
+                                           store.now(), store.now())).rowcount)
 
 
 def question_key(conn, run_id: str, qid: str) -> str:
@@ -292,6 +295,12 @@ class Bridge:
             sql, args = sql + " AND kind='question' AND run_id=? AND question_id=?", (run_id, qid)
         return self.conn.execute(sql + " LIMIT 1", args).fetchone() is not None
 
+    def _waited(self, key: str) -> bool:
+        """True once a message has waited UNRESOLVED_WAIT_S for its thread's post to be known."""
+        row = self.conn.execute("SELECT created_at FROM slack_inbox WHERE dedup_key=?", (key,)).fetchone()
+        return row is not None and (datetime.now(timezone.utc) - datetime.fromisoformat(row[0])).total_seconds() \
+            >= UNRESOLVED_WAIT_S
+
     def _gate(self, ev: dict) -> dict | None:
         """The outcome of an event that can never count, or None."""
         who = _sender(ev)
@@ -334,13 +343,18 @@ class Bridge:
         text = msg.get("text") or ""
         if not isinstance(text, str):
             raise TypeError("text is not a string")
-        posted = self._posted(msg.get("thread_ts"))
-        if posted is None and msg.get("thread_ts") and self._unresolved():  # maybe a reply to a post not yet known
-            return None
+        thread = msg.get("thread_ts")
+        posted = self._posted(thread)
+        parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
+                                   (thread,)).fetchone() if thread else None
+        if posted is None and parent is None and thread and self._unresolved() and not self._waited(key):
+            return None  # maybe a reply to a post whose outcome is not known yet (bounded wait)
+        if posted is None and self.voice and thread and parent is None:  # a thread we cannot place: decide nothing
+            with store.tx(self.conn):
+                enqueue(self.conn, f"chat:{key}", None, None, "chat", UNKNOWN_THREAD_TEXT, thread_ts=thread)
+            return {"outcome": "unknown_thread"}
         if posted is None and self.voice:  # Neon answers anything said outside a decision's thread
-            parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
-                                       (msg.get("thread_ts"),)).fetchone() if msg.get("thread_ts") else None
-            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts")},
+            return neon_chat.take(self.conn, key, text, {**evidence, "ts": msg.get("ts"), "thread_ts": thread},
                                   parent["run_id"] if parent is not None else None)
         if posted is None and any(s in text.lower() for s in STATUS_QUERIES):  # a reply to a question stays its own
             return self._status(key)
@@ -355,7 +369,8 @@ class Bridge:
         if option is not None:  # judged against the option set of the message it replies to
             return self._apply(q, {"choice": option["id"], "option_version": posted["option_version"]}, key, evidence)
         if self.voice:  # a question about it, or an answer in other words: Neon reads it, the runtime applies
-            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"]},
+            return neon_chat.take(self.conn, key, text, {**evidence, "option_version": posted["option_version"],
+                                                         "thread_ts": thread},
                                   q["run_id"], q["question_id"], posted["option_version"])
         qk = question_key(self.conn, q["run_id"], q["question_id"])
         cls = json.loads(q["classification"] or "{}")
@@ -470,7 +485,8 @@ class Bridge:
                     channel, thread = item["channel"], item["thread_ts"]
                 else:
                     channel = self.id["dm_channel"]
-                    thread = q["slack_ts"] if q is not None and item["kind"] != "question" else None
+                    thread = item["thread_ts"] or (q["slack_ts"] if q is not None and item["kind"] != "question"
+                                                   else None)
                     self.conn.execute("UPDATE slack_outbox SET channel=?, thread_ts=? WHERE item_key=?",
                                       (channel, thread, item["item_key"]))
             buttons = _buttons(q, item) if item["kind"] == "question" else None
@@ -703,6 +719,8 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     try:
         b = Bridge(root, conn, SlackTransport(web))
         neon = neon_chat.Worker(root) if b.voice else None
+        if not b.voice:
+            neon_chat.retire(conn)  # left by an earlier serve with voice on: answered in the runtime's words
         check_dm(b.t, b.id)
         try:
             sm.connect()

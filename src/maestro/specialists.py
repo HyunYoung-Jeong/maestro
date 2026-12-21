@@ -275,13 +275,17 @@ def _prior(conn, run_id: str, job_id: str) -> tuple[int, bool]:
 
 
 # refusals a reservation can raise (from its own transaction): the call stops there
-_RESERVE_REFUSALS = ("real_call_cap", "max_attempts", "fallback_used", "run_ended")
+_RESERVE_REFUSALS = ("real_call_cap", "max_attempts", "fallback_used", "run_ended", "stopping")
 
 
-def _guard(run_id: str, job_id: str, limit: int, fallback: bool, method: str, slack_cap: int | None = None):
+def _guard(run_id: str, job_id: str, limit: int, fallback: bool, method: str, slack_cap: int | None = None,
+           stop=None):
     """Checked inside the transaction that reserves the invocation, so concurrent calls under one
-    key can never exceed the attempt limit, run a second fallback, or start after the run ended."""
+    key can never exceed the attempt limit, run a second fallback, start after the run ended, or start
+    a fallback once the caller is stopping."""
     def check(conn):
+        if fallback and stop is not None and stop():
+            raise MaestroError("the caller is stopping", code="stopping")
         if method not in ("report_draft",) + SLACK_METHODS and store.get_run(conn, run_id)["state"] in TERMINAL:
             raise MaestroError(f"run {run_id} has ended", code="run_ended")  # a final report or a chat may still talk
         if method in SLACK_METHODS and slack_cap is not None and conn.execute(
@@ -337,7 +341,7 @@ def call(root: Path, conn, run, role: str, method: str, job_id: str, inputs: dic
         try:
             res = _invoke(root, conn, run, routing, role, method, job_id, cfg, inputs, schema, prompt, default,
                           fake, fallback, budget, _guard(run_id, job_id, limit, bool(fallback), method,
-                                                         _slack_cap(root, method)))
+                                                         _slack_cap(root, method), stop))
         except MaestroError as e:
             if e.code not in _RESERVE_REFUSALS:
                 raise
