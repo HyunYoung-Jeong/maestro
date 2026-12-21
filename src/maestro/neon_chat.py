@@ -80,7 +80,8 @@ def _norm(s: str) -> str:
 _DASHED = (r"(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*"
            r"|[A-Za-z]{1,3}-[0-9a-f]{8,}(?![0-9A-Za-z])")  # r-…, Q-1, F-01; also hex ids without a digit
 _INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Z]{1,2}[0-9]{1,4}(?![0-9A-Za-z])|" + _DASHED + ")")
-_DASHED_ID = re.compile(r"(?<![A-Za-z0-9-])(?:" + _DASHED + ")")
+_LINE_ID = re.compile(r"(?<![A-Za-z0-9-])(?:(?:[A-Za-z]{1,3}|lead|job)-[0-9a-f]{6,}|[A-Z]-[0-9]{1,3})(?![0-9A-Za-z-])")
+# ^ the decision line's ids: run/lead/job hex ids and Q-1, T-1, F-01; never UTF-8 or SHA-256
 _HEX = re.compile(r"[0-9a-f]+")
 
 
@@ -127,8 +128,8 @@ def problems(text: str, sources: str, ids: set[str] | frozenset = frozenset()) -
     Slack would cut."""
     norm = _norm(text)
     out = [f"internal id: {i!r}" for i in dict.fromkeys(_INTERNAL_ID.findall(norm))]
-    out += [f"internal id: {t!r}" for t in dict.fromkeys(re.findall(r"[0-9A-Za-z][0-9A-Za-z_-]*", norm))
-            if t.lower() in ids and f"internal id: {t!r}" not in out]
+    out += [f"internal id: {t!r}" for t in dict.fromkeys(w.strip("_-") for w in re.findall(r"[0-9A-Za-z][0-9A-Za-z_-]*", norm))
+            if t.lower() in ids and f"internal id: {t!r}" not in out]  # also inside Slack's _italics_
     if m := (specialists.LOCAL_PATH.search(norm) or re.search(r"\S*://", norm) or _RELATIVE.search(norm)):
         out.append(f"link or local path: {norm[m.start():m.start() + 60]!r}")
     known = _facts(sources)
@@ -349,10 +350,11 @@ def _finish_turn(conn, key: str, result: dict, item: tuple | None, **kw) -> dict
 SORRY = "지금은 답을 만들지 못했습니다. 잠시 뒤 다시 말씀해 주세요."
 NOT_APPLIED = "말씀하신 내용을 선택지 가운데 하나로 정하지 못했어요. 버튼으로 고르시거나, 선택지를 골라 다시 말씀해 주세요."
 SEVERAL = "기다리는 결정이 여러 개라 어느 것에 대한 말씀인지 정할 수 없어요. 해당 질문 메시지의 스레드에서 답해 주세요."
-FREE_TEXT = "이 결정은 선택지가 없어요. 질문 메시지의 스레드에 답을 그대로 적어 주시면 그 말씀이 답으로 기록돼요."
+FREE_TEXT = "이 결정은 선택지가 없어요. 질문 메시지의 스레드에 답을 적어 주시면, 그 말씀으로 확정할지 묻는 버튼을 보내 드려요."
+ANSWER_MAX = 500  # a free answer is shown whole above its button; longer ones are typed in the terminal
 
 
-ELSEWHERE = "확인 버튼은 해당 질문 메시지의 스레드에 올렸어요."
+ELSEWHERE = "이 말씀에 대한 답은 해당 질문 메시지의 스레드에 올렸어요."
 CONFIRM_HINT = "확정하시려면 아래 버튼을 눌러 주세요."
 EXPIRED = "그사이 이 결정이 이미 정해졌거나 선택지가 바뀌어서, 확정 버튼은 붙이지 않았어요."
 
@@ -363,8 +365,9 @@ def effect_word(option: dict) -> str:
         return "보류"
     names = {"extra_review_rounds": "리뷰 한 번 더", "extra_real_calls": "실제 호출 추가", "findings": "리뷰 지적 처리",
              "fix_task": "작업 수정"}
-    return "진행: " + ", ".join(names.get(k, "작업 계속") for k in option["effect"]) if option.get("effect") \
-        else "답변으로 기록하고 진행"
+    if option.get("effect"):
+        return "진행: " + ", ".join(names.get(k, "작업 계속") for k in option["effect"])
+    return "진행: 실패한 검사 다시 실행" if option.get("template") == "retry" else "답변으로 기록하고 진행"
 
 
 def proposal_text(reply: str, question: str, option: dict, others: list[str], ids=frozenset()) -> str:
@@ -375,8 +378,9 @@ def proposal_text(reply: str, question: str, option: dict, others: list[str], id
     head = f"선택: {option['label']} → {effect_word(option)}\n{CONFIRM_HINT}"
     if option["label"] not in reply or any(o in reply for o in others if o not in option["label"]):
         reply = ""
-    question = _DASHED_ID.sub("", (question.strip().splitlines() or [""])[0])
-    question = re.sub(r"[0-9A-Za-z][0-9A-Za-z_-]*", lambda m: "" if m[0].lower() in ids else m[0], question)
+    question = _LINE_ID.sub("", (question.strip().splitlines() or [""])[0])
+    question = re.sub(r"[0-9A-Za-z][0-9A-Za-z_-]*",
+                      lambda m: "" if len(m[0]) > 1 and m[0].lower() in ids else m[0], question)
     question = re.sub(r"\[\s*\]|\s{2,}", " ", question).strip()
     room = 2900 - len(head)
     question = question if len(question) <= room // 2 else question[:room // 2 - 1] + "…"
@@ -418,6 +422,13 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
     target = next((q for q in cands if (q["run_id"], q["question_id"]) == (intent.get("run_id"), intent.get("question_id"))),
                   None)
     option = next((o for o in (target or {}).get("options") or [] if o["id"] == intent.get("choice")), None)
+    answer = turn["text"].strip()
+    if option is None and target is not None and not target["options"] and intent.get("answer") \
+            and 0 < len(answer) <= ANSWER_MAX:  # an option-less decision: the person's own words, on a click
+        offer = {"run_id": run_id, "question_id": target["question_id"], "option_version": snap[target["question_id"]],
+                 "choice": FREE, "answer": answer, "verbatim": turn["text"], "attempt_id": res.attempt_id}
+        return _propose(conn, key, turn, {**info, "outcome": "proposed", "intent": intent, "proposal": offer},
+                        proposal_text("", target["text"], {"label": answer}, [], _ids(files)))
     if option is None:  # Neon was sure, but of nothing that can be offered: never let its reply say otherwise
         text = SEVERAL if ctx.get("several") else FREE_TEXT if target is not None and not target["options"] \
             else NOT_APPLIED
@@ -429,12 +440,19 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
                 if o["id"] == option["id"])  # with its effect / hold: Neon's view leaves them out
     text = proposal_text(reply, target["text"], full, [o["label"] for o in target["options"] if o is not option],
                          _ids(files))
-    result = {**info, "outcome": "proposed", "intent": intent, "proposal": offer}
+    return _propose(conn, key, turn, {**info, "outcome": "proposed", "intent": intent, "proposal": offer}, text)
+
+
+FREE = "T"  # the button id of a free answer (option-less decisions have no option ids)
+
+
+def _propose(conn, key: str, turn, result: dict, text: str) -> dict:
+    offer = result["proposal"]
     with store.tx(conn):  # always under its question's post; a word where the person wrote, if elsewhere
-        if _end_turn(conn, key, result, (f"proposal:{key}", run_id, target["question_id"], "proposal", text),
-                     here=False, option_version=offer["option_version"]) and thread_q != target["question_id"]:
+        if _end_turn(conn, key, result, (f"proposal:{key}", offer["run_id"], offer["question_id"], "proposal", text),
+                     here=False, option_version=offer["option_version"]) and turn["question_id"] != offer["question_id"]:
             from .slack_bridge import enqueue
-            enqueue(conn, f"chat:{key}", run_id, thread_q, "chat", ELSEWHERE,
+            enqueue(conn, f"chat:{key}", offer["run_id"], turn["question_id"], "chat", ELSEWHERE,
                     thread_ts=json.loads(turn["evidence"]).get("thread_ts"))
     return result
 
@@ -486,18 +504,21 @@ def work(root: Path, conn, stop=lambda: False) -> dict:
 class Worker:
     """One background thread with its own connection: Neon calls never hold up `serve`'s ACKs."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, stop=lambda: False):
         self.root, self.pool, self.busy = root, ThreadPoolExecutor(max_workers=1, thread_name_prefix="neon"), None
-        self.stopping = False
+        self.stopping, self.stop = False, stop  # `stop`: serve's signal, seen before the loop ends
+
+    def _stopped(self) -> bool:
+        return self.stopping or bool(self.stop())
 
     def kick(self) -> None:
-        if not self.stopping and (self.busy is None or self.busy.done()):
+        if not self._stopped() and (self.busy is None or self.busy.done()):
             self.busy = self.pool.submit(self._run)
 
     def _run(self) -> dict:
         conn = store.connect(self.root / ".maestro")
         try:
-            return work(self.root, conn, lambda: self.stopping)
+            return work(self.root, conn, self._stopped)
         finally:
             conn.close()
 

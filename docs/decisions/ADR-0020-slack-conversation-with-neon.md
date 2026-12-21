@@ -150,3 +150,16 @@ The seventh re-review traced its three high findings (N61–N63) to two convenie
 - **A voice-off restart (N64)** deletes, rather than fails, the turns of messages it has not processed, so whichever serve handles the message next (plain or Neon) answers it.
 - **Known limits kept (N48, N53, N59).** Ids written only inside free text, a single option label over Slack's limit, and plain relative paths such as `src/a.py` are not caught.
 
+## Amendment 9 (2026-12-22): every decision by a click, free answers too
+The eighth re-review found one high finding (N71). With voice on, a reply in an option-less decision's thread was still recorded at once as its answer, so a short "네" to Neon's own follow-up could settle the decision.
+- **With voice on, a thread reply to an option-less decision goes to Neon like any other message (N71).** When Neon is sure the person is answering, the runtime proposes the person's own words, never Neon's, as the answer, with one confirm button. Only the click records it, with the same evidence as an option click. Answers over 500 characters are not proposed; they are typed in the terminal. With voice off, the reply is recorded directly, as before.
+- **The note left where the person wrote** says only that the answer was posted in the question's thread. It never promises a button that may not be attached (N72).
+- **A click that loses to another decision always hears back (N74),** also when it is replayed after a restart. The notice's key is the click's, so it is posted once.
+- **What an option does (N75).** The retry template reads "진행: 실패한 검사 다시 실행", so it never looks like a plain option with the same label.
+- **Checks (N77, N67).**
+  - An id wrapped in Slack italics (`_A_`) is still an id.
+  - The decision line drops only run/lead/job hex ids, `X-n` ids and the multi-character ids its inputs name. It keeps UTF-8, SHA-256 and single letters.
+- **Records (N78).** An expired proposal stores the text that was shown, so Neon's history never reads a button prompt that was not posted.
+- **Stopping (N79).** The Neon worker sees serve's stop signal at once, not only after the loop ends.
+- **Known limits kept.** N66 (Neon words that name the proposed option yet describe it wrongly), N73 (a proposal that follows a reposted question to its newest message) and N76 (an unknown question post is not counted as shown) are recorded for a later branch.
+

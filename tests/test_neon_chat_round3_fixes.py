@@ -77,6 +77,8 @@ def test_n12_a_decision_opened_after_the_message_is_not_decided_by_it(repo):
                               "slack_chat:human_interface#1": intent(run_id, qid, choice="A")}))
     _work(b, repo, conn)
     assert questions._q(conn, run_id, qid)["state"] == "open"
+    assert json.loads(conn.execute("SELECT context FROM slack_turns").fetchone()[0])["open"] == {}   # N80
+    assert not conn.execute("SELECT 1 FROM slack_outbox WHERE kind='proposal'").fetchone()
 
 
 def test_n13_a_direct_free_text_answer_carries_the_posted_option_version(repo, monkeypatch):

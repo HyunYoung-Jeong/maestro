@@ -339,6 +339,13 @@ class Bridge:
                 offer = neon_chat.proposal(self.conn, posted["item_key"]) or {}
                 if offer.get("choice") != choice:
                     return {"outcome": "invalid", "reason": "button is not the option this message proposed"}
+                if "answer" in offer:  # a free answer: the person's own words, confirmed by this click
+                    q = questions._q(self.conn, run_id, qid)
+                    evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=ov,
+                                    verbatim=offer["answer"], interpreted_by={
+                                        "role": neon_chat.ROLE, "attempt_id": offer.get("attempt_id"),
+                                        "verbatim": offer.get("verbatim")})
+                    return self._apply(q, {"answer": offer["answer"], "option_version": ov}, key, evidence)
                 evidence["interpreted_by"] = {"role": neon_chat.ROLE, "attempt_id": offer.get("attempt_id"),
                                               "verbatim": offer.get("verbatim")}
             q = questions._q(self.conn, run_id, qid)
@@ -369,7 +376,7 @@ class Bridge:
         q = questions._q(self.conn, posted["run_id"], posted["question_id"])
         evidence.update(ts=msg.get("ts"), verbatim=text)
         opts = json.loads(q["options"])
-        if not opts and text.strip() and not text.rstrip().endswith("?"):  # a free-text question: the reply is the answer
+        if not self.voice and not opts and text.strip() and not text.rstrip().endswith("?"):  # the reply is the answer
             return self._apply(q, {"answer": text.strip(), "option_version": posted["option_version"]}, key, evidence)
         option = questions.match_option(opts, text)
         if option is not None:  # judged against the option set of the message it replies to
@@ -408,8 +415,8 @@ class Bridge:
             elif res["outcome"] == "held":
                 enqueue(self.conn, f"{qk}:held:{key}", q["run_id"], q["question_id"], "ack",
                         f"{q['question_id']} 보류: 같은 스레드에서 다시 선택할 수 있습니다")
-            elif res["outcome"] == "duplicate" and not res.get("duplicate") and \
-                    res.get("choice") != answer.get("choice"):  # decided another way before this click
+            elif res["outcome"] == "duplicate" and "choice" in answer and \
+                    res.get("choice") != answer.get("choice"):  # decided another way (also on a replay: same key)
                 enqueue(self.conn, f"{qk}:stale:{key}", q["run_id"], q["question_id"], "stale",
                         f"{q['question_id']}: 이미 다른 선택({res.get('choice') or '자유 답변'})으로 정해져 있어 적용하지 않았습니다")
             elif res["outcome"] in ("stale", "invalid"):
@@ -503,6 +510,8 @@ class Bridge:
                 _confirm(self.conn, q, item) if item["kind"] == "proposal" else None
             if item["kind"] == "proposal" and buttons is None:  # decided or changed meanwhile: say so instead
                 text = text.split("\n\n", 1)[0].replace(neon_chat.CONFIRM_HINT, neon_chat.EXPIRED)
+                self.conn.execute("UPDATE slack_outbox SET text=? WHERE item_key=?", (text, item["item_key"]))
+                # ^ what was shown is what Neon's history reads
             first = item["first_attempt_at"]
             posting = False
             try:
@@ -566,7 +575,8 @@ def _confirm(conn, q, item) -> list[dict] | None:
     offer = neon_chat.proposal(conn, item["item_key"])
     if q is None or offer is None or q["state"] not in ("open", "held") or q["option_version"] != item["option_version"]:
         return None  # decided meanwhile, or the options moved on: the text alone (it decides nothing)
-    label = next((o["label"] for o in json.loads(q["options"]) if o["id"] == offer["choice"]), None)
+    label = next((o["label"] for o in json.loads(q["options"]) if o["id"] == offer["choice"]), None) \
+        if "answer" not in offer else offer["answer"]
     return [{"id": offer["choice"], "label": "이 선택으로 확정",
              "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{offer['choice']}"}] if label else None
 
@@ -741,7 +751,7 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
     lock = _serve_lock(root)
     try:
         b = Bridge(root, conn, SlackTransport(web))
-        neon = neon_chat.Worker(root) if b.voice else None
+        neon = neon_chat.Worker(root, lambda: bool(stop)) if b.voice else None
         if not b.voice:
             neon_chat.retire(conn)  # left by an earlier serve with voice on: answered in the runtime's words
         check_dm(b.t, b.id)

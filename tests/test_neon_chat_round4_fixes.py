@@ -28,10 +28,11 @@ def test_n25_a_number_neon_makes_up_is_never_recorded_as_the_decision(repo):
         "slack_chat:human_interface#1": intent(r, q, "그렇게 할게요.", answer="900초로 한다")})
     with store.tx(conn):
         conn.execute("UPDATE questions SET options='[]' WHERE run_id=? AND question_id=?", (run_id, qid))
-    b.receive(top("E1", "그 결정은 30초로 해 줘"))     # Neon reads it (a thread reply is applied verbatim)
+    b.receive(top("E1", "그 결정은 30초로 해 줘"))
     _work(b, repo, conn)
     assert questions._q(conn, run_id, qid)["state"] == "open"
-    assert b.t.messages[-1]["text"] == neon_chat.FREE_TEXT       # Neon never writes a decision itself
+    post = next(m for m in b.t.messages if m["key"].startswith("proposal:"))   # Neon never writes a decision itself:
+    assert "그 결정은 30초로 해 줘" in post["text"] and "900" not in post["text"]  # the person's words are offered
 
 
 def test_n23_an_unrelated_unknown_post_does_not_block_a_reply_under_a_known_one(repo):
