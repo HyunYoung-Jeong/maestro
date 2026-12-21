@@ -163,3 +163,19 @@ The eighth re-review found one high finding (N71). With voice on, a reply in an 
 - **Stopping (N79).** The Neon worker sees serve's stop signal at once, not only after the loop ends.
 - **Known limits kept.** N66 (Neon words that name the proposed option yet describe it wrongly), N73 (a proposal that follows a reposted question to its newest message) and N76 (an unknown question post is not counted as shown) are recorded for a later branch.
 
+## Known limits at the end of this branch (2026-12-22)
+The person decided to stop here: voice is opt-in and rarely used. The ninth re-review's open items are recorded, not fixed, for a later branch.
+- **N81: an exact option reply still decides at once with voice on.** A reply in a question's thread that is exactly an option id, or a template's label or alias (e.g. "다시 해", "보류"), is applied directly, as without voice. So a short reply to Neon's own yes/no follow-up decides when it happens to be such a word. "네", "응" and "그래" are not aliases. Fix later: with voice on, decide only by clicks (an exact reply becomes a proposal).
+- **N82: voice is read at handling time, not receipt.** A message received with voice on but handled after a voice-off restart follows the voice-off rules, so a free reply can be recorded directly. Fix later: handle a message with the voice setting stored at receipt.
+- **Medium.**
+  - N72: the note elsewhere is also sent when the proposal post was definitely rejected.
+  - N83: no stale notice for a losing free answer.
+  - N84: "실패한 검사 다시 실행" is also shown for a lead retry.
+  - N85: expiry cuts a multi-line free answer.
+  - N86: reconciliation can overwrite a delivered proposal's stored text.
+  - N87: the chat prompt's confidence rule names options only, so a real Neon may not propose free answers.
+  - N88: an answer over 500 characters gets FREE_TEXT instead of the terminal route.
+  - N89: Slack emphasis between a sign and a number hides the sign from the facts check.
+- **Low.** N90: the stale free-answer test does not flush the proposal.
+- **Earlier limits still stand:** N21, N26, N43, N48, N53, N58, N59, N66, N73, N76.
+
