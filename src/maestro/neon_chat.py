@@ -2,10 +2,9 @@
 
 Outbound: every runtime notice (question, answer received, work resumed, done, ...) is rewritten by Neon
 as a short Korean chat message before it is posted. Inbound: any DM text that is not a button or an
-exact option reply goes to Neon, which answers from the run records and may read the text as an answer
-to an open question. Neon only proposes `{question_id, choice | answer, confident}`; the runtime applies
-it through `questions.apply_answer` (the same checks and audit trail as a button), and only when Neon is
-confident. Every number, id or SHA in Neon's text must appear in its inputs, else the runtime's own text
+exact option reply goes to Neon, which answers from the run records and may read the text as choosing an
+option of an open decision. Neon never decides: a confident reading is posted with one confirm button,
+and only the person's click decides (the ordinary button path, bound to the question and option set). Every number, id or SHA in Neon's text must appear in its inputs, else the runtime's own text
 is sent. Neon calls take 10-30 s, so `serve` runs them on a worker thread (`Worker`): ACKs never wait.
 """
 
@@ -45,9 +44,8 @@ CREATE TABLE IF NOT EXISTS slack_turns (
   text TEXT NOT NULL,
   evidence TEXT NOT NULL,
   inbox_id INTEGER NOT NULL,          -- receipt order (slack_inbox.id)
-  context TEXT NOT NULL,              -- as of receipt: {answers_seen, open: {question_id: option_version}}
+  context TEXT NOT NULL,              -- as of receipt: {open: {question_id: option_version}, several}
   state TEXT NOT NULL CHECK (state IN ('pending','done','failed')),
-  neon TEXT,                          -- Neon's checked reading, kept while the turn waits (no second call)
   result TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -79,7 +77,7 @@ _DASHES = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u
 def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s).translate(_DASHES)
 # runtime ids mean nothing to the person (r-9b4a…, Q-1, T-1, F-01, lead-T-1-…): Neon names things instead
-_INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9-])(?:(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*"
+_INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Z]{1,2}[0-9]{1,4}(?![0-9A-Za-z])|(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*"
                           r"|[A-Za-z]{1,3}-[0-9a-f]{8,}(?![0-9A-Za-z]))")  # also hex ids without a digit
 _HEX = re.compile(r"[0-9a-f]+")
 
@@ -263,9 +261,7 @@ def receipt(conn) -> dict:
                             " LIMIT 1", (q["run_id"], q["question_id"])).fetchone()
         if post is not None:
             shown.append([q["run_id"], q["question_id"], post["option_version"], post["slack_ts"]])
-    return {"at": time.time(), "run": shown[0][0] if len(shown) == 1 else pick_run(conn), "shown": shown,
-            "answers_seen": conn.execute("SELECT COALESCE(MAX(id), 0) FROM question_answers").fetchone()[0],
-            "events_seen": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]}
+    return {"run": shown[0][0] if len(shown) == 1 else pick_run(conn), "shown": shown}
 
 
 def _before(post_ts, msg_ts) -> bool:
@@ -295,16 +291,12 @@ def take(conn, key: str, text: str, evidence: dict, run_id: str | None = None, q
         conn.execute("INSERT OR IGNORE INTO slack_turns (turn_key, run_id, question_id, text, evidence, inbox_id,"
                      " context, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?, 'pending', ?, ?)",
                      (key, run_id, question_id, text, json.dumps(evidence, ensure_ascii=False), inbox["id"],
-                      json.dumps({"answers_seen": ctx.get("answers_seen", 0), "events_seen": ctx.get("events_seen", 0),
-                                  "open": snap, "several": not question_id and len(shown) > 1}),
+                      json.dumps({"open": snap, "several": not question_id and len(shown) > 1}),
                       store.now(), store.now()))
     return {"outcome": "neon", **({"question_id": question_id} if question_id else {})}
 
 
-HOLD_BACK_S = 60  # a decision waits at most this long for a newer, not yet processed Slack event
-
-
-def _end_turn(c, key: str, result: dict, item: tuple | None) -> bool:
+def _end_turn(c, key: str, result: dict, item: tuple | None, **kw) -> bool:
     """Inside a transaction: end a pending turn and queue its message, once."""
     from .slack_bridge import enqueue
     if not c.execute("UPDATE slack_turns SET state=?, result=?, updated_at=? WHERE turn_key=? AND state='pending'",
@@ -313,129 +305,67 @@ def _end_turn(c, key: str, result: dict, item: tuple | None) -> bool:
         return False
     if item is not None:  # in the thread the person wrote in, even if the question was posted again since
         ev = json.loads(c.execute("SELECT evidence FROM slack_turns WHERE turn_key=?", (key,)).fetchone()[0])
-        enqueue(c, *item, thread_ts=ev.get("thread_ts"))
+        enqueue(c, *item, thread_ts=ev.get("thread_ts"), **kw)
     return True
 
 
-def _finish_turn(conn, key: str, result: dict, item: tuple | None) -> dict:
+def _finish_turn(conn, key: str, result: dict, item: tuple | None, **kw) -> dict:
     with store.tx(conn):
-        _end_turn(conn, key, result, item)
+        _end_turn(conn, key, result, item, **kw)
     return result
 
 
 SORRY = "지금은 답을 만들지 못했습니다. 잠시 뒤 다시 말씀해 주세요."
-NOT_APPLIED = "말씀하신 내용을 결정으로 반영하지 못했어요. 버튼으로 고르시거나, 선택지 가운데 하나를 골라 다시 말씀해 주세요."
+NOT_APPLIED = "말씀하신 내용을 선택지 가운데 하나로 정하지 못했어요. 버튼으로 고르시거나, 선택지를 골라 다시 말씀해 주세요."
 SEVERAL = "기다리는 결정이 여러 개라 어느 것에 대한 말씀인지 정할 수 없어요. 해당 질문 메시지의 스레드에서 답해 주세요."
-UNREAD_LATER = ("뒤이어 보내신 말씀을 읽지 못해서, 앞서 말씀하신 결정도 적용하지 않았어요. "
-                "원하시는 결정을 다시 말씀해 주세요.")
+FREE_TEXT = "이 결정은 선택지가 없어요. 질문 메시지의 스레드에 답을 그대로 적어 주시면 그 말씀이 답으로 기록돼요."
 
 
-class _Later(Exception):
-    """A newer message about this run is not handled yet: decide after it (it may change the decision)."""
-
-
-def _newer_pending(c, turn) -> bool:
-    if c.execute("SELECT 1 FROM slack_turns WHERE state='pending' AND inbox_id>? AND run_id IS ?",
-                 (turn["inbox_id"], turn["run_id"])).fetchone():
-        return True
-    now = time.time()
-    return any(now - json.loads(r[0] or "{}").get("at", 0) < HOLD_BACK_S for r in c.execute(
-        "SELECT context FROM slack_inbox WHERE state='received' AND id>?", (turn["inbox_id"],)))
-
-
-def _later_unread(conn, turn) -> bool:
-    """A later message about the same run ended without Neon's reading (failed, or decided nothing): it may
-    have been a correction, so an earlier answer held back for it is not applied."""
-    return any(json.loads(r[0] or "{}").get("outcome") not in ("answer_applied", "answer_held", "answer_stale")
-               for r in conn.execute("SELECT result FROM slack_turns WHERE run_id IS ? AND inbox_id>? AND state IN"
-                                     " ('done','failed')", (turn["run_id"], turn["inbox_id"])))
+def proposal(conn, key: str) -> dict | None:
+    """The option a `proposal:<turn>` post offers: {run_id, question_id, option_version, choice}."""
+    row = conn.execute("SELECT result FROM slack_turns WHERE turn_key=?", (key.split(":", 1)[1],)).fetchone()
+    return (json.loads(row[0]) or {}).get("proposal") if row and row[0] else None
 
 
 def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
-    """Neon answers one DM text; a confident reading as an answer is applied by the runtime. Only the
-    turn's run is shown to Neon, and only decisions that were open when the message arrived can be decided."""
-    from .slack_bridge import NO_RUN_TEXT, question_key
+    """Neon answers one DM text. It never decides: when it confidently reads the text as choosing an option,
+    the runtime posts that reading with one confirm button, and only the person's click (the ordinary button
+    path: bound to the question and the option set shown) decides. Only the turn's run is shown to Neon."""
+    from .slack_bridge import NO_RUN_TEXT
     turn = conn.execute("SELECT * FROM slack_turns WHERE turn_key=? AND state='pending'", (key,)).fetchone()
     if turn is None:
         return {"outcome": "settled"}
-    ev, thread_q, ctx = json.loads(turn["evidence"]), turn["question_id"], json.loads(turn["context"])
+    thread_q, ctx = turn["question_id"], json.loads(turn["context"])
     run = _run_for(conn, turn["run_id"]) if turn["run_id"] else None
     if run is None:
         return _finish_turn(conn, key, {"outcome": "no_run"}, (f"chat:{key}", None, None, "chat", NO_RUN_TEXT))
     run_id, snap = run["run_id"], ctx["open"]
     cands = [q for q in _open_questions(conn, run_id) if q["question_id"] in snap]
-    if turn["neon"]:  # read before, then held back by a newer message: no second call
-        cached = json.loads(turn["neon"])
-        reply, payload, attempt, info = cached["reply"], cached["payload"], cached["attempt_id"], cached["info"]
-    else:
-        files = _files({"message.json": {"text": turn["text"], "thread_question": thread_q}, "questions.json": cands,
-                        "history.json": _history(conn, run_id), "run.json": _run_info(root, conn, run_id)})
-        reply, res, info = _ask(root, conn, run, CHAT, key, files, CHAT_SCHEMA, {"reply": "", "intent": None},
-                                "reply", stop)
-        if reply is None:
-            return _finish_turn(conn, key, {**info, "outcome": "neon_failed"},
-                                (f"chat:{key}", run_id, thread_q, "chat", SORRY))
-        payload, attempt = res.payload, res.attempt_id
-    intent = payload.get("intent") or {}
-    target = next((q for q in cands if (q["run_id"], q["question_id"]) == (intent.get("run_id"), intent.get("question_id"))),
-                  None)
-    answer = None
-    if target is not None:  # against the option set seen when the message arrived: one that moved on is stale
-        version = snap[target["question_id"]]
-        if target["options"] and intent.get("choice"):
-            answer = {"choice": intent["choice"], "option_version": version}
-        elif not target["options"] and (intent.get("answer") or "").strip() and not problems(
-                intent["answer"], turn["text"] + json.dumps(target, ensure_ascii=False)):
-            answer = {"answer": intent["answer"].strip(), "option_version": version}  # nothing the person or
-            # the decision did not say: a number Neon made up is never recorded as the person's decision
+    files = _files({"message.json": {"text": turn["text"], "thread_question": thread_q}, "questions.json": cands,
+                    "history.json": _history(conn, run_id), "run.json": _run_info(root, conn, run_id)})
+    reply, res, info = _ask(root, conn, run, CHAT, key, files, CHAT_SCHEMA, {"reply": "", "intent": None}, "reply",
+                            stop)
+    if reply is None:
+        return _finish_turn(conn, key, {**info, "outcome": "neon_failed"},
+                            (f"chat:{key}", run_id, thread_q, "chat", SORRY))
+    intent = res.payload.get("intent") or {}
     if intent.get("confident") is not True:
         return _finish_turn(conn, key, {**info, "outcome": "chat", "intent": intent or None},
-                            (f"chat:{key}", run_id, thread_q, "chat", reply))
-    if answer is None:  # Neon was sure, but of nothing the runtime can apply: never let its reply say otherwise
+                            (f"chat:{key}", run_id, thread_q, "chat", SEVERAL if ctx.get("several") else reply))
+    target = next((q for q in cands if (q["run_id"], q["question_id"]) == (intent.get("run_id"), intent.get("question_id"))),
+                  None)
+    option = next((o for o in (target or {}).get("options") or [] if o["id"] == intent.get("choice")), None)
+    if option is None:  # Neon was sure, but of nothing that can be offered: never let its reply say otherwise
+        text = SEVERAL if ctx.get("several") else FREE_TEXT if target is not None and not target["options"] \
+            else NOT_APPLIED
         return _finish_turn(conn, key, {**info, "outcome": "not_applicable", "intent": intent, "draft": reply},
-                            (f"chat:{key}", run_id, thread_q, "chat", SEVERAL if ctx.get("several") else NOT_APPLIED))
-    if turn["neon"] and _later_unread(conn, turn):  # held back for a later message that could not be read
-        return _finish_turn(conn, key, {**info, "outcome": "later_unread", "intent": intent, "draft": reply},
-                            (f"chat:{key}", run_id, thread_q, "chat", UNREAD_LATER))
-    qid = target["question_id"]
-    qk = question_key(conn, run_id, qid)
-    evidence = {**ev, "verbatim": turn["text"], "interpreted_by": {"role": ROLE, "attempt_id": attempt, "intent": intent}}
-    done = {**info, "intent": intent}
-
-    def superseded(c) -> bool:  # decided or held since this arrived, by anything but an earlier Slack message,
-        # or a run decision made in the terminal since (it may grant the same thing)
-        return c.execute("SELECT 1 FROM question_answers WHERE run_id=? AND question_id=? AND id>? AND outcome IN"
-                         " ('applied','held') AND answer_key NOT IN (SELECT 'slack:' || dedup_key FROM slack_inbox"
-                         " WHERE id<?)", (run_id, qid, ctx["answers_seen"], turn["inbox_id"])).fetchone() is not None \
-            or c.execute("SELECT 1 FROM events WHERE run_id=? AND seq>? AND type='run_decision_recorded' AND"
-                         " json_extract(payload, '$.question') IS NULL",
-                         (run_id, ctx.get("events_seen", 0))).fetchone() is not None
-
-    def within(c, result):  # the reply and the turn's end commit with the decision, or nothing does
-        if _newer_pending(c, turn):
-            raise _Later()
-        o = result["outcome"]
-        if o == "applied":
-            item = (f"{qk}:ack", run_id, qid, "chat", reply)
-        elif o == "held":
-            item = (f"{qk}:held:{key}", run_id, qid, "chat", reply)
-        else:
-            item = (f"{qk}:stale:{key}", run_id, qid, "stale", f"{qid}: 적용하지 않았습니다 ({result.get('reason') or o})")
-        done["outcome"] = f"answer_{o}"
-        _end_turn(c, key, done, item)
-    try:
-        questions.apply_answer(root, conn, run_id, qid, answer, source="slack", answer_key=f"slack:{key}",
-                               evidence=evidence, superseded=superseded, within=within)
-    except _Later:
-        with store.tx(conn):  # Neon's reading is kept; a later pass decides after that message
-            conn.execute("UPDATE slack_turns SET neon=?, updated_at=? WHERE turn_key=? AND state='pending'",
-                         (json.dumps({"reply": reply, "payload": payload, "attempt_id": attempt, "info": info},
-                                     ensure_ascii=False, default=str), store.now(), key))
-        return {"outcome": "later"}
-    except MaestroError as e:  # before the commit: refuse; after it (resume trouble): the turn is already done
-        return _finish_turn(conn, key, {**done, "outcome": "answer_invalid", "reason": e.code},
-                            (f"{qk}:stale:{key}", run_id, qid, "stale", f"{qid}: 적용하지 않았습니다 ({e.code})"))
-    return done
+                            (f"chat:{key}", run_id, thread_q, "chat", text))
+    offer = {"run_id": run_id, "question_id": target["question_id"], "option_version": snap[target["question_id"]],
+             "choice": option["id"], "verbatim": turn["text"], "attempt_id": res.attempt_id}
+    text = (f"{reply}\n\n확정하시려면 아래 버튼을 눌러 주세요.\n결정: {target['text']}\n선택: {option['label']}")
+    return _finish_turn(conn, key, {**info, "outcome": "proposed", "intent": intent, "proposal": offer},
+                        (f"proposal:{key}", run_id, target["question_id"], "proposal", text),
+                        option_version=offer["option_version"])
 
 
 VOICE_OFF = "지금은 대화로 답할 수 없어요. 결정은 버튼이나 선택지 문구로 답해 주세요."
@@ -471,7 +401,7 @@ def work(root: Path, conn, stop=lambda: False) -> dict:
         if stop():
             return done
         try:
-            if chat(root, conn, turn["turn_key"], stop)["outcome"] not in ("settled", "later"):
+            if chat(root, conn, turn["turn_key"], stop)["outcome"] != "settled":
                 done["chats"] += 1
         except Exception as e:  # noqa: BLE001  the person still hears back
             _finish_turn(conn, turn["turn_key"], {"outcome": "error", "failure": f"{type(e).__name__}"},

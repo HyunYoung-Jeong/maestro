@@ -31,7 +31,7 @@ def test_n25_a_number_neon_makes_up_is_never_recorded_as_the_decision(repo):
     b.receive(top("E1", "그 결정은 30초로 해 줘"))     # Neon reads it (a thread reply is applied verbatim)
     _work(b, repo, conn)
     assert questions._q(conn, run_id, qid)["state"] == "open"
-    assert b.t.messages[-1]["text"] == neon_chat.NOT_APPLIED
+    assert b.t.messages[-1]["text"] == neon_chat.FREE_TEXT       # Neon never writes a decision itself
 
 
 def test_n23_an_unrelated_unknown_post_does_not_block_a_reply_under_a_known_one(repo):

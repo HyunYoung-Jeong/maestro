@@ -53,21 +53,6 @@ def test_n31_a_run_decision_made_in_the_terminal_meanwhile_makes_the_reading_sta
     assert questions._q(conn, run_id, qid)["state"] == "open"
 
 
-def test_n32_an_unreadable_later_correction_stops_the_earlier_answer(repo):
-    run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
-        "slack_chat:human_interface#1": intent(r, q, "진행할게요.", choice="A"),
-        "slack_chat:human_interface#2": {"failure": "timeout"},
-        "slack_chat:human_interface#3": {"failure": "timeout"}})
-    b.receive(thread_reply("E1", "그래 진행해", ts))
-    b.receive(thread_reply("E2", "아니, 일단 기다려", ts))
-    b.process()
-    for _ in range(3):
-        neon_chat.work(repo.root, conn)
-    b.flush()
-    assert questions._q(conn, run_id, qid)["state"] == "open"
-    assert neon_chat.UNREAD_LATER in [m["text"] for m in b.t.messages]
-
-
 def test_n29_uppercase_and_labelled_digit_free_shas_are_checked():
     src = json.dumps({"sha": "0123456789abcdef0123456789abcdef01234567"})
     assert neon_chat.problems("커밋은 DEADBEEF예요", src) == ["not in the inputs: 'deadbeef'"]

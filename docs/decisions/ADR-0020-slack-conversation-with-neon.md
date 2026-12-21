@@ -106,3 +106,19 @@ Test changes:
 
 Tests are in `tests/test_neon_chat_round5_fixes.py`. They fail on 9b188c6, except the timing test, which only strengthens a test. N36–N40 (medium and low) are not addressed in this amendment.
 
+## Amendment 6 (2026-12-22): Neon proposes, the person's click decides
+Five reviews showed the same pattern. While a conversational reading was applied directly, new timing races kept appearing between a message's arrival, Neon's 10-30 s reading, and other decisions. Examples are a correction still queued, a post whose outcome was unknown, and a terminal grant made meanwhile. This amendment replaces D4's "applied when Neon is confident" (and amendments 3-5's ordering machinery):
+- **Neon's confident reading decides nothing.** The runtime posts Neon's reply as a proposal (`kind proposal`). Below the reply it shows the decision's text and the option label in the runtime's own words, with one button: "'<option>'(으)로 확정".
+- **The click goes through the ordinary button path.**
+  - It is bound to the question and to the option set the person saw.
+  - A proposal button confirms only the option it proposed.
+  - A click after the decision was made elsewhere is stale.
+  - The evidence keeps Neon's attempt and the words it read.
+- **No direct conversational decision is left.** So the supersede check, the hold-back, the cached reading and receipt-order rules are gone, and `apply_answer` is back to main's form. The receipt-time `shown` rule from amendment 5 stays. It only chooses which decision a proposal may be about.
+- **A decision without options cannot be proposed.** The person is told to write the answer in the question's thread, which records the words as they are.
+- **A reply under a proposal** is about its decision.
+- **N48:** Ids without a hyphen (`F01`, `Q1`) are internal ids too.
+- **Known limit, kept:** N43 (and N21). A run decision made in the terminal (`flow decide`) leaves a checkpoint question open, so a later button click can grant the same extra round again. This is the existing button path and `flow decide`'s behaviour, not Neon's.
+
+Tests are in `tests/test_neon_chat_round6_fixes.py` and fail on d12b88a. Tests of the removed ordering paths were deleted, and the tests that expected direct application now press the confirm button.
+

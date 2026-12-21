@@ -98,30 +98,6 @@ def test_n13_a_direct_free_text_answer_carries_the_posted_option_version(repo, m
     assert questions._q(conn, run_id, qid)["state"] == "open"
 
 
-def test_n15_a_later_conversational_instruction_wins_over_an_earlier_one(repo):
-    run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
-        "slack_chat:human_interface#1": intent(r, q, "보류할게요.", choice="B"),
-        "slack_chat:human_interface#2": intent(r, q, "진행할게요.", choice="A")})
-    b.receive(thread_reply("E1", "일단 멈춰", ts))
-    b.receive(thread_reply("E2", "아니다, 한 번 더 해", ts))
-    b.process()
-    for _ in range(3):
-        neon_chat.work(repo.root, conn)
-    assert questions._q(conn, run_id, qid)["state"] == "answered"
-
-
-def test_n16_an_old_unhandled_event_does_not_block_a_decision_forever(repo):
-    run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
-        "slack_chat:human_interface#1": intent(r, q, choice="A")})
-    b.receive(thread_reply("E1", "그래 진행해", ts))
-    b.process()
-    with store.tx(conn):                                     # a later event stuck on a post never resolved
-        conn.execute("INSERT INTO slack_inbox (dedup_key, payload, state, context, created_at) VALUES"
-                     " ('stuck', '{}', 'received', ?, ?)", (json.dumps({"at": time.time() - 3600}), store.now()))
-    neon_chat.work(repo.root, conn)
-    assert questions._q(conn, run_id, qid)["state"] == "answered"
-
-
 def test_n18_once_counts_a_message_received_but_not_handled(repo):
     pytest.importorskip("slack_sdk")
     from slack_sdk.socket_mode.request import SocketModeRequest

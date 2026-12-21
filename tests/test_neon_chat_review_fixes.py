@@ -96,20 +96,20 @@ def test_f06_a_reply_to_an_older_option_set_is_stale(repo):
     with store.tx(conn):  # the options moved on after the message the person replied to
         conn.execute("UPDATE questions SET option_version=option_version+1 WHERE run_id=? AND question_id=?",
                      (run_id, qid))
-    neon_chat.work(repo.root, conn)
+    neon_chat.work(repo.root, conn), b.flush()
+    assert not b.t.messages[-1].get("buttons")                  # no confirm button on a set that moved on
     assert questions._q(conn, run_id, qid)["state"] == "open"
-    [row] = conn.execute("SELECT outcome, result FROM question_answers").fetchall()
-    assert row["outcome"] == "stale" and "option" in json.loads(row["result"])["reason"]
 
 
 def test_f07_a_hold_through_neon_is_confirmed_not_refused(repo):
-    reply = "알겠습니다. 이 결정은 잠시 보류해 둘게요."
+    from test_neon_chat import confirm
+    reply = "보류하시는 걸로 이해했어요."
     run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
         "slack_chat:human_interface#1": intent(r, q, reply, choice="B")})
     b.receive(thread_reply("E1", "일단 보류하자", ts))
     b.process(), neon_chat.work(repo.root, conn), b.flush()
+    assert confirm(b)["outcome"] == "held"
     assert questions._q(conn, run_id, qid)["state"] == "held"
-    assert b.t.messages[-1]["text"] == reply
 
 
 def test_f08_a_chat_carries_one_runs_records_only(repo):

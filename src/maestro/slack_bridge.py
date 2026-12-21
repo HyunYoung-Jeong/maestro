@@ -282,8 +282,14 @@ class Bridge:
         """The question message posted at `ts` (and the option version it shows), if any."""
         if not isinstance(ts, str) or not ts:
             return None
-        row = self.conn.execute("SELECT run_id, question_id, option_version FROM slack_outbox WHERE kind='question'"
-                                " AND state='sent' AND slack_ts=?", (ts,)).fetchone()
+        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
+                                " kind IN ('question','proposal') AND state='sent' AND slack_ts=?", (ts,)).fetchone()
+        return dict(row) if row else None
+
+    def _posted_question(self, run_id: str, qid: str) -> dict | None:
+        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
+                                " kind='question' AND state='sent' AND run_id=? AND question_id=? ORDER BY updated_at"
+                                " DESC, rowid DESC LIMIT 1", (run_id, qid)).fetchone()
         return dict(row) if row else None
 
     def _unresolved(self, run_id: str | None = None, qid: str | None = None) -> bool:
@@ -335,6 +341,12 @@ class Bridge:
                 return {"outcome": "ignored", "reason": "button is not on a posted message of this question"}
             if posted["option_version"] != ov:
                 return {"outcome": "invalid", "reason": "button option version differs from its message"}
+            if posted["kind"] == "proposal":  # Neon's reading, confirmed by this click
+                offer = neon_chat.proposal(self.conn, posted["item_key"]) or {}
+                if offer.get("choice") != choice:
+                    return {"outcome": "invalid", "reason": "button is not the option this message proposed"}
+                evidence["interpreted_by"] = {"role": neon_chat.ROLE, "attempt_id": offer.get("attempt_id"),
+                                              "verbatim": offer.get("verbatim")}
             q = questions._q(self.conn, run_id, qid)
             evidence.update(action_id=act.get("action_id"), action_ts=act.get("action_ts"), option_version=ov,
                             label=next((o["label"] for o in json.loads(q["options"]) if o["id"] == choice), None))
@@ -345,6 +357,8 @@ class Bridge:
             raise TypeError("text is not a string")
         thread = msg.get("thread_ts")
         posted = self._posted(thread)
+        if posted is not None and posted["kind"] == "proposal":  # a reply under a proposal: about its question
+            posted = self._posted_question(posted["run_id"], posted["question_id"]) or posted
         parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
                                    (thread,)).fetchone() if thread else None
         if posted is None and parent is None and thread and self._unresolved() and not self._waited(key):
@@ -489,7 +503,8 @@ class Bridge:
                                                    else None)
                     self.conn.execute("UPDATE slack_outbox SET channel=?, thread_ts=? WHERE item_key=?",
                                       (channel, thread, item["item_key"]))
-            buttons = _buttons(q, item) if item["kind"] == "question" else None
+            buttons = _buttons(q, item) if item["kind"] == "question" else \
+                _confirm(self.conn, q, item) if item["kind"] == "proposal" else None
             first = item["first_attempt_at"]
             posting = False
             try:
@@ -546,6 +561,16 @@ def _buttons(q, item) -> list[dict] | None:
     return [{"id": o["id"], "label": redact(f"{o['id']}. {o['label']}"),
              "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{o['id']}"}
             for o in json.loads(q["options"])]
+
+
+def _confirm(conn, q, item) -> list[dict] | None:
+    """A proposal's one button: the option Neon read, on the option set the person saw."""
+    offer = neon_chat.proposal(conn, item["item_key"])
+    if q is None or offer is None or q["state"] not in ("open", "held") or q["option_version"] != item["option_version"]:
+        return None  # decided meanwhile, or the options moved on: the text alone (it decides nothing)
+    label = next((o["label"] for o in json.loads(q["options"]) if o["id"] == offer["choice"]), None)
+    return [{"id": offer["choice"], "label": redact(f"'{label}'(으)로 확정"),
+             "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{offer['choice']}"}] if label else None
 
 
 def _dedup_key(ev: dict) -> str:

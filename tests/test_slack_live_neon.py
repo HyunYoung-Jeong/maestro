@@ -3,9 +3,10 @@
 A throwaway real-mode demo project (system temp, canary brief); no lead ever runs (`serve` without the
 autopilot), so the only model calls are Neon's (agy, effort low): classifying the lead's question,
 voicing the notices, and answering the person. The person, on a phone, within MAESTRO_REAL_SLACK_SECONDS
-(default 600): (1) says anything at the top level of the DM, (2) answers the posted question in its
-thread, in their own words, that an empty list should raise an error (option A, without naming it). The runtime must apply the answer only through Neon's reading (evidence keeps
-the verbatim text and Neon's intent), and every reply must be Neon's own text.
+(default 600): (1) says anything at the top level of the DM, (2) types a fixed sentence meaning "raise an error"
+(option A, without naming it) in the question's thread, (3) presses the confirm button Neon's proposal
+carries. Neon's reading decides nothing; the click does (evidence keeps the verbatim text and Neon's
+attempt), and every reply must be Neon's own text.
 Needs the Slack Keychain tokens, ~/.config/maestro/slack-approver.json and a logged-in `agy`.
 """
 
@@ -78,7 +79,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     q = questions._q(conn, run_id, qid)
     assert q["route"] == "human", dict(q)
     print(f"\n[live] {run_id}: question {qid} goes to Slack in Neon's words. On the phone: (1) say anything at the"
-          f" top level, (2) in its thread, type exactly: {PHRASE}", flush=True)
+          f" top level, (2) in its thread, type exactly: {PHRASE}, (3) press the confirm button that follows.", flush=True)
 
     deadline = time.monotonic() + float(os.environ.get("MAESTRO_REAL_SLACK_SECONDS", "600"))
 
@@ -99,7 +100,7 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
     ans = conn.execute("SELECT outcome, evidence FROM question_answers WHERE run_id=? AND question_id=?",
                        (run_id, qid)).fetchone()
     ev = json.loads(ans["evidence"])
-    print("[answer]", ans["outcome"], ev.get("verbatim"), ev.get("interpreted_by", {}).get("intent"))
+    print("[answer]", ans["outcome"], ev.get("interpreted_by"))
     assert ans["outcome"] == "applied"
     voiced = conn.execute("SELECT state, text, detail FROM slack_voice").fetchall()
     turns = conn.execute("SELECT turn_key, text, question_id, result FROM slack_turns ORDER BY created_at").fetchall()
@@ -112,14 +113,11 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
                         "'chief_orchestrator') ORDER BY id").fetchall()
     print("[calls]", [tuple(r) for r in neon])
     assert all(r["adapter"] != "fake" for r in neon)
-    assert "interpreted_by" in ev, ev                              # applied through Neon's reading
-    assert ev["interpreted_by"]["intent"]["choice"] == "A", ev      # ...and the option the person meant
-    applied = [t for t in turns if json.loads(t["result"]).get("outcome") == "answer_applied"]
-    assert len(applied) == 1 and applied[0]["question_id"] == qid, [tuple(t) for t in turns]  # by the thread reply,
-    assert ev["verbatim"] == applied[0]["text"]                    # whose words are the ones on record
-    assert ev["verbatim"].strip().rstrip(".") == PHRASE.rstrip("."), ev["verbatim"]  # a known meaning: raise an error
-    # (a keyword test cannot judge free wording; the reading itself stays Neon's, from words, not a button)
-    # ...and say "raise an error": a reply about something else read as A fails here
+    assert ev.get("action_id", "").startswith("choose:") and ev["interpreted_by"]["role"] == "human_interface", ev
+    assert ev["interpreted_by"]["verbatim"].strip().rstrip(".") == PHRASE.rstrip("."), ev  # the words Neon read
+    proposed = [t for t in turns if json.loads(t["result"]).get("outcome") == "proposed"]
+    assert len(proposed) == 1 and proposed[0]["question_id"] == qid, [tuple(t) for t in turns]  # in the thread,
+    assert json.loads(proposed[0]["result"])["proposal"]["choice"] == "A"  # read as the option the person meant
     assert all(json.loads(t["result"]).get("outcome") == "chat" for t in turns if t["question_id"] is None)
     assert any(v["state"] == "done" for v in voiced)               # at least the question went out in Neon's words
     assert conn.execute("SELECT COUNT(*) FROM invocations WHERE role IN ('claude_lead','codex_lead','claude_reviewer',"
@@ -131,8 +129,8 @@ def test_real_neon_talks_on_slack_and_its_reading_is_applied_by_the_runtime():
         print("[posted]", text)
     assert not [t for t in posted if neon_chat._INTERNAL_ID.search(t)], "an internal id reached the person"
     assert not conn.execute("SELECT item_key, error FROM slack_outbox WHERE state != 'sent'").fetchall()  # all delivered
-    for t in turns:  # every message the person wrote got its reply, delivered
-        applied_ = json.loads(t["result"]).get("outcome") == "answer_applied"
-        assert conn.execute("SELECT 1 FROM slack_outbox WHERE state='sent' AND item_key=?",
-                            (f"{slack_bridge.question_key(conn, run_id, qid)}:ack" if applied_
-                             else f"chat:{t['turn_key']}",)).fetchone(), t["text"]
+    for t in turns:  # every message the person wrote got its reply (a proposal or a chat), delivered
+        assert conn.execute("SELECT 1 FROM slack_outbox WHERE state='sent' AND item_key IN (?, ?)",
+                            (f"chat:{t['turn_key']}", f"proposal:{t['turn_key']}")).fetchone(), t["text"]
+    assert conn.execute("SELECT 1 FROM slack_outbox WHERE state='sent' AND item_key=?",
+                        (f"{slack_bridge.question_key(conn, run_id, qid)}:ack",)).fetchone()  # and the click's ack

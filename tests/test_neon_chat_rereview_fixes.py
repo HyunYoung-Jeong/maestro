@@ -87,7 +87,9 @@ def test_n05_an_earlier_hold_in_the_same_second_does_not_block_a_newer_answer(re
     questions.apply_answer(repo.root, conn, run_id, qid, {"hold": True}, source="terminal", answer_key="t-hold",
                            evidence={})
     b.receive(thread_reply("E1", "아니다, 한 번 더 해", ts))
-    b.process(), neon_chat.work(repo.root, conn)
+    b.process(), neon_chat.work(repo.root, conn), b.flush()
+    from test_neon_chat import confirm
+    assert confirm(b)["outcome"] == "applied"
     assert questions._q(conn, run_id, qid)["state"] == "answered"
 
 
@@ -97,21 +99,6 @@ def test_n06_a_confident_reading_the_runtime_cannot_apply_never_claims_success(r
     b.receive(thread_reply("E1", "알아서 해", ts))
     b.process(), neon_chat.work(repo.root, conn), b.flush()
     assert b.t.messages[-1]["text"] == neon_chat.NOT_APPLIED
-
-
-def test_n07_trouble_after_the_commit_never_adds_a_refusal(repo, monkeypatch):
-    run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
-        "slack_chat:human_interface#1": intent(r, q, "한 번 더 진행할게요.", choice="A")})
-    b.receive(thread_reply("E1", "한 번 더", ts))
-    b.process()
-
-    def boom(*a, **kw):
-        raise MaestroError("artifact changed", code="artifact_changed")
-    monkeypatch.setattr(questions, "consume_resumes", boom)
-    neon_chat.work(repo.root, conn)
-    assert questions._q(conn, run_id, qid)["state"] == "answered"
-    kinds = [r[0] for r in conn.execute("SELECT kind FROM slack_outbox WHERE question_id=?", (qid,))]
-    assert "stale" not in kinds and "chat" in kinds
 
 
 def test_n08_markup_and_signs_do_not_slip_past_the_checks():

@@ -23,6 +23,17 @@ def talk(repo, conn, scenario_extra=None, slack_extra=""):
     return Bridge(repo.root, conn, FakeTransport())
 
 
+def confirm(b, eid="C1"):
+    """Press the confirm button of the last proposal posted; returns the processed outcome."""
+    post = next(m for m in reversed(b.t.messages) if m.get("buttons") and m["key"].startswith("proposal:"))
+    [btn] = post["buttons"]
+    run_id, qid, ov, choice = btn["value"].split("|")
+    b.receive({"type": "block_actions", "team": {"id": "T0"}, "user": {"id": "U0"}, "channel": {"id": "D0"},
+               "message": {"ts": post["ts"]},
+               "actions": [{"action_id": f"choose:{choice}", "value": btn["value"], "action_ts": f"{eid}.9"}]})
+    return b.process()[-1]
+
+
 def top(eid, text, ts=None):
     """A top-level DM; its Slack ts (seconds) is now, i.e. after anything the fake transport posted."""
     return {"type": "event_callback", "event_id": eid, "team_id": "T0",
@@ -99,10 +110,10 @@ def test_no_voice_in_time_sends_the_runtimes_text(repo, monkeypatch):
     assert calls(conn, run_id, "human_interface") == 0
 
 
-def test_an_answer_in_other_words_is_read_by_neon_and_applied_by_the_runtime(repo):
+def test_an_answer_in_other_words_is_proposed_by_neon_and_decided_by_the_persons_click(repo):
     run_id, conn, out = parked(repo)
     qid = out["outcome"]["question_id"]
-    reply = "좋아요, 한 번 더 고쳐 보도록 할게요. 시작되면 알려 드릴게요."
+    reply = "한 번 더 고쳐 보는 쪽으로 이해했어요. 아래 버튼으로 확정해 주세요."
     b = talk(repo, conn, {"slack_voice:human_interface": {"output": {"text": "결정이 필요해요. 한 번 더 할까요?"}},
                           "slack_chat:human_interface#1": {"output": {"reply": reply, "intent": {
                               "run_id": run_id, "question_id": qid, "choice": "A", "confident": True}}}})
@@ -111,19 +122,19 @@ def test_an_answer_in_other_words_is_read_by_neon_and_applied_by_the_runtime(rep
     b.receive(thread_reply("E1", "음 그래 그렇게 해보자", ts))
     assert b.process()[0]["outcome"] == "neon"
     assert questions._q(conn, run_id, qid)["state"] == "open"        # nothing applied before Neon read it
-    neon_chat.work(repo.root, conn)
+    neon_chat.work(repo.root, conn), b.flush()
+    assert questions._q(conn, run_id, qid)["state"] == "open"        # Neon's reading decides nothing
+    post = b.t.messages[-1]
+    assert post["text"].startswith(reply) and post["thread_ts"] == ts and len(post["buttons"]) == 1
+    assert confirm(b)["outcome"] == "applied"                        # the person's click does
     q = questions._q(conn, run_id, qid)
     assert q["state"] == "answered"
     row = conn.execute("SELECT source, outcome, evidence FROM question_answers WHERE run_id=?", (run_id,)).fetchone()
     evidence = json.loads(row["evidence"])
-    assert (row["source"], row["outcome"]) == ("slack", "applied")
-    assert evidence["verbatim"] == "음 그래 그렇게 해보자" and evidence["user"] == "U0"
+    assert (row["source"], row["outcome"]) == ("slack", "applied") and evidence["user"] == "U0"
     assert evidence["interpreted_by"]["role"] == "human_interface"
-    assert evidence["interpreted_by"]["intent"]["choice"] == "A"
+    assert evidence["interpreted_by"]["verbatim"] == "음 그래 그렇게 해보자"
     assert autopilot.status(conn, run_id)[0]["state"] == "pending"   # the runtime scheduled the resume
-    b.flush()
-    ack = b.t.messages[-1]
-    assert ack["text"] == reply and ack["thread_ts"] == ts
     assert autopilot.tick(repo.root, conn)["drives"] == [run_id]
     assert wait_state(conn, run_id, {"done"}) == "done"
 
