@@ -16,8 +16,9 @@ def test_a_confident_reading_decides_nothing_until_the_click(repo):
     b.process(), neon_chat.work(repo.root, conn), b.flush()
     assert questions._q(conn, run_id, qid)["state"] == "open"
     assert not conn.execute("SELECT 1 FROM question_answers").fetchone()
-    post = b.t.messages[-1]
-    assert post["key"].startswith("proposal:") and [x["id"] for x in post["buttons"]] == ["A"]
+    post = next(m for m in b.t.messages if m["key"].startswith("proposal:"))
+    assert post["thread_ts"] == ts and [x["id"] for x in post["buttons"]] == ["A"]   # under the question
+    assert b.t.messages[-1]["text"] == neon_chat.ELSEWHERE and not b.t.messages[-1].get("thread_ts")
     assert "확정" in post["buttons"][0]["label"] and "리뷰 예산을 모두 썼는데" in post["text"]
     assert confirm(b)["outcome"] == "applied"
 

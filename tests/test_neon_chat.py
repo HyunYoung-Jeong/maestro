@@ -113,7 +113,7 @@ def test_no_voice_in_time_sends_the_runtimes_text(repo, monkeypatch):
 def test_an_answer_in_other_words_is_proposed_by_neon_and_decided_by_the_persons_click(repo):
     run_id, conn, out = parked(repo)
     qid = out["outcome"]["question_id"]
-    reply = "한 번 더 고쳐 보는 쪽으로 이해했어요. 아래 버튼으로 확정해 주세요."
+    reply = "'이번 run만 리뷰 1회 추가'로 한 번 더 고쳐 보는 쪽으로 이해했어요. 아래 버튼으로 확정해 주세요."
     b = talk(repo, conn, {"slack_voice:human_interface": {"output": {"text": "결정이 필요해요. 한 번 더 할까요?"}},
                           "slack_chat:human_interface#1": {"output": {"reply": reply, "intent": {
                               "run_id": run_id, "question_id": qid, "choice": "A", "confident": True}}}})

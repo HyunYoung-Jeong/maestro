@@ -46,6 +46,7 @@ def test_f02_a_thread_reply_never_decides_another_runs_question(repo):
     b.process(), neon_chat.work(repo.root, conn)
     assert questions._q(conn, other, other_q)["state"] == "open"
     assert questions._q(conn, run_id, qid)["state"] == "open"
+    assert not conn.execute("SELECT 1 FROM slack_outbox WHERE kind='proposal'").fetchone()   # nothing offered (N70)
 
 
 def test_f03_a_decision_with_options_is_never_answered_with_free_text(repo):

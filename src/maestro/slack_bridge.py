@@ -286,18 +286,6 @@ class Bridge:
                                 " kind IN ('question','proposal') AND state='sent' AND slack_ts=?", (ts,)).fetchone()
         return dict(row) if row else None
 
-    def _proposal_in(self, thread: str) -> dict | None:
-        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
-                                " kind='proposal' AND state='sent' AND thread_ts=? ORDER BY updated_at DESC, rowid DESC"
-                                " LIMIT 1", (thread,)).fetchone()
-        return dict(row) if row else None
-
-    def _posted_question(self, run_id: str, qid: str) -> dict | None:
-        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
-                                " kind='question' AND state='sent' AND run_id=? AND question_id=? ORDER BY updated_at"
-                                " DESC, rowid DESC LIMIT 1", (run_id, qid)).fetchone()
-        return dict(row) if row else None
-
     def _unresolved(self, run_id: str | None = None, qid: str | None = None) -> bool:
         """A post whose outcome is not known yet (being posted, or unknown): Slack may have published it, so a
         click or reply on it can arrive before we learn its ts. With `run_id`: that question's posts."""
@@ -363,10 +351,6 @@ class Bridge:
             raise TypeError("text is not a string")
         thread = msg.get("thread_ts")
         posted = self._posted(thread)
-        if posted is None and thread:  # a thread holding a proposal (e.g. a report's): about that decision
-            posted = self._proposal_in(thread)
-        if posted is not None and posted["kind"] == "proposal":  # a reply under a proposal: about its question
-            posted = self._posted_question(posted["run_id"], posted["question_id"]) or posted
         parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
                                    (thread,)).fetchone() if thread else None
         if posted is None and parent is None and thread and self._unresolved() and not self._waited(key):
@@ -518,7 +502,7 @@ class Bridge:
             buttons = _buttons(q, item) if item["kind"] == "question" else \
                 _confirm(self.conn, q, item) if item["kind"] == "proposal" else None
             if item["kind"] == "proposal" and buttons is None:  # decided or changed meanwhile: say so instead
-                text = text.replace(neon_chat.CONFIRM_HINT, neon_chat.EXPIRED)
+                text = text.split("\n\n", 1)[0].replace(neon_chat.CONFIRM_HINT, neon_chat.EXPIRED)
             first = item["first_attempt_at"]
             posting = False
             try:
@@ -807,9 +791,6 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
         sm.close()
         if neon is not None:
             neon.close()  # finishes the item in hand (one Neon call at most), starts no other
-            if once and not stop:  # one full pass: what Neon wrote meanwhile is posted now, not left owed
-                neon_chat.work(root, conn, lambda: bool(stop))
-                b.flush(lambda: bool(stop))
         lock.close()
     flushed["pending"] = conn.execute(  # counted after the worker stopped: anything still owed to the person
         "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"

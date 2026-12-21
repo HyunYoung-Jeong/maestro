@@ -131,5 +131,4 @@ def test_f11_a_stopping_worker_makes_no_retry_and_once_counts_its_replies(repo):
         "delay": 0.5, "output": {"reply": "안녕하세요.", "intent": None}}}))
     rc = serve(repo.root, conn, FakeWeb(), FakeSocket(conn, [dm_envelope("Ev3", "안녕")]), SocketModeResponse,
                once=True, emit=lambda **kv: None, pilot=False)
-    assert rc == 0                                              # --once finishes the pass: Neon's reply is posted
-    assert conn.execute("SELECT state FROM slack_outbox WHERE item_key LIKE 'chat:%'").fetchone()[0] == "sent"
+    assert rc == 1                                              # the reply queued while stopping is still owed

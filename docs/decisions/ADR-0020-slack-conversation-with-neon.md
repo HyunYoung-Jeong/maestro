@@ -141,3 +141,12 @@ The sixth re-review found that the direct-decision pattern was closed, but raise
 - **Turning voice off (N50).** A message whose turn was saved but which was not processed yet is answered only by the plain path, never twice.
 - **Tests (N49, N60).** The several-decisions test uses a real Slack ts and the right run. The test for a message older than the post checks that nothing was offered.
 
+## Amendment 8 (2026-12-22): one place per decision; fewer moving parts
+The seventh re-review traced its three high findings (N61–N63) to two conveniences added in amendment 7: proposals bound to whatever thread the person wrote in (N56), and a final drain in `--once` (N58). Both are taken back rather than patched.
+- **A proposal is always posted under its question's message.** When the person wrote elsewhere (top level, a report's thread), a fixed line there says where the button is ("확인 버튼은 해당 질문 메시지의 스레드에 올렸어요."). No thread is ever bound to a proposal, so a reply is placed only by the question post it is under (N56 revert; closes N61, N62). A click's stale notice therefore lands in that same thread (N68).
+- **`--once` makes no final pass after the worker stops (N58 revert; closes N63, N65).** Known limit: with voice on, `--once` can leave reasks for Neon owed; run `serve` without `--once` to drain them.
+- **Neon's words in a proposal (N66).** They stay only if they name the proposed option's label and no other option's label. Otherwise the proposal carries the runtime's lines alone. A proposal that expired before posting keeps only the runtime's lines (N55).
+- **The decision line in a proposal (N67)** loses dashed ids (r-…, F-01) and ids its inputs name, never words like S3 or R2.
+- **A voice-off restart (N64)** deletes, rather than fails, the turns of messages it has not processed, so whichever serve handles the message next (plain or Neon) answers it.
+- **Known limits kept (N48, N53, N59).** Ids written only inside free text, a single option label over Slack's limit, and plain relative paths such as `src/a.py` are not caught.
+

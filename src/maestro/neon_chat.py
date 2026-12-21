@@ -77,8 +77,10 @@ _DASHES = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u
 def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s).translate(_DASHES)
 # runtime ids mean nothing to the person (r-9b4a…, Q-1, T-1, F-01, lead-T-1-…): Neon names things instead
-_INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Z]{1,2}[0-9]{1,4}(?![0-9A-Za-z])|(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*"
-                          r"|[A-Za-z]{1,3}-[0-9a-f]{8,}(?![0-9A-Za-z]))")  # also hex ids without a digit
+_DASHED = (r"(?:[A-Za-z]{1,3}|lead|job)-(?=[0-9A-Za-z-]*[0-9])[0-9A-Za-z][0-9A-Za-z-]*"
+           r"|[A-Za-z]{1,3}-[0-9a-f]{8,}(?![0-9A-Za-z])")  # r-…, Q-1, F-01; also hex ids without a digit
+_INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Z]{1,2}[0-9]{1,4}(?![0-9A-Za-z])|" + _DASHED + ")")
+_DASHED_ID = re.compile(r"(?<![A-Za-z0-9-])(?:" + _DASHED + ")")
 _HEX = re.compile(r"[0-9a-f]+")
 
 
@@ -324,8 +326,9 @@ def take(conn, key: str, text: str, evidence: dict, run_id: str | None = None, q
     return {"outcome": "neon", **({"question_id": question_id} if question_id else {})}
 
 
-def _end_turn(c, key: str, result: dict, item: tuple | None, **kw) -> bool:
-    """Inside a transaction: end a pending turn and queue its message, once."""
+def _end_turn(c, key: str, result: dict, item: tuple | None, here: bool = True, **kw) -> bool:
+    """Inside a transaction: end a pending turn and queue its message, once (`here`: in the person's thread;
+    otherwise in its question's)."""
     from .slack_bridge import enqueue
     if not c.execute("UPDATE slack_turns SET state=?, result=?, updated_at=? WHERE turn_key=? AND state='pending'",
                      ("done" if item is not None else "failed", json.dumps(result, ensure_ascii=False, default=str),
@@ -333,7 +336,7 @@ def _end_turn(c, key: str, result: dict, item: tuple | None, **kw) -> bool:
         return False
     if item is not None:  # in the thread the person wrote in, even if the question was posted again since
         ev = json.loads(c.execute("SELECT evidence FROM slack_turns WHERE turn_key=?", (key,)).fetchone()[0])
-        enqueue(c, *item, thread_ts=ev.get("thread_ts"), **kw)
+        enqueue(c, *item, thread_ts=ev.get("thread_ts") if here else None, **kw)
     return True
 
 
@@ -349,6 +352,7 @@ SEVERAL = "기다리는 결정이 여러 개라 어느 것에 대한 말씀인�
 FREE_TEXT = "이 결정은 선택지가 없어요. 질문 메시지의 스레드에 답을 그대로 적어 주시면 그 말씀이 답으로 기록돼요."
 
 
+ELSEWHERE = "확인 버튼은 해당 질문 메시지의 스레드에 올렸어요."
 CONFIRM_HINT = "확정하시려면 아래 버튼을 눌러 주세요."
 EXPIRED = "그사이 이 결정이 이미 정해졌거나 선택지가 바뀌어서, 확정 버튼은 붙이지 않았어요."
 
@@ -363,15 +367,21 @@ def effect_word(option: dict) -> str:
         else "답변으로 기록하고 진행"
 
 
-def proposal_text(reply: str, question: str, option: dict) -> str:
+def proposal_text(reply: str, question: str, option: dict, others: list[str], ids=frozenset()) -> str:
     """The runtime's own lines first (the option, what it does, the decision), so Slack's 3000-character cut
-    can only shorten Neon's words or the decision's text, never the option the button confirms."""
+    can only shorten Neon's words or the decision's text, never the option the button confirms. Neon's words
+    stay only if they name this option and no other: never a reply that says something else than the click does.
+    Ids are taken out of the decision line: dashed ones (r-…, F-01) and those its inputs name, not words like S3."""
     head = f"선택: {option['label']} → {effect_word(option)}\n{CONFIRM_HINT}"
-    question = re.sub(r"\[\s*\]|\s{2,}", " ", _INTERNAL_ID.sub("", (question.strip().splitlines() or [""])[0])).strip()
+    if option["label"] not in reply or any(o in reply for o in others if o not in option["label"]):
+        reply = ""
+    question = _DASHED_ID.sub("", (question.strip().splitlines() or [""])[0])
+    question = re.sub(r"[0-9A-Za-z][0-9A-Za-z_-]*", lambda m: "" if m[0].lower() in ids else m[0], question)
+    question = re.sub(r"\[\s*\]|\s{2,}", " ", question).strip()
     room = 2900 - len(head)
     question = question if len(question) <= room // 2 else question[:room // 2 - 1] + "…"
     reply = reply if len(reply) <= room - len(question) else reply[:max(0, room - len(question) - 1)] + "…"
-    return f"{head}\n결정: {question}\n\n{reply}"
+    return f"{head}\n결정: {question}" + (f"\n\n{reply}" if reply else "")
 
 
 def proposal(conn, key: str) -> dict | None:
@@ -417,10 +427,16 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
              "choice": option["id"], "verbatim": turn["text"], "attempt_id": res.attempt_id}
     full = next(o for o in json.loads(questions._q(conn, run_id, target["question_id"])["options"])
                 if o["id"] == option["id"])  # with its effect / hold: Neon's view leaves them out
-    text = proposal_text(reply, target["text"], full)
-    return _finish_turn(conn, key, {**info, "outcome": "proposed", "intent": intent, "proposal": offer},
-                        (f"proposal:{key}", run_id, target["question_id"], "proposal", text),
-                        option_version=offer["option_version"])
+    text = proposal_text(reply, target["text"], full, [o["label"] for o in target["options"] if o is not option],
+                         _ids(files))
+    result = {**info, "outcome": "proposed", "intent": intent, "proposal": offer}
+    with store.tx(conn):  # always under its question's post; a word where the person wrote, if elsewhere
+        if _end_turn(conn, key, result, (f"proposal:{key}", run_id, target["question_id"], "proposal", text),
+                     here=False, option_version=offer["option_version"]) and thread_q != target["question_id"]:
+            from .slack_bridge import enqueue
+            enqueue(conn, f"chat:{key}", run_id, thread_q, "chat", ELSEWHERE,
+                    thread_ts=json.loads(turn["evidence"]).get("thread_ts"))
+    return result
 
 
 VOICE_OFF = "지금은 대화로 답할 수 없어요. 결정은 버튼이나 선택지 문구로 답해 주세요."
@@ -431,9 +447,8 @@ def retire(conn) -> None:
     with store.tx(conn):
         conn.execute("UPDATE slack_voice SET state='failed', detail=?, updated_at=? WHERE state='pending'",
                      (json.dumps({"failure": "voice turned off"}), store.now()))
-        conn.execute("UPDATE slack_turns SET state='failed', result=?, updated_at=? WHERE state='pending' AND"
-                     " inbox_id IN (SELECT id FROM slack_inbox WHERE state='received')",
-                     (json.dumps({"outcome": "voice_off_unprocessed"}), store.now()))  # handled again, plainly
+        conn.execute("DELETE FROM slack_turns WHERE state='pending' AND inbox_id IN"  # handled again: plainly,
+                     " (SELECT id FROM slack_inbox WHERE state='received')")      # or by Neon if voice returns
         for t in conn.execute("SELECT turn_key, run_id, question_id FROM slack_turns WHERE state='pending'"
                               ).fetchall():
             _end_turn(conn, t["turn_key"], {"outcome": "voice_off"},

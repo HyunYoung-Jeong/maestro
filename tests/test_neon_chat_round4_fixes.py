@@ -80,6 +80,8 @@ def test_n24_a_top_level_answer_uses_the_option_set_last_shown(repo):
     b.receive(top("E1", "첫 번째로 해"))
     b.process(), neon_chat.work(repo.root, conn)
     assert questions._q(conn, run_id, qid)["state"] == "open"
+    shown = conn.execute("SELECT option_version FROM slack_outbox WHERE kind='question'").fetchone()[0]
+    assert conn.execute("SELECT option_version FROM slack_outbox WHERE kind='proposal'").fetchone()[0] == shown  # N69
 
 
 def test_n27_turning_voice_off_answers_what_an_earlier_serve_left(repo):
