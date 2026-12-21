@@ -93,13 +93,41 @@ def _facts(s: str) -> set[str]:
     return out
 
 
-def problems(text: str, sources: str) -> list[str]:
+def _ids(files: dict) -> set[str]:
+    """Internal ids named in the inputs: values of id fields, and the keys of the name maps."""
+    out: set[str] = set()
+
+    def walk(x, key=""):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("task_names", "question_names") and isinstance(v, dict):
+                    out.update(str(i) for i in v)
+                walk(v, k)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, key)
+        elif isinstance(x, str) and (key == "id" or key.endswith("_id")) and 0 < len(x) <= 40:
+            out.add(x)
+    for doc in files.values():
+        try:
+            walk(json.loads(doc))
+        except ValueError:
+            pass
+    return {i.lower() for i in out}
+
+
+_RELATIVE = re.compile(r"(?<![\w/.])(?:\.{1,2}/[^\s)\]>`'\"]+|www\.[^\s)\]>`'\"]+)")
+
+
+def problems(text: str, sources: str, ids: set[str] | frozenset = frozenset()) -> list[str]:
     """Why Neon's text may not be sent: an internal id (run, question, task, finding ...), a number/SHA its
     inputs do not contain (a SHA may be shortened to 7+ characters), a link or local path, or a length
     Slack would cut."""
     norm = _norm(text)
     out = [f"internal id: {i!r}" for i in dict.fromkeys(_INTERNAL_ID.findall(norm))]
-    if m := (specialists.LOCAL_PATH.search(norm) or re.search(r"\S*://", norm)):
+    out += [f"internal id: {t!r}" for t in dict.fromkeys(re.findall(r"[0-9A-Za-z][0-9A-Za-z_-]*", norm))
+            if t.lower() in ids and f"internal id: {t!r}" not in out]
+    if m := (specialists.LOCAL_PATH.search(norm) or re.search(r"\S*://", norm) or _RELATIVE.search(norm)):
         out.append(f"link or local path: {norm[m.start():m.start() + 60]!r}")
     known = _facts(sources)
     for t in sorted(_facts(_INTERNAL_ID.sub(" ", norm))):
@@ -188,7 +216,7 @@ def _ask(root: Path, conn, run, method: str, key: str, files: dict, schema: Path
             tries.append({"attempts": attempts, "failure": res.failure if res is not None else "refused"})
             return None, None, {"tries": tries}
         text = (res.payload.get(field) or "").strip()
-        bad = problems(text, "\n".join(files.values()))
+        bad = problems(text, "\n".join(files.values()), _ids(files))
         tries.append({"attempt_id": res.attempt_id, **({"rejected": bad, "draft": text[:3000]} if bad else {})})
         if not bad:
             return text, res, {"tries": tries}
@@ -321,6 +349,31 @@ SEVERAL = "기다리는 결정이 여러 개라 어느 것에 대한 말씀인�
 FREE_TEXT = "이 결정은 선택지가 없어요. 질문 메시지의 스레드에 답을 그대로 적어 주시면 그 말씀이 답으로 기록돼요."
 
 
+CONFIRM_HINT = "확정하시려면 아래 버튼을 눌러 주세요."
+EXPIRED = "그사이 이 결정이 이미 정해졌거나 선택지가 바뀌어서, 확정 버튼은 붙이지 않았어요."
+
+
+def effect_word(option: dict) -> str:
+    """What choosing the option does, in words: two options with the same label never look the same."""
+    if option.get("hold"):
+        return "보류"
+    names = {"extra_review_rounds": "리뷰 한 번 더", "extra_real_calls": "실제 호출 추가", "findings": "리뷰 지적 처리",
+             "fix_task": "작업 수정"}
+    return "진행: " + ", ".join(names.get(k, "작업 계속") for k in option["effect"]) if option.get("effect") \
+        else "답변으로 기록하고 진행"
+
+
+def proposal_text(reply: str, question: str, option: dict) -> str:
+    """The runtime's own lines first (the option, what it does, the decision), so Slack's 3000-character cut
+    can only shorten Neon's words or the decision's text, never the option the button confirms."""
+    head = f"선택: {option['label']} → {effect_word(option)}\n{CONFIRM_HINT}"
+    question = re.sub(r"\[\s*\]|\s{2,}", " ", _INTERNAL_ID.sub("", (question.strip().splitlines() or [""])[0])).strip()
+    room = 2900 - len(head)
+    question = question if len(question) <= room // 2 else question[:room // 2 - 1] + "…"
+    reply = reply if len(reply) <= room - len(question) else reply[:max(0, room - len(question) - 1)] + "…"
+    return f"{head}\n결정: {question}\n\n{reply}"
+
+
 def proposal(conn, key: str) -> dict | None:
     """The option a `proposal:<turn>` post offers: {run_id, question_id, option_version, choice}."""
     row = conn.execute("SELECT result FROM slack_turns WHERE turn_key=?", (key.split(":", 1)[1],)).fetchone()
@@ -349,9 +402,9 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
         return _finish_turn(conn, key, {**info, "outcome": "neon_failed"},
                             (f"chat:{key}", run_id, thread_q, "chat", SORRY))
     intent = res.payload.get("intent") or {}
-    if intent.get("confident") is not True:
+    if intent.get("confident") is not True:  # a conversation: Neon's answer as it is
         return _finish_turn(conn, key, {**info, "outcome": "chat", "intent": intent or None},
-                            (f"chat:{key}", run_id, thread_q, "chat", SEVERAL if ctx.get("several") else reply))
+                            (f"chat:{key}", run_id, thread_q, "chat", reply))
     target = next((q for q in cands if (q["run_id"], q["question_id"]) == (intent.get("run_id"), intent.get("question_id"))),
                   None)
     option = next((o for o in (target or {}).get("options") or [] if o["id"] == intent.get("choice")), None)
@@ -362,7 +415,9 @@ def chat(root: Path, conn, key: str, stop=lambda: False) -> dict:
                             (f"chat:{key}", run_id, thread_q, "chat", text))
     offer = {"run_id": run_id, "question_id": target["question_id"], "option_version": snap[target["question_id"]],
              "choice": option["id"], "verbatim": turn["text"], "attempt_id": res.attempt_id}
-    text = (f"{reply}\n\n확정하시려면 아래 버튼을 눌러 주세요.\n결정: {target['text']}\n선택: {option['label']}")
+    full = next(o for o in json.loads(questions._q(conn, run_id, target["question_id"])["options"])
+                if o["id"] == option["id"])  # with its effect / hold: Neon's view leaves them out
+    text = proposal_text(reply, target["text"], full)
     return _finish_turn(conn, key, {**info, "outcome": "proposed", "intent": intent, "proposal": offer},
                         (f"proposal:{key}", run_id, target["question_id"], "proposal", text),
                         option_version=offer["option_version"])
@@ -376,6 +431,9 @@ def retire(conn) -> None:
     with store.tx(conn):
         conn.execute("UPDATE slack_voice SET state='failed', detail=?, updated_at=? WHERE state='pending'",
                      (json.dumps({"failure": "voice turned off"}), store.now()))
+        conn.execute("UPDATE slack_turns SET state='failed', result=?, updated_at=? WHERE state='pending' AND"
+                     " inbox_id IN (SELECT id FROM slack_inbox WHERE state='received')",
+                     (json.dumps({"outcome": "voice_off_unprocessed"}), store.now()))  # handled again, plainly
         for t in conn.execute("SELECT turn_key, run_id, question_id FROM slack_turns WHERE state='pending'"
                               ).fetchall():
             _end_turn(conn, t["turn_key"], {"outcome": "voice_off"},

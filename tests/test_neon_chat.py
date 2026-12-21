@@ -125,7 +125,8 @@ def test_an_answer_in_other_words_is_proposed_by_neon_and_decided_by_the_persons
     neon_chat.work(repo.root, conn), b.flush()
     assert questions._q(conn, run_id, qid)["state"] == "open"        # Neon's reading decides nothing
     post = b.t.messages[-1]
-    assert post["text"].startswith(reply) and post["thread_ts"] == ts and len(post["buttons"]) == 1
+    assert post["text"].endswith(reply) and post["thread_ts"] == ts and len(post["buttons"]) == 1
+    assert "→ 진행: 리뷰 한 번 더" in post["text"] and not neon_chat._INTERNAL_ID.search(post["text"])
     assert confirm(b)["outcome"] == "applied"                        # the person's click does
     q = questions._q(conn, run_id, qid)
     assert q["state"] == "answered"

@@ -23,22 +23,25 @@ def test_n33_a_top_level_message_older_than_the_decision_post_decides_nothing(re
     run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {
         "slack_chat:human_interface#1": intent(r, q, choice="A")})
     b.receive(top("E1", "마지막 선택지로 해", ts="1.000000"))   # written before that post reached Slack
-    b.process(), neon_chat.work(repo.root, conn)
-    assert questions._q(conn, run_id, qid)["state"] == "open"
+    b.process(), neon_chat.work(repo.root, conn), b.flush()
+    assert json.loads(conn.execute("SELECT context FROM slack_turns").fetchone()[0])["open"] == {}
+    assert not [m for m in b.t.messages if m["key"].startswith("proposal:")]   # nothing offered (N60)
 
 
 def test_n34_with_several_decisions_shown_a_message_outside_their_threads_decides_nothing(repo):
     older, older_q = second_parked_run(repo)
     run_id, conn, qid, b, ts = posted_question(repo, lambda r, q: {})
-    _scenario(repo, **{"slack_chat:human_interface#1": intent(older, older_q, "진행할게요.", choice="A")})
+    _scenario(repo, **{"slack_chat:human_interface#1": intent(run_id, qid, "진행할게요.", choice="A")})
     with store.tx(conn):                                        # a run-less list post, replied to
         enqueue(conn, "list:x", None, None, "list", "기다리는 결정 두 개")
         conn.execute("UPDATE slack_outbox SET state='sent', slack_ts='5000.000001' WHERE item_key='list:x'")
-    b.receive(thread_reply("E1", "첫 번째 거 진행해", "5000.000001"))
+    from test_neon_chat_round7_fixes import reply  # a numeric ts: only "several" can stop it (N49)
+    b.receive(reply("E1", "첫 번째 거 진행해", "5000.000001"))
     b.process(), neon_chat.work(repo.root, conn), b.flush()
     assert questions._q(conn, older, older_q)["state"] == "open"
     assert questions._q(conn, run_id, qid)["state"] == "open"
     assert b.t.messages[-1]["text"] == neon_chat.SEVERAL
+    assert json.loads(conn.execute("SELECT context FROM slack_turns").fetchone()[0])["several"] is True
 
 
 def test_n31_a_run_decision_made_in_the_terminal_meanwhile_makes_the_reading_stale(repo):

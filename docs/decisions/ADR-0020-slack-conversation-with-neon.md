@@ -122,3 +122,22 @@ Five reviews showed the same pattern. While a conversational reading was applied
 
 Tests are in `tests/test_neon_chat_round6_fixes.py` and fail on d12b88a. Tests of the removed ordering paths were deleted, and the tests that expected direct application now press the confirm button.
 
+## Amendment 7 (2026-12-22): the confirm-button path
+The sixth re-review found that the direct-decision pattern was closed, but raised new issues in the confirm-button path itself. Tests are in `tests/test_neon_chat_round7_fixes.py`, and each fails on 14b251f.
+- **A click on a proposal whose post outcome is unknown waits (N51),** like a click on a question post, and is applied once the post is known.
+- **What the person reads before clicking (N52, N53).**
+  - The proposal starts with the runtime's own line: the option label, then what choosing it does ("보류", "진행: 리뷰 한 번 더", "답변으로 기록하고 진행"). So two options with the same label never look the same.
+  - Then come the confirm hint and the first line of the decision, with internal ids removed. Neon's words come last.
+  - Only the decision line and Neon's words are shortened to fit Slack's 3000 characters, never the option line.
+  - The button text is fixed ("이 선택으로 확정").
+- **The several-decisions notice replaces only a confident reading that cannot be placed (N54).** An ordinary answer goes out as Neon wrote it.
+- **A proposal decided or changed before posting (N55)** goes out without a button. Its hint is replaced by "그사이 이 결정이 이미 정해졌거나 선택지가 바뀌어서, 확정 버튼은 붙이지 않았어요".
+- **A reply in a thread holding a proposal (N56),** for example a report's thread, is about that proposal's decision.
+- **A click on a decision already made another way (N57)** gets a "이미 다른 선택으로 정해져 있어" reply.
+- **`--once` with voice finishes its pass (N58).** After the worker stops, what is still waiting for Neon is written and posted.
+- **Checks (N48, N59).**
+  - Every id named in Neon's inputs is refused whatever its shape. These are the values of `id` / `*_id` fields and the keys of the task and decision name maps.
+  - Relative paths (`./`, `../`) and bare `www.` addresses are refused.
+- **Turning voice off (N50).** A message whose turn was saved but which was not processed yet is answered only by the plain path, never twice.
+- **Tests (N49, N60).** The several-decisions test uses a real Slack ts and the right run. The test for a message older than the post checks that nothing was offered.
+

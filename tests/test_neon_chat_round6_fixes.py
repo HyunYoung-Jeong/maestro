@@ -18,7 +18,7 @@ def test_a_confident_reading_decides_nothing_until_the_click(repo):
     assert not conn.execute("SELECT 1 FROM question_answers").fetchone()
     post = b.t.messages[-1]
     assert post["key"].startswith("proposal:") and [x["id"] for x in post["buttons"]] == ["A"]
-    assert "확정" in post["buttons"][0]["label"] and questions._q(conn, run_id, qid)["text"] in post["text"]
+    assert "확정" in post["buttons"][0]["label"] and "리뷰 예산을 모두 썼는데" in post["text"]
     assert confirm(b)["outcome"] == "applied"
 
 

@@ -286,6 +286,12 @@ class Bridge:
                                 " kind IN ('question','proposal') AND state='sent' AND slack_ts=?", (ts,)).fetchone()
         return dict(row) if row else None
 
+    def _proposal_in(self, thread: str) -> dict | None:
+        row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
+                                " kind='proposal' AND state='sent' AND thread_ts=? ORDER BY updated_at DESC, rowid DESC"
+                                " LIMIT 1", (thread,)).fetchone()
+        return dict(row) if row else None
+
     def _posted_question(self, run_id: str, qid: str) -> dict | None:
         row = self.conn.execute("SELECT item_key, kind, run_id, question_id, option_version FROM slack_outbox WHERE"
                                 " kind='question' AND state='sent' AND run_id=? AND question_id=? ORDER BY updated_at"
@@ -298,7 +304,7 @@ class Bridge:
         sql = "SELECT 1 FROM slack_outbox WHERE state IN ('sending','unknown')"
         args = ()
         if run_id is not None:
-            sql, args = sql + " AND kind='question' AND run_id=? AND question_id=?", (run_id, qid)
+            sql, args = sql + " AND kind IN ('question','proposal') AND run_id=? AND question_id=?", (run_id, qid)
         return self.conn.execute(sql + " LIMIT 1", args).fetchone() is not None
 
     def _waited(self, key: str) -> bool:
@@ -357,6 +363,8 @@ class Bridge:
             raise TypeError("text is not a string")
         thread = msg.get("thread_ts")
         posted = self._posted(thread)
+        if posted is None and thread:  # a thread holding a proposal (e.g. a report's): about that decision
+            posted = self._proposal_in(thread)
         if posted is not None and posted["kind"] == "proposal":  # a reply under a proposal: about its question
             posted = self._posted_question(posted["run_id"], posted["question_id"]) or posted
         parent = self.conn.execute("SELECT run_id FROM slack_outbox WHERE state='sent' AND slack_ts=?",
@@ -416,6 +424,10 @@ class Bridge:
             elif res["outcome"] == "held":
                 enqueue(self.conn, f"{qk}:held:{key}", q["run_id"], q["question_id"], "ack",
                         f"{q['question_id']} 보류: 같은 스레드에서 다시 선택할 수 있습니다")
+            elif res["outcome"] == "duplicate" and not res.get("duplicate") and \
+                    res.get("choice") != answer.get("choice"):  # decided another way before this click
+                enqueue(self.conn, f"{qk}:stale:{key}", q["run_id"], q["question_id"], "stale",
+                        f"{q['question_id']}: 이미 다른 선택({res.get('choice') or '자유 답변'})으로 정해져 있어 적용하지 않았습니다")
             elif res["outcome"] in ("stale", "invalid"):
                 enqueue(self.conn, f"{qk}:stale:{key}", q["run_id"], q["question_id"], "stale",
                         f"{q['question_id']}: 적용하지 않았습니다 ({res['reason']})")
@@ -505,6 +517,8 @@ class Bridge:
                                       (channel, thread, item["item_key"]))
             buttons = _buttons(q, item) if item["kind"] == "question" else \
                 _confirm(self.conn, q, item) if item["kind"] == "proposal" else None
+            if item["kind"] == "proposal" and buttons is None:  # decided or changed meanwhile: say so instead
+                text = text.replace(neon_chat.CONFIRM_HINT, neon_chat.EXPIRED)
             first = item["first_attempt_at"]
             posting = False
             try:
@@ -569,7 +583,7 @@ def _confirm(conn, q, item) -> list[dict] | None:
     if q is None or offer is None or q["state"] not in ("open", "held") or q["option_version"] != item["option_version"]:
         return None  # decided meanwhile, or the options moved on: the text alone (it decides nothing)
     label = next((o["label"] for o in json.loads(q["options"]) if o["id"] == offer["choice"]), None)
-    return [{"id": offer["choice"], "label": redact(f"'{label}'(으)로 확정"),
+    return [{"id": offer["choice"], "label": "이 선택으로 확정",
              "value": f"{q['run_id']}|{q['question_id']}|{item['option_version']}|{offer['choice']}"}] if label else None
 
 
@@ -793,6 +807,9 @@ def serve(root: Path, conn, web, sm, response_cls, seconds: float | None = None,
         sm.close()
         if neon is not None:
             neon.close()  # finishes the item in hand (one Neon call at most), starts no other
+            if once and not stop:  # one full pass: what Neon wrote meanwhile is posted now, not left owed
+                neon_chat.work(root, conn, lambda: bool(stop))
+                b.flush(lambda: bool(stop))
         lock.close()
     flushed["pending"] = conn.execute(  # counted after the worker stopped: anything still owed to the person
         "SELECT (SELECT COUNT(*) FROM slack_outbox WHERE state IN ('pending','unknown','sending'))"
