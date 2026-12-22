@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 — 2026-12-22
+
+Data analyses and numerical experiments as runs, without a fork. Every new setting is optional; without them a project behaves as on 0.5.0, and the state schema is unchanged (still 4).
+
+- **Check outputs and metrics (ADR-0022):** `outputs = true` on a check gives it `$MAESTRO_OUTPUT_DIR` outside the checkout; the runtime hashes every file there and validates `metrics.json` (a flat object of numbers and short strings). Reviewers and `result.md` see the metrics and the file list, never the files; a document can cite `validation.results.<i>.metrics.<name>`.
+- **Review focus and extra context (ADR-0023):** a review-policy class may list `focus` lines that its reviewers are asked to check (frozen per task, screened for secrets). `[context] extra_dirs` adds folders such as `docs/experiments` to the context bundle.
+- **Reproduction (ADR-0024):** `reproduce = {runs, tolerance}` runs a check N times (`$MAESTRO_REPLICATE`) and fails it `not_reproducible` when a metric's exact spread exceeds its tolerance.
+- **Data registry (ADR-0025):** `orchestration/data.toml` registers inputs by hash and sensitivity; a check names them (`data = [...]`) and reads `$MAESTRO_DATA_<ID>`; `submit` freezes them and the hashes are checked before and after every check. A check that read private data never shows its log or diagnostics to a model. `flow data [--hash PATH]`.
+- **Long checks (ADR-0026):** `detached = true` runs a check in its own process group and checkout; a restarted drive reattaches to it or reads its result, and `flow cancel` stops it. `[compute] budget_seconds` parks a longer check before it runs until a person approves it in the question box.
+- **Research profile:** `maestro-template` ships `profiles/research/` (analysis check, review class, experiment ledger, guide) for these features.
+- Known issue (from 0.5.0): answering a parked run with `flow decide --file` resolves the park but leaves its checkpoint question open; answer the question with `flow decide RUN --question Q --file` instead.
+
 ## 0.5.0 — 2026-12-22
 
 Everything merged after 0.4.5, plus context selection.
