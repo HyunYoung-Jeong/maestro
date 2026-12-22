@@ -36,7 +36,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -1622,8 +1622,12 @@ def _pinned(conn, run_id: str, versions: tuple, states=("validating",), cand: di
     return run
 
 
-def _validation_failed(conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None, record=None) -> dict:
+def _validation_failed(root: Path, conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None,
+                       record=None) -> dict:
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
+        if held := hold_recovery(root, conn, run_id):  # nobody is called for a failure beside a moved worktree
+            return held
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
         if record:  # the failed result lands with the transition, or not at all (it owes the lead a fix call)
             record()
@@ -1746,7 +1750,7 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
                                        for c in checks]})
     base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
     if not passed:
-        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
+        return _validation_failed(root, conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
                                   record=record)
     with store.tx(conn):
         _pinned(conn, run_id, versions)
@@ -1768,12 +1772,15 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     for s in slots:  # initial phase only; later phases start when every initial result is stored
         pk, level, role, seen = _slot_packet(conn, root, run, plan, s, "initial", cand, tree, evidence, [])
         if pk["status"] != "ready":
-            return _validation_failed(conn, run_id, versions,
+            return _validation_failed(root, conn, run_id, versions,
                                       {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
                                        "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}}, cand, guard)
         specs.append((s, "initial", level, role, pk["packet_id"], seen))
 
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
+        if held := hold_recovery(root, conn, run_id):  # a commit during the checks: the jobs would end the recovery
+            return held
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
         if _used(conn, run_id, versions[0]) != (rounds_used, calls_used):  # the round and budget, now
             raise MaestroError("another review round ran meanwhile; this request is superseded, retry",
@@ -2071,33 +2078,46 @@ def _recovery_pin(conn, run_id: str) -> dict | None:
         p = json.loads(e["payload"])
         if e["type"] == "task_ready" and not _fixable(p.get("missing_evidence") or []):
             continue
-        if e["type"] == "validation_failed" and p.get("reason") == "checks_not_passed" and not _fixable(p["checks"]):
-            continue  # the check could not run (the environment): still the same recovery
+        if e["type"] == "validation_failed" and not (p.get("reason") == "checks_not_passed" and _fixable(p["checks"])):
+            continue  # a check could not run, or a packet was blocked: still the same recovery
         return p if e["type"] == "rework_required" and p.get("reason") == "evidence_recovery" else None
     return None
 
 
 def hold_recovery(root: Path, conn, run_id: str, frozen: dict | None = None) -> dict | None:
     """An approved evidence recovery validates and reviews one candidate (ADR-0027). If a worktree holds
-    another one, or `frozen` (the candidate just frozen) is another one, the run is parked again and nothing
-    goes on by itself. Returns the parked result, or None to go on."""
+    another one, or `frozen` (a candidate just frozen: the reviewed one, or in mode C a task's input of it) is
+    another one, the run is parked again and nothing goes on by itself. Compared with the approved candidate,
+    never the latest one. Inside a transaction it parks in that transaction. Returns the parked result, or
+    None to go on."""
     run, pin = store.get_run(conn, run_id), _recovery_pin(conn, run_id)
     if pin is None or run["state"] not in ("implementing", "validating"):
         return None
+    from . import integration  # late: integration imports this module
     plan = plan_of(conn, root, run)
-    moved = _moved(root, conn, run, plan, latest_candidate(conn, run_id, run["plan_version"], review_task(plan)))
-    if frozen is not None and frozen["candidate_id"] != pin["candidate_id"]:
-        moved = moved or [{"task_id": frozen["task_id"], "reason": "candidate_changed",
-                           "reviewed_sha": pin["candidate_sha"], "head": frozen["candidate_sha"]}]
+    moved = _moved(root, conn, run, plan, pin)
+    if frozen is not None and not moved:
+        want = pin if frozen["task_id"] == review_task(plan) else \
+            integration.inputs_of(root, conn, run, pin)[frozen["task_id"]]
+        if frozen["candidate_id"] != want["candidate_id"]:
+            moved = [{"task_id": frozen["task_id"], "reason": "candidate_changed",
+                      "reviewed_sha": want["candidate_sha"], "head": frozen["candidate_sha"]}]
     if not moved:
         return None
     info = {"reason": EVIDENCE, **{k: pin[k] for k in ("candidate_id", "candidate_sha", "round")}, "moved": moved,
             "evidence": [], "findings": [], "max_review_rounds": _limits(conn, run_id, plan)[0]}
-    with store.tx(conn):
+    with nullcontext() if conn.in_transaction else store.tx(conn):
         _pinned(conn, run_id, (run["plan_version"], run["brief_version"]), ("implementing", "validating"))
         store.apply_transition(conn, run_id, "decision_required", info)
     return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
             "next_command": next_command(conn, run_id)}
+
+
+def refuse_other_candidate(root: Path, conn, run_id: str, frozen: dict | None = None) -> None:
+    """hold_recovery for `flow ready`: the run is parked and the command refused."""
+    if held := hold_recovery(root, conn, run_id, frozen):
+        raise MaestroError("the approved evidence recovery is for another candidate than the worktrees hold",
+                           code=EVIDENCE, moved=held["moved"], next_command=held["next_command"])
 
 
 def finding_ruling(conn, run_id: str) -> str | None:

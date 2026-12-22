@@ -302,6 +302,107 @@ def test_parallel_recovery_is_pinned_too(repo, reviewer, when, task, rel):
     assert reviewed(conn, run_id) == {park["candidate_id"]} and calls(conn, run_id, method="implement") == 2
 
 
+C_LEADS = {"claude_lead": {"write": {"src/a/a.py": A1}}, "codex_lead": {"write": {"src/b/b.py": B1}}}
+C_SLOTS = [INDEP, {**INDEP, "slot_id": "R-2", "scope_id": "T-2", "reviewer": "claude"}]
+
+
+def recovering(repo, reviewer, parallel=False, **kw):
+    """An approved recovery: (run_id, conn, the park that named its candidate)."""
+    if parallel:
+        kw |= {"slots": C_SLOTS, "setup": setup_c, "scenario": C_LEADS}
+    run_id, conn, out = parked_gap(repo, reviewer, **kw)
+    pick(repo, conn, run_id, out, "retry")
+    return run_id, conn, events(conn, run_id, "decision_required")[0]
+
+
+def held_then_done(repo, conn, run_id, park, out, tree):
+    """The run stopped on the moved worktree; with the commit restored the recovery ends on its candidate."""
+    assert out["state"] == "needs_decision" and out["decision_reason"] == "evidence_incomplete", out
+    assert rounds(conn, run_id) == 1
+    undo(tree)
+    pick(repo, conn, run_id, out, "retry")
+    out = go(repo, run_id)
+    assert out["state"] == "done" and rounds(conn, run_id) == 2, out
+    assert reviewed(conn, run_id) == {park["candidate_id"]}
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_commit_during_the_revalidation_starts_no_review(repo, reviewer, monkeypatch, parallel):
+    run_id, conn, park = recovering(repo, reviewer, parallel)
+    tree, rel = (wt(repo, run_id, "T-2"), "src/b/b.py") if parallel else (wt(repo, run_id), "src/resume.py")
+    real, hit = reviews._slot_packet, []
+
+    def slow(*a, **kw):                                      # after the checks, before the jobs are inserted
+        if not hit:
+            hit.append(1)
+            commit(tree, rel, "# meanwhile\n")
+        return real(*a, **kw)
+    monkeypatch.setattr(reviews, "_slot_packet", slow)
+    held_then_done(repo, conn, run_id, park, go(repo, run_id), tree)
+
+
+def test_a_check_that_fails_on_a_moved_worktree_calls_no_lead(repo, reviewer, monkeypatch):
+    run_id, conn, park = recovering(repo, reviewer)
+    log_of(repo, conn, run_id).unlink()                      # so that the check runs again
+    real, hit = reviews._run_checks, []
+
+    def failing(*a, **kw):
+        checks = real(*a, **kw)
+        if not hit:
+            hit.append(1)
+            commit(wt(repo, run_id), "src/resume.py", V2 + "# meanwhile\n")
+            checks[0] |= {"status": "failed", "exit_code": 1}
+        return checks
+    monkeypatch.setattr(reviews, "_run_checks", failing)
+    held_then_done(repo, conn, run_id, park, go(repo, run_id), wt(repo, run_id))
+    assert calls(conn, run_id, "claude_lead") == 1
+
+
+def test_a_blocked_packet_does_not_end_the_recovery(repo, reviewer, monkeypatch):
+    run_id, conn, park = recovering(repo, reviewer)
+    with monkeypatch.context() as m:
+        m.setattr(reviews, "_slot_packet", lambda *a, **kw: ({"status": "blocked", "code": "missing_mandatory"},
+                                                             "L1", "codex_reviewer", {}))
+        out = go(repo, run_id)
+    assert out["decision_reason"] == "packet_blocked", out
+    commit(wt(repo, run_id), "src/resume.py", V2 + "# other\n")
+    pick(repo, conn, run_id, out, "retry")
+    held_then_done(repo, conn, run_id, park, go(repo, run_id), wt(repo, run_id))
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_flow_ready_does_not_replace_the_candidate_of_a_recovery(repo, reviewer, monkeypatch, recorded):
+    """`recorded`: another candidate got into the DB all the same; the pinned one is what must be restored."""
+    run_id, conn, park = recovering(repo, reviewer)
+    commit(wt(repo, run_id), "src/resume.py", V2 + "# other\n")
+    with monkeypatch.context() as m:
+        if recorded:
+            m.setattr(reviews, "hold_recovery", lambda *a, **kw: None)
+        out = repo.flow("ready", run_id, "--task", "T-1")
+    assert (final_sha(conn, run_id, "T-1") == park["candidate_sha"]) is not recorded, out
+    out = go(repo, run_id)
+    q = conn.execute("SELECT text FROM questions WHERE run_id=? AND state='open'", (run_id,)).fetchone()
+    assert f"{park['candidate_sha'][:12]} 커밋으로" in q["text"]
+    held_then_done(repo, conn, run_id, park, {**out, "outcome": {"question_id": conn.execute(
+        "SELECT question_id FROM questions WHERE run_id=? AND state='open'", (run_id,)).fetchone()[0]}}, wt(repo, run_id))
+
+
+def test_a_parallel_task_commit_while_it_is_frozen_is_not_recorded(repo, reviewer, monkeypatch):
+    run_id, conn, park = recovering(repo, reviewer, parallel=True)
+    was, checked = final_sha(conn, run_id, "T-2"), len(events(conn, run_id, "task_ready"))
+    real, hit = workspace.freeze_candidate, []
+
+    def freeze(root, run_dir, rid, task, *a, **kw):
+        if task == "T-2" and not hit:
+            hit.append(1)
+            commit(wt(repo, run_id, "T-2"), "src/b/b.py", "# late\n")
+        return real(root, run_dir, rid, task, *a, **kw)
+    monkeypatch.setattr(workspace, "freeze_candidate", freeze)
+    out = go(repo, run_id)
+    assert final_sha(conn, run_id, "T-2") == was and len(events(conn, run_id, "task_ready")) == checked
+    held_then_done(repo, conn, run_id, park, out, wt(repo, run_id, "T-2"))
+
+
 def test_a_recovery_whose_check_now_fails_goes_to_the_lead_as_usual(repo, reviewer, monkeypatch):
     """The pin holds until the runtime itself has a reason for another candidate."""
     flag = repo.root.parent / "fail-v2"

@@ -352,6 +352,7 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
     if run["state"] != "implementing":
         raise MaestroError(f"ready needs an implementing run (state {run['state']})", code="invalid_state",
                            state=run["state"], next_command=reviews.next_command(p.conn, run_id))
+    reviews.refuse_other_candidate(p.root, p.conn, run_id)
     plan = reviews.plan_of(p.conn, p.root, run)
     task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
     if task is None:
@@ -363,6 +364,7 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
     frozen = workspace.freeze_candidate(p.root, p.run_dir(run_id), run_id, task_id, run["base_sha"], wt,
                                         task["owned_paths"], plan_version=run["plan_version"])
     cand = frozen["candidate"]
+    reviews.refuse_other_candidate(p.root, p.conn, run_id, cand)
     with store.tx(p.conn):
         cur = p.run(run_id)
         if (cur["state"], cur["plan_version"]) != ("implementing", run["plan_version"]):
