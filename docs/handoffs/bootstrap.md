@@ -60,4 +60,6 @@ Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a 
 
 - Pushed the five research branches and `research-profile`. Released 0.6.0 (pre-release): tag `v0.6.0` = f52a8df on `release-0.6.0` (PR #14, not merged); `maestro-template` v0.6.0 on its `release-0.6.0` (PR #3, not merged) pins it; a fresh copy installs from GitHub (real). A real research run with R1–R5 reached `done`; a SIGKILLed drive reattached (real CLI). Branch `fix/decide-file-checkpoint` (from v0.6.0, not pushed): a decision file supersedes the park's checkpoint question; Codex review (4) fixed. Real-call total for the research work: 14.
 
-**Next action:** Merge PR #14 (maestro) and PR #3 (maestro-template) with the human's approval, then push `fix/decide-file-checkpoint` and open its PR against `main`.
+- Merged PR #14, #15 (via #16) and template PR #3; deleted the merged remote branches. Released 0.6.1 (pre-release) with the decide-file fix: tag `v0.6.1` = ccf2c4e on `release-0.6.1`; `maestro-template` v0.6.1 pins it; a fresh copy installs from GitHub (real).
+
+**Next action:** Merge the `release-0.6.1` PRs of maestro and maestro-template with the human's approval.
