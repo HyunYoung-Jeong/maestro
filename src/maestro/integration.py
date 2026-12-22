@@ -33,6 +33,7 @@ import subprocess
 from pathlib import Path
 
 from . import MaestroError
+from . import data as data_registry
 from . import review_routing, reviews, store, workspace
 from .artifacts import canonical_json, pretty_json, sha256
 from .context import git
@@ -127,6 +128,11 @@ def checks_snapshot(root: Path, plan: dict) -> tuple[dict, str]:
     cfg = reviews.config(root).get("checks", {})
     # a TOML date or time is no JSON: as text, so the check's own validation refuses it (not_run)
     snap = json.loads(json.dumps({c: cfg.get(c) for c in plan["integration"]["checks"]}, default=str))
+    if any(isinstance(e, dict) and "data" in e for e in snap.values()):  # ADR-0025: the frozen data hashes
+        frozen = data_registry.frozen(reviews._run_dir(root, plan["run_id"]), plan["plan_version"])
+        snap = {c: {**e, "data_frozen": {i: frozen.get(i) for i in e["data"] if isinstance(i, str)}
+                    if isinstance(e["data"], list) else {}}
+                if isinstance(e, dict) and "data" in e else e for c, e in snap.items()}
     return snap, sha256(canonical_json(snap))
 
 

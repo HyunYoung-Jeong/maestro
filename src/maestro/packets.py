@@ -205,9 +205,12 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
         if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
             b.miss("candidate:paths", "missing")
             paths = []
+        data_paths = cand.get("data_paths") or ()
         for rel in sorted(set(paths)):
             if path_problem(rel) == "secret_file_name":
                 b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "secret_file_in_diff"})
+            elif any(rel == d or rel.startswith(d.rstrip("/") + "/") for d in data_paths):  # ADR-0025
+                b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "registered_data_in_diff"})
         b.add("candidate/change.diff", diff, ref="candidate:diff", provenance=f"candidate:{commit}",
               trust="untrusted_candidate", reason="candidate change under review", mandatory=True,
               min_level="L0", source_sha=sha256(diff.encode("utf-8")))

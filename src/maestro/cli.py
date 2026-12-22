@@ -1,6 +1,6 @@
 """`maestro` CLI (`./dev/flow`): new, attach-request, attach-answer, submit, status, plan, models,
 context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
-cancel, start, doctor, demo, drive, metrics, slack serve, and the hidden `_run-job`.
+cancel, start, data, doctor, demo, drive, metrics, slack serve, and the hidden `_run-job`.
 
 Every command prints one JSON object on stdout, except `watch` (one line per event) and
 `slack serve` (one JSON status line per pass). Failures
@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import MaestroError
 from . import context as ctx
+from . import data as data_registry
 from . import decisions
 from . import memory_bridge
 from . import model_registry as mr
@@ -178,13 +179,16 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     routing_bytes = pretty_json(routing)
     review_policy = review_routing.snapshot(p.root, plan)  # refuses a plan weaker than the policy
     review_policy_bytes = pretty_json(review_policy)
+    # the data its checks read, by hash (ADR-0025); no file at all when no check uses data
+    data_snap = data_registry.snapshot(p.root, plan, reviews.config(p.root).get("checks", {}))
+    data_files = ((f"data-v{pv}.json", pretty_json(data_snap)),) if data_snap else ()
     policy = mr.policy_hash(models)
     with store.tx(p.conn):
         if store.get_run(p.conn, run_id)["plan_version"] != run["plan_version"]:
             raise MaestroError("run changed concurrently; retry", code="version_conflict")
         hashes = {name: _freeze(p, run_id, name, data)[0] for name, data in
                   ((brief_name, brief_bytes), (plan_name, plan_bytes), (routing_name, routing_bytes),
-                   (plan["review_policy_ref"], review_policy_bytes))}
+                   (plan["review_policy_ref"], review_policy_bytes), *data_files)}
         questions.supersede_old(p.conn, run_id, bv, pv)  # old-version questions stop blocking
         p.conn.execute(
             "INSERT INTO submissions VALUES (?,?,?,?,?,?,?,?,?)",
@@ -549,6 +553,8 @@ def _parser() -> argparse.ArgumentParser:
     g = s.add_mutually_exclusive_group()
     g.add_argument("--restart", action="store_true")
     g.add_argument("--check", action="store_true")
+    s = sub.add_parser("data", help="the data registry (orchestration/data.toml): each entry's current hash")
+    s.add_argument("--hash", metavar="PATH", help="print the registry digest of a file or directory")
     sub.add_parser("doctor").add_argument("--auth", action="store_true",
                                           help="also check that agy is signed in (`agy usage`; no model call)")
     s = sub.add_parser("ask")
@@ -639,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 out = start(ctx.project_root(Path.cwd()), args.run, args.socket, args.dry_run,
                             False if args.no_attach else None)
+        elif args.cmd == "data":
+            out = data_status(ctx.project_root(Path.cwd()), args.hash)
         elif args.cmd == "doctor":
             from .doctor import report
             out = report(Path.cwd(), args.auth)
@@ -652,6 +660,22 @@ def main(argv: list[str] | None = None) -> int:
     ok = args.cmd not in ("demo", "drive") or (out.get("final_state") or out.get("state")) == "done"
     print(json.dumps({"ok": ok, **out}, ensure_ascii=False, default=str))
     return 0 if ok else 2
+
+
+def data_status(root: Path, path: str | None) -> dict:
+    """`flow data`: each registered entry with its current digest; `--hash PATH`: one path's digest."""
+    if path is not None:
+        target = data_registry.resolve(Path.cwd(), path)
+        return {"path": str(target), "sha256": data_registry.digest(target)}
+    out = {}
+    for did, e in data_registry.load(root).items():
+        try:
+            cur = data_registry.current(root, e)
+        except MaestroError as err:
+            cur = None
+            e = {**e, "problem": str(err)}
+        out[did] = {**e, "current": cur, "matches": cur == e["sha256"]}
+    return {"data": out}
 
 
 def _dispatch(p: Project, args) -> dict:

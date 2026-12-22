@@ -41,6 +41,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import MaestroError
+from . import data as data_registry
 from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
 from .adapters import base as adapter_base
@@ -751,6 +752,17 @@ def _phase_current(conn, root: Path, run_id: str, versions: tuple, round_: int, 
     return seen == sealed
 
 
+def _data_paths(root: Path, run_id: str, plan_version: int) -> list[str]:
+    """Project-relative paths of the plan version's frozen data entries (those inside the project)."""
+    out = []
+    for e in data_registry.frozen(_run_dir(root, run_id), plan_version).values():
+        try:
+            out.append(Path(e["path"]).relative_to(root).as_posix())
+        except ValueError:
+            pass
+    return sorted(out)
+
+
 def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence, prior):
     """The packet of one (slot, phase) job: its scope of the candidate, at the phase's level, with
     exactly the review records the phase may see. Returns (packet, level, role, {job_id: sha256})."""
@@ -779,6 +791,7 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
                               memory=mem, prior_reviews=reviews_seen,
                               candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff, "files": files,
                                          "paths": sorted({c["path"] for c in changes}),
+                                         "data_paths": _data_paths(root, run["run_id"], plan["plan_version"]),
                                          "claims": _dispute_claims(conn, root, run, cand, slot["scope_id"]),
                                          "evidence": evidence})
     if pk["status"] == "ready":
@@ -993,11 +1006,11 @@ def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
 
 
 def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: Path, log_dir: Path,
-              replicate: int | None = None) -> dict:
+              replicate: int | None = None, extra_env: dict | None = None) -> dict:
     """One execution of a check command: its record (status, log, outputs and metrics)."""
     tag = f"{res['check']}-{uuid.uuid4().hex[:8]}"
     log = log_dir / f"{tag}.log"
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(extra_env or {})}
     if replicate is not None:  # the command decides what it means (a seed, nothing)
         env["MAESTRO_REPLICATE"] = str(replicate)
         res = {**res, "replicate": replicate}
@@ -1039,14 +1052,14 @@ REPLICATE_KEYS = ("replicate", "status", "reason", "exit_code", "duration_s", "l
                   "outputs", "outputs_problem", "metrics", "metrics_problem")
 
 
-def _reproduced(root, run_id, res, cmd, entry, tree, log_dir) -> dict:
+def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None) -> dict:
     """Run the command `runs` times (MAESTRO_REPLICATE=1..N). The record is the first failed replicate's, or
     the first one's, with every replicate and the reproduction table; a metric outside its tolerance fails
     the check with reason not_reproducible (ADR-0024)."""
     rep = entry["reproduce"]
     recs = []
     for k in range(1, rep["runs"] + 1):
-        recs.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir, replicate=k))
+        recs.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir, replicate=k, extra_env=extra_env))
         if recs[-1]["status"] != "passed":  # a replicate that failed or could not run ends the series
             break
         if k < rep["runs"] and (git(tree, "rev-parse", "HEAD").strip() != res["candidate_sha"]
@@ -1063,6 +1076,38 @@ def _reproduced(root, run_id, res, cmd, entry, tree, log_dir) -> dict:
             f"{r['metric']} " + (f"spread {r['spread_exact']} > tolerance {r['tolerance']!r}" if r["spread"] is not None
                                  else "missing or different across replicates") for r in off[:10])}
     return rec
+
+
+def _data_ready(root: Path, entry: dict) -> tuple[list[dict], dict | None]:
+    """([{id, path, sha256, sensitivity}] the check reads, None) or ([], why it cannot run)."""
+    try:
+        ids = data_registry.used_ids(entry)
+    except MaestroError as e:
+        return [], {"reason": str(e)}
+    frozen = entry.get("data_frozen") or {}
+    if missing := [i for i in ids if not frozen.get(i)]:
+        return [], {"reason": f"data not frozen at submit: {missing}"}
+    used = [{"id": i, **frozen[i]} for i in ids]
+    for d in used:
+        try:
+            got = data_registry.current(root, d)
+        except MaestroError as e:
+            return [], {"reason": "data_unreadable", "data_id": d["id"], "detail": str(e)}
+        if got != d["sha256"]:
+            return [], {"reason": "data_changed", "data_id": d["id"], "registered": d["sha256"], "current": got}
+    return used, None
+
+
+def _data_moved(root: Path, used: list[dict]) -> list[str]:
+    """Ids whose data no longer has its frozen hash after the check ran (or cannot be read)."""
+    out = []
+    for d in used:
+        try:
+            if data_registry.current(root, d) != d["sha256"]:
+                out.append(d["id"])
+        except MaestroError:
+            out.append(d["id"])
+    return out
 
 
 def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None) -> list[dict]:
@@ -1087,13 +1132,23 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if type(entry.get("outputs", False)) is not bool:
             out.append({**res, "status": "not_run", "reason": "outputs must be true or false"})
             continue
-        if "reproduce" in entry:
-            if why := reproduce_problem(entry["reproduce"], entry):
-                out.append({**res, "status": "not_run", "reason": why})
-                continue
-            out.append(_reproduced(root, run_id, res, cmd, entry, tree, log_dir))
+        if "reproduce" in entry and (why := reproduce_problem(entry["reproduce"], entry)):
+            out.append({**res, "status": "not_run", "reason": why})
             continue
-        out.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir))
+        used, env = [], {}
+        if "data" in entry:  # the registered data it reads still has its frozen hash (ADR-0025)
+            used, why = _data_ready(root, entry)
+            if why:
+                out.append({**res, "status": "not_run", **why})
+                continue
+            env = {data_registry.env_name(d["id"]): d["path"] for d in used}
+            res = {**res, "data": [{k: d[k] for k in ("id", "sha256", "sensitivity")} for d in used]} | (
+                {"private_data": True} if any(d["sensitivity"] == "private" for d in used) else {})
+        rec = _reproduced(root, run_id, res, cmd, entry, tree, log_dir, env) if "reproduce" in entry else \
+            _run_once(root, run_id, res, cmd, entry, tree, log_dir, extra_env=env)
+        if used and (moved := _data_moved(root, used)) and rec["status"] in ("passed", "failed"):
+            rec |= {"status": "failed", "reason": "data_modified", "data_modified": moved}
+        out.append(rec)
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -1843,6 +1898,8 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
     canaries = packets.load_config(root)["canaries"]
 
     def tail(c):
+        if c.get("private_data"):  # ADR-0025: only its metrics.json may reach a model
+            return "(log withheld: the check read private data)"
         if not c.get("log") or not c.get("log_sha256"):
             return ""
         try:
