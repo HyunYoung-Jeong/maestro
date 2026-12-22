@@ -125,7 +125,8 @@ def checks_snapshot(root: Path, plan: dict) -> tuple[dict, str]:
     """({check id: config entry} for the plan's checks, its sha256): read once, so the checks that
     run are exactly the config whose hash is recorded."""
     cfg = reviews.config(root).get("checks", {})
-    snap = {c: cfg.get(c) for c in plan["integration"]["checks"]}
+    # a TOML date or time is no JSON: as text, so the check's own validation refuses it (not_run)
+    snap = json.loads(json.dumps({c: cfg.get(c) for c in plan["integration"]["checks"]}, default=str))
     return snap, sha256(canonical_json(snap))
 
 

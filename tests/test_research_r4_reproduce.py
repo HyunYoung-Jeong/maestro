@@ -2,6 +2,7 @@
 as `not_reproducible` when a metric's spread exceeds its tolerance; the lead gets that as a fixable check.
 Fake adapters at the model boundary; real checks, Git and drive."""
 
+import json
 import sys
 
 import pytest
@@ -85,10 +86,83 @@ def test_bad_reproduce_config_is_not_run(rep, outputs):
     assert reviews.reproduce_problem(rep, {"outputs": outputs})
 
 
-def test_without_reproduce_there_is_no_replicate(repo):
+def test_without_reproduce_there_is_no_replicate(repo, monkeypatch):
+    monkeypatch.delenv("MAESTRO_REPLICATE", raising=False)  # not inherited from a parent that is a check
     check = [sys.executable, "-c", "import os, sys; sys.exit('MAESTRO_REPLICATE' in os.environ)"]
     run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=check,
                           extra_checks="outputs = true\n")
     assert drive(repo, run_id)["state"] == "done"
     c = _results(conn, run_id)[0][0]
     assert not {"replicate", "replicates", "reproduction"} & set(c)
+
+
+# --- Codex review of R4: regressions -------------------------------------------------------------------------
+
+def _rows(values, tol):
+    return reviews.reproduction([{"metrics": {"m": v}} for v in values], {} if tol is None else {"m": tol})[0]
+
+
+def test_spreads_are_compared_as_written():
+    assert _rows([0.51, 0.52, 0.53], 0.02)["ok"] is True
+    assert _rows([9007199254740992.0, 9007199254740993], 0)["ok"] is False
+
+
+def test_spreads_beyond_floats_stay_json():
+    row = _rows([-1e308, 1e308], None)
+    json.loads(json.dumps(row, allow_nan=False))
+    row = _rows([10 ** 310, 1.0], 1)
+    assert row["ok"] is False and json.loads(json.dumps(row, allow_nan=False))
+
+
+def test_huge_integer_tolerance_is_accepted():
+    assert reviews.reproduce_problem({"runs": 2, "tolerance": {"m": 10 ** 310}}, {"outputs": True}) is None
+
+
+def test_diagnostic_distinguishes_close_values(repo):
+    rec = {"metrics": {"m": 1.0}}
+    rows = reviews.reproduction([rec, {"metrics": {"m": 2.0000001}}], {"m": 1})
+    assert rows[0]["ok"] is False and rows[0]["spread_exact"] == "1.0000001"
+
+
+def test_a_replicate_that_changes_the_checkout_ends_the_series(repo):
+    # replicate 1 edits a tracked file, replicate 2 would restore it: the series stops after 1, tree_modified
+    flip = [sys.executable, "-c", "import os, pathlib; p = pathlib.Path('src/resume.py'); "
+            "t = p.read_text(); p.write_text(t + '#x\\n' if os.environ['MAESTRO_REPLICATE'] == '1' else t[:-3]); "
+            "pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'metrics.json').write_text('{\"m\": 1}')"]
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=flip,
+                          extra_checks='outputs = true\nreproduce = {runs = 2}\n')
+    drive(repo, run_id)
+    (results,) = [json.loads(r[0]) for r in conn.execute("SELECT results FROM validations WHERE run_id=? AND passed"
+                                                          " IS NOT NULL", (run_id,))]
+    assert len(results[0]["replicates"]) == 1
+    assert any(c["check"] is None and c["reason"] == "tree_modified" for c in results)
+
+
+def test_a_timed_out_replicate_keeps_its_partial_log(repo):
+    slow = [sys.executable, "-c", "import os, sys, time, pathlib; "
+            "pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'metrics.json').write_text('{\"m\": 1}'); "
+            "print('started', os.environ['MAESTRO_REPLICATE'], flush=True); "
+            "os.environ['MAESTRO_REPLICATE'] == '2' and time.sleep(30)"]
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=slow,
+                          extra_checks='outputs = true\ntimeout_seconds = 2\nreproduce = {runs = 2}\n')
+    drive(repo, run_id)
+    c = json.loads(conn.execute("SELECT results FROM validations WHERE run_id=? AND passed IS NOT NULL",
+                                (run_id,)).fetchone()[0])[0]
+    assert c["reason"] == "timeout" and c["replicate"] == 2
+    assert b"started 2" in (repo.root / ".maestro" / "runs" / run_id / c["log"]).read_bytes()
+
+
+def test_a_toml_date_in_reproduce_is_not_run(repo):
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}},
+                          extra_checks='outputs = true\nreproduce = {runs = 2, tolerance = {x = 2026-12-22}}\n')
+    drive(repo, run_id)
+    c = json.loads(conn.execute("SELECT results FROM validations WHERE run_id=? AND passed IS NOT NULL",
+                                (run_id,)).fetchone()[0])[0]
+    assert c["status"] == "not_run" and "tolerance" in c["reason"]
+
+
+def test_long_reproduction_evidence_is_compact():
+    rows = [{"check": "a", "replicates": [{}], "reproduction": [{"metric": f"s{i}", "values": [i] * 20}
+                                                                 for i in range(100)]}]
+    assert "\n" not in reviews.checks_evidence(rows).rstrip("\n")
+    assert reviews.checks_evidence([{"check": "a"}]) == json.dumps([{"check": "a"}], indent=2) + "\n"

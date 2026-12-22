@@ -24,6 +24,7 @@ numbers come from the invocations table, so they survive the detached worker and
 from __future__ import annotations
 
 import hashlib
+import decimal
 import json
 import math
 import os
@@ -701,7 +702,7 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT NULL"
                        " ORDER BY id DESC LIMIT 1",
                        (run_id, cand["candidate_id"])).fetchone()
-    evidence = {"checks.json": json.dumps(json.loads(val[0]) if val else [], indent=2) + "\n"}
+    evidence = {"checks.json": checks_evidence(json.loads(val[0]) if val else [])}
     tree = _checkout(root, run_id, cand)
     try:
         specs = []
@@ -943,7 +944,8 @@ def reproduce_problem(rep, entry: dict) -> str | None:
         return f"reproduce.runs must be an integer from 2 to {MAX_REPLICATES}"
     tol = rep.get("tolerance", {})
     if not isinstance(tol, dict) or not all(
-            isinstance(k, str) and METRIC_NAME.fullmatch(k) and type(v) in (int, float) and math.isfinite(v) and v >= 0
+            isinstance(k, str) and METRIC_NAME.fullmatch(k) and (type(v) is int or type(v) is float and math.isfinite(v))
+            and v >= 0
             for k, v in tol.items()):
         return "reproduce.tolerance must map metric names to finite numbers >= 0"
     if entry.get("outputs") is not True:
@@ -955,6 +957,21 @@ def _number(v) -> bool:
     return type(v) in (int, float)
 
 
+_EXACT = decimal.Context(prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
+
+
+def _dec(v) -> decimal.Decimal:
+    """A metric as written (a float's shortest repr), so 0.53 - 0.51 is 0.02 and big integers stay exact."""
+    return decimal.Decimal(repr(v) if type(v) is float else v)
+
+
+def _spread(values: list) -> tuple:
+    """(spread as a JSON number, or its decimal string when no float can hold it; the exact Decimal)."""
+    d = _EXACT.subtract(max(map(_dec, values)), min(map(_dec, values)))
+    f = float(d)
+    return (f if math.isfinite(f) else str(d)), d
+
+
 def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
     """One row per metric any replicate reported: its values in replicate order (None: missing), the
     spread of numbers, the tolerance and whether it holds. A metric without a tolerance is recorded only
@@ -964,11 +981,13 @@ def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
     for n in names:
         values = [r.get("metrics", {}).get(n) for r in recs]
         nums = all(_number(v) for v in values)
-        row = {"metric": n, "values": values, "spread": (max(values) - min(values)) if nums else None,
-               "tolerance": tolerance.get(n), "ok": None}
+        spread, exact = _spread(values) if nums else (None, None)
+        row = {"metric": n, "values": values, "spread": spread, "tolerance": tolerance.get(n), "ok": None}
         if n in tolerance:
-            row["ok"] = row["spread"] <= tolerance[n] if nums else \
+            row["ok"] = exact <= _dec(tolerance[n]) if nums else \
                 (None not in values and len({json.dumps(v) for v in values}) == 1)
+            if row["ok"] is False and nums:
+                row["spread_exact"] = str(exact)
         rows.append(row)
     return rows
 
@@ -993,8 +1012,11 @@ def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: 
                               timeout=entry.get("timeout_seconds", 600), env=env)
     except FileNotFoundError:
         return {**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"}
-    except subprocess.TimeoutExpired:
-        return {**res, "status": "failed", "reason": "timeout", "exit_code": None}
+    except subprocess.TimeoutExpired as e:  # what it printed before it hung; outputs are incomplete, not hashed
+        data = (e.stdout or b"") + b"\n--- stderr ---\n" + (e.stderr or b"")
+        log.write_bytes(data)
+        return {**res, "status": "failed", "reason": "timeout", "exit_code": None,
+                "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
     data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
     log.write_bytes(data)
     rec = {**res, "status": "passed" if proc.returncode == 0 else "failed",
@@ -1006,6 +1028,11 @@ def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: 
             rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
                     else "invalid_metrics"}
     return rec
+
+
+def checks_evidence(checks: list[dict]) -> str:
+    """The reviewers' checks.json: indented, or compact when a check has replicates (its tables are long)."""
+    return json.dumps(checks, indent=None if any("replicates" in c for c in checks) else 2) + "\n"
 
 
 REPLICATE_KEYS = ("replicate", "status", "reason", "exit_code", "duration_s", "log", "log_sha256", "outputs_dir",
@@ -1022,14 +1049,18 @@ def _reproduced(root, run_id, res, cmd, entry, tree, log_dir) -> dict:
         recs.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir, replicate=k))
         if recs[-1]["status"] != "passed":  # a replicate that failed or could not run ends the series
             break
+        if k < rep["runs"] and (git(tree, "rev-parse", "HEAD").strip() != res["candidate_sha"]
+                                or workspace.uncommitted(tree)):
+            break  # the next replicate would read changed inputs; _run_checks records tree_modified
     bad = next((r for r in recs if r["status"] != "passed"), None)
-    rec = {**(bad or recs[0]), "replicates": [{k: r[k] for k in REPLICATE_KEYS if k in r} for r in recs]}
+    rec = {**(bad or recs[0]), "replicates": [{k: r[k] for k in REPLICATE_KEYS if k in r and (k != "metrics" or bad)}
+                                              for r in recs]}
     if bad:
         return rec
     rec["reproduction"] = rows = reproduction(recs, rep.get("tolerance", {}))
     if off := [r for r in rows if r["ok"] is False]:
         rec |= {"status": "failed", "reason": "not_reproducible", "reproduce_problem": "; ".join(
-            f"{r['metric']} " + (f"spread {r['spread']:.6g} > tolerance {r['tolerance']:.6g}" if r["spread"] is not None
+            f"{r['metric']} " + (f"spread {r['spread_exact']} > tolerance {r['tolerance']!r}" if r["spread"] is not None
                                  else "missing or different across replicates") for r in off[:10])}
     return rec
 
@@ -1232,7 +1263,7 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
         return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
                 "next_command": f"{FLOW} decide {run_id} --file FILE"}
 
-    evidence = {"checks.json": json.dumps(checks, indent=2) + "\n"}
+    evidence = {"checks.json": checks_evidence(checks)}
     specs = []
     for s in slots:  # initial phase only; later phases start when every initial result is stored
         pk, level, role, seen = _slot_packet(conn, root, run, plan, s, "initial", cand, tree, evidence, [])
