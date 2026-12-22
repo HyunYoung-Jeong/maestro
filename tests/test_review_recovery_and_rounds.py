@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from maestro import integration, metrics, reviews, specialists, store
+from maestro import MaestroError, integration, metrics, reviews, specialists, store
 
 from acceptance import PASS, calls, events, final_sha, single
 from test_p7_parallel import A1, B1, setup_c
@@ -110,6 +110,31 @@ def test_a_commit_of_another_task_during_a_ready_check_ends_no_recovery(repo, re
     assert {t: final_sha(conn, run_id, t) for t in C_CODE} == was
     held_then_done(repo, conn, run_id, park, out, wt(repo, run_id, "T-2"))
     assert calls(conn, run_id, method="implement") == 2      # one per task, before the recovery
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_ready_check_that_ends_after_the_run_parked_records_nothing(repo, reviewer, monkeypatch, fails):
+    """Two overlapping `flow ready`: the other one saw the moved worktree first and parked the run."""
+    run_id, conn, park = recovering(repo, reviewer, parallel=True)
+    set_check(repo, CHECK_B)
+    before = len(events(conn, run_id, "task_ready"))
+    real, hit = reviews._run_checks, []
+
+    def slow(*a, **kw):
+        checks = real(*a, **kw)
+        if not hit:
+            hit.append(1)
+            commit(wt(repo, run_id, "T-2"), "src/b/b.py", "# meanwhile\n")
+            assert reviews.hold_recovery(repo.root, store.connect(repo.root / ".maestro"), run_id)
+            if fails:
+                checks[0] |= {"status": "failed", "exit_code": 1}
+        return checks
+    monkeypatch.setattr(reviews, "_run_checks", slow)
+    with pytest.raises(MaestroError) as e:
+        integration.ready(repo.root, conn, run_id, "T-1")
+    assert e.value.code == "version_conflict" and len(events(conn, run_id, "task_ready")) == before
+    held_then_done(repo, conn, run_id, park, go(repo, run_id), wt(repo, run_id, "T-2"))
+    assert calls(conn, run_id, method="implement") == 2
 
 
 # --- F-09: a dismissed finding stays dismissed ------------------------------------------------------------

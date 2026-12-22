@@ -200,11 +200,14 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
     cand = frozen["candidate"]
     reviews.refuse_other_candidate(root, conn, run_id, cand)  # a commit that landed since: never recorded or checked
     checks_cfg, ck = checks_snapshot(root, plan)
-    with store.tx(conn):
+
+    def still_current():  # inside each writing tx
         cur = store.get_run(conn, run_id)
         if cur["state"] not in READY_STATES or cur["plan_version"] != pv:
             raise MaestroError("run changed concurrently; retry", code="plan_changed" if plan_version is not None
                                and cur["plan_version"] != pv else "version_conflict")
+    with store.tx(conn):
+        still_current()
         if qs := reviews.task_blockers(conn, run_id, task_id):
             raise MaestroError(f"open questions block {task_id}: answer them before it is readied",
                                code="waiting_for_question", questions=qs, tasks=[task_id])
@@ -233,6 +236,7 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
         missing = [{k: c.get(k) for k in ("check", "status", "reason")} for c in checks if c["status"] != "passed"]
         status = "not_ready" if missing else "ready"
         with store.tx(conn):
+            still_current()  # e.g. an overlapping ready parked the run: a late result must not end its recovery
             # a commit of any task during the checks: this result would end the recovery and let that commit in
             held = reviews.hold_recovery(root, conn, run_id)
             # ponytail: concurrent first calls both run the checks; only the first record is kept
