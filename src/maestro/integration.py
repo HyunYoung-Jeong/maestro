@@ -140,6 +140,13 @@ def checks_sha(root: Path, plan: dict) -> str:
     return checks_snapshot(root, plan)[1]
 
 
+def _compute_approved_for(conn, run_id: str, checks: list[dict]) -> bool:
+    """The record waited only for compute approval (ADR-0026), and the run has it now."""
+    waiting = [c for c in checks if c.get("status") != "passed"]
+    return bool(waiting) and all(c.get("reason") == "compute_budget" for c in waiting) \
+        and reviews.compute_approved(conn, run_id)
+
+
 def _retry_decided_after(conn, run_id: str, task_id: str, candidate_id: str) -> bool:
     """A person answered `retry` (option template) after this candidate's last task_ready event."""
     seqs = [e["seq"] for e in conn.execute("SELECT seq, payload FROM events WHERE run_id=? AND type='task_ready'",
@@ -149,7 +156,7 @@ def _retry_decided_after(conn, run_id: str, task_id: str, candidate_id: str) -> 
     for q in conn.execute("SELECT q.options, d.choice, d.question_id FROM questions q JOIN question_decisions d"
                           " USING (run_id, question_id) WHERE q.run_id=?", (run_id,)):
         opt = next((o for o in json.loads(q["options"]) if o["id"] == q["choice"]), None) or {}
-        if opt.get("template") in ("retry", "approve_compute") and any(
+        if opt.get("template") == "retry" and any(
                 json.loads(e["payload"]).get("question_id") == q["question_id"] for e in conn.execute(
                     "SELECT payload FROM events WHERE run_id=? AND type='question_answered' AND seq>?", (run_id, after))):
             return True
@@ -202,7 +209,8 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
     row, reused = _ready_row(conn, run_id, pv, task_id, cand["candidate_id"], ck), True
     if row is not None and (not reviews.data_unchanged(root, checks_cfg) or row["status"] == "not_ready"
                             and not reviews._fixable(json.loads(row["result"])["checks"])
-                            and _retry_decided_after(conn, run_id, task_id, cand["candidate_id"])):
+                            and (_retry_decided_after(conn, run_id, task_id, cand["candidate_id"])
+                                 or _compute_approved_for(conn, run_id, json.loads(row["result"])["checks"]))):
         # the check could not run (tool missing...) and a person chose `retry` since, or its registered data
         # moved since the record (ADR-0025): run it again (a plain retry without that decision reuses the
         # record). Its validation row stays as history.

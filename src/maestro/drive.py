@@ -397,6 +397,8 @@ def _drive(root: Path, conn, run_id: str, max_rounds: int | None, retry_failed_l
         if outcome is None and (store.get_run(conn, run_id)["state"], store.last_seq(conn, run_id)) == before:
             outcome = {"stopped": "no_progress", "state": before[0]}
     state = store.get_run(conn, run_id)["state"]
+    if state in TERMINAL:  # a detached check of an older candidate or settings must not outlive its run
+        reviews.kill_detached(root, run_id)
     if state == "needs_decision":  # one answerable question per park, so a person can answer from Slack
         try:
             if q := questions.ensure_checkpoint(root, conn, run_id):

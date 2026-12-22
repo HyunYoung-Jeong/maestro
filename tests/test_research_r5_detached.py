@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -65,9 +66,11 @@ def _start_in_child(repo, run_id, check, entry):
     arg = json.dumps({"root": str(repo.root), "run": run_id, "res": res, "cmd": check, "entry": entry, "log": str(log)})
     child = subprocess.Popen([sys.executable, "-c", code, arg], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     deadline = time.time() + 20
-    while not list(log.glob("*/pgid")) and time.time() < deadline:
+    while not list(log.glob("*/child")) and time.time() < deadline:   # the command itself has started
         time.sleep(0.05)
-    assert list(log.glob("*/pgid")), "the detached check never started"
+    while not any(f.stat().st_size for f in log.glob("*/stdout")) and time.time() < deadline:
+        time.sleep(0.05)
+    assert list(log.glob("*/child")), "the detached check never started"
     child.send_signal(signal.SIGKILL)
     child.wait()
     return res, log
@@ -94,7 +97,7 @@ def test_a_check_that_finished_while_no_drive_ran_is_read(repo, tmp_path):
     rec = reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
     assert rec["status"] == "passed" and counter.read_text() == "x\n"
     again = reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
-    assert again["status"] == "passed" and counter.read_text() == "x\nx\n"   # read once: a new validation reruns
+    assert again == rec and counter.read_text() == "x\n"   # a passed result is kept: the same check never reruns
 
 
 def test_a_check_killed_while_no_drive_ran_starts_again(repo, tmp_path):
@@ -119,8 +122,8 @@ def test_a_detached_timeout_kills_the_group_and_keeps_the_log(repo, tmp_path):
     c = results(conn, run_id)[0][0]
     assert c["status"] == "failed" and c["reason"] == "timeout" and "metrics" not in c
     assert b"started" in (repo.root / ".maestro" / "runs" / run_id / c["log"]).read_bytes()
-    out = subprocess.run(["pgrep", "-f", "time.sleep(60)"], capture_output=True, text=True).stdout
-    assert not out.strip() and not worktrees(repo)
+    child = json.loads((repo.root / ".maestro" / "runs" / run_id / c["log"]).with_name("child").read_text())
+    assert adapter_base._start_time(child["pid"]) != child["start"] and not worktrees(repo)   # the command is gone
 
 
 def test_cancel_kills_a_running_detached_check(repo, tmp_path):
@@ -135,6 +138,7 @@ def test_cancel_kills_a_running_detached_check(repo, tmp_path):
     time.sleep(0.3)
     with pytest.raises(ProcessLookupError):
         os.killpg(pgid, 0)
+    assert not worktrees(repo) and (rec_file.parent / "stdout").exists()   # checkout gone, logs kept
 
 
 # --- compute budget ------------------------------------------------------------------------------------------
@@ -194,3 +198,150 @@ def test_detached_must_be_a_boolean(repo):
                           extra_checks='detached = "yes"\n')
     drive(repo, run_id)
     assert results(conn, run_id)[0][0]["reason"] == "detached must be true or false"
+
+
+
+# --- Codex review of R5: regressions -------------------------------------------------------------------------
+
+def test_a_result_that_ended_after_its_deadline_is_a_timeout(repo, tmp_path):
+    counter, check = counted(tmp_path, seconds=2.5)
+    entry = {"command": check, "detached": True, "outputs": True, "timeout_seconds": 1}
+    run_id, _ = single(repo, {})
+    res, log = _start_in_child(repo, run_id, check, entry)
+    deadline = time.time() + 20
+    while not list(log.glob("*/exit.json")) and time.time() < deadline:
+        time.sleep(0.05)
+    rec = reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
+    assert rec["reason"] == "timeout" and "metrics" not in rec and "outputs" not in rec
+
+
+def test_a_closed_run_starts_no_detached_check_and_stops_a_running_one(repo, tmp_path):
+    import threading
+    from maestro import store
+    counter, check = counted(tmp_path, seconds=60)
+    entry = {"command": check, "detached": True, "outputs": True}
+    run_id, conn = single(repo, {})
+    res = {"check": "c", "candidate_sha": git(repo.root, "rev-parse", "HEAD").strip(), "command": check}
+    log = repo.root / ".maestro" / "runs" / run_id / "validations" / "c-test"
+    box = {}
+    t = threading.Thread(target=lambda: box.update(rec=reviews._run_detached(
+        repo.root, run_id, res, check, entry, log, dict(os.environ))))
+    t.start()
+    deadline = time.time() + 20
+    while not counter.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    with store.tx(conn):
+        store.apply_transition(conn, run_id, "cancel", {"by": "test"})    # no kill: the waiting drive must stop it
+    t.join(30)
+    assert box["rec"]["reason"] == "run_closed" and not worktrees(repo)
+    (d,) = [p for p in log.iterdir() if p.is_dir()]
+    child = json.loads((d / "child").read_text())
+    assert adapter_base._start_time(child["pid"]) != child["start"]
+    res2 = {**res, "check": "d"}
+    assert reviews._run_detached(repo.root, run_id, res2, check, entry, log, dict(os.environ))["reason"] == "run_closed"
+    assert counter.read_text() == "x\n"
+
+
+def test_a_decision_file_does_not_approve_compute(repo):
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}},
+                          extra_checks="timeout_seconds = 120\n", extra_config="\n[compute]\nbudget_seconds = 60\n")
+    drive(repo, run_id)
+    repo.flow("decide", run_id, "--file", repo.save("d.json", {"decision": "go", "approve_compute": 1}))
+    assert not reviews.compute_approved(conn, run_id)        # only the checkpoint answer approves
+
+
+@pytest.mark.parametrize("timeout", ["nan", '"600"', "0", "-1", "true"])
+def test_a_bad_timeout_is_not_run(repo, timeout):
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}},
+                          extra_checks=f"timeout_seconds = {timeout}\n", extra_config="\n[compute]\nbudget_seconds = 60\n")
+    drive(repo, run_id)
+    assert results(conn, run_id)[0][0]["reason"] == "timeout_seconds must be a positive number"
+
+
+def test_a_command_that_outlives_its_wrapper_is_never_started_twice(repo, tmp_path):
+    counter, check = counted(tmp_path, seconds=2)
+    entry = {"command": check, "detached": True, "outputs": True}
+    run_id, _ = single(repo, {})
+    res, log = _start_in_child(repo, run_id, check, entry)
+    (rec_file,) = log.glob("*/pgid")
+    os.kill(json.loads(rec_file.read_text())["pgid"], signal.SIGKILL)      # the wrapper only
+    rec = reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
+    assert rec["reason"] == "detached_lost" and counter.read_text() == "x\n"
+
+
+def test_concurrent_callers_share_one_run(repo, tmp_path):
+    import threading
+    counter, check = counted(tmp_path, seconds=1)
+    entry = {"command": check, "detached": True, "outputs": True}
+    run_id, _ = single(repo, {})
+    res = {"check": "c", "candidate_sha": git(repo.root, "rev-parse", "HEAD").strip(), "command": check}
+    log = repo.root / ".maestro" / "runs" / run_id / "validations" / "c-test"
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(reviews._run_detached(
+        repo.root, run_id, res, check, entry, log, dict(os.environ)))) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(30) for t in ts]
+    assert [r["status"] for r in out] == ["passed", "passed"] and counter.read_text() == "x\n"
+
+
+def test_changed_settings_stop_the_superseded_check(repo, tmp_path):
+    counter, check = counted(tmp_path, seconds=60)
+    old = {"command": check, "detached": True, "outputs": True, "timeout_seconds": 600}
+    run_id, _ = single(repo, {})
+    res, log = _start_in_child(repo, run_id, check, old)
+    (stale,) = [p for p in log.iterdir() if p.is_dir()]
+    child = json.loads((stale / "child").read_text())
+    (tmp_path / "q").mkdir()
+    _, quick = counted(tmp_path / "q")
+    new = {"command": quick, "detached": True, "outputs": True, "timeout_seconds": 30}
+    assert reviews._run_detached(repo.root, run_id, res, quick, new, log, dict(os.environ))["status"] == "passed"
+    assert adapter_base._start_time(child["pid"]) != child["start"]
+
+
+def test_a_drive_that_died_while_reading_a_result_finishes_it_later(repo, tmp_path, monkeypatch):
+    counter, check = counted(tmp_path)
+    entry = {"command": check, "detached": True, "outputs": True}
+    run_id, _ = single(repo, {})
+    res = {"check": "c", "candidate_sha": git(repo.root, "rev-parse", "HEAD").strip(), "command": check}
+    log = repo.root / ".maestro" / "runs" / run_id / "validations" / "c-test"
+    real = Path.rename
+
+    def boom(self, target):
+        raise OSError("killed between removing the checkout and renaming")
+    monkeypatch.setattr(Path, "rename", boom)
+    with pytest.raises(OSError):
+        reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
+    monkeypatch.setattr(Path, "rename", real)
+    rec = reviews._run_detached(repo.root, run_id, res, check, entry, log, dict(os.environ))
+    assert rec["status"] == "passed" and counter.read_text() == "x\n"
+
+
+def test_a_detached_check_that_changes_its_checkout_is_not_the_leads_to_fix(repo, tmp_path):
+    touch = [sys.executable, "-c", "open('src/resume.py', 'a').write('#x\\n')"]
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=touch,
+                          extra_checks="detached = true\n")
+    out = drive(repo, run_id)
+    checks = results(conn, run_id)[0]
+    assert any(c["check"] is None and c["reason"] == "tree_modified" for c in checks)
+    assert not reviews._fixable(checks) and out["outcome"]["parked"] == "checks_environment_error"
+
+
+def test_cancel_touches_only_detached_records(repo, tmp_path):
+    write = [sys.executable, "-c", "import os, pathlib; pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'pgid')"
+             ".write_text('{}')"]
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=write,
+                          extra_checks="outputs = true\n")
+    drive(repo, run_id)
+    (f,) = (repo.root / ".maestro" / "runs" / run_id / "validations").glob("*/*-out/pgid")
+    assert reviews.kill_detached(repo.root, run_id) == 0 and f.exists()   # an output named pgid is not a record
+
+
+def test_an_approval_wait_is_not_a_first_pass_failure(repo, tmp_path):
+    from maestro import metrics
+    counter, check = counted(tmp_path)
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "x = 1\n"}}}, check=check,
+                          extra_checks="outputs = true\ntimeout_seconds = 120\n",
+                          extra_config="\n[compute]\nbudget_seconds = 60\n")
+    _approve(repo, conn, drive(repo, run_id), run_id)
+    assert drive(repo, run_id)["state"] == "done"
+    assert metrics.compute(repo.root, conn, run_id)["first_pass_rate"]["tasks"]["T-1"]["value"] is True

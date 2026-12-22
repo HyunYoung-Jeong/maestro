@@ -1045,25 +1045,34 @@ def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: 
     return rec
 
 
-# A detached check: the wrapper leads its own process group (recorded like a CLI attempt, so cancel and
-# kill_attempt_groups find it), runs the command in the check's own checkout and writes its exit code.
-# argv: check dir, ps, then the command. Stdlib only, run with -I.
+# A detached check (ADR-0026). The wrapper leads a new session and process group; it starts the command only
+# once it has recorded itself (pgid and leader start, the `pgid` record CLI attempts use), records the command
+# (pid and start) too, waits for it and writes exit.json with the end time. Stdlib only, run with -I.
 _DETACHED = """
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 d, ps, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
 def put(name, doc):
-    with open(os.path.join(d, name + '.tmp'), 'w') as f:
+    tmp = os.path.join(d, name + '.tmp')
+    with open(tmp, 'w') as f:
         json.dump(doc, f)
-    os.replace(os.path.join(d, name + '.tmp'), os.path.join(d, name))
-start = subprocess.run([ps, '-o', 'lstart=', '-p', str(os.getpid())], capture_output=True, text=True).stdout.strip()
-put('pgid', {'pgid': os.getpgid(0), 'leader_start': start, 'attempt_id': os.path.basename(d)})
+    os.replace(tmp, os.path.join(d, name))
+def started(pid):
+    return subprocess.run([ps, '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+me = started(os.getpid())
+if not me:
+    put('exit.json', {'exit_code': None, 'error': 'no leader start time', 'ended_at': time.time()})
+    sys.exit(125)
+put('pgid', {'pgid': os.getpgid(0), 'leader_start': me, 'attempt_id': os.path.basename(d)})
 try:
     with open(os.path.join(d, 'stdout'), 'wb') as o, open(os.path.join(d, 'stderr'), 'wb') as e:
-        code = subprocess.run(argv, cwd=os.path.join(d, 'tree'), stdin=subprocess.DEVNULL, stdout=o, stderr=e).returncode
-    put('exit.json', {'exit_code': code})
+        p = subprocess.Popen(argv, cwd=os.path.join(d, 'tree'), stdin=subprocess.DEVNULL, stdout=o, stderr=e)
+        put('child', {'pid': p.pid, 'start': started(p.pid)})
+        code = p.wait()
+    put('exit.json', {'exit_code': code, 'ended_at': time.time()})
 except OSError as e:
-    put('exit.json', {'exit_code': None, 'error': type(e).__name__})
+    put('exit.json', {'exit_code': None, 'error': type(e).__name__, 'ended_at': time.time()})
 """
+DETACHED, READ = "-detached-", "-read-"
 DETACHED_POLL_S, DETACHED_LAUNCH_S = 0.5, 10.0
 
 
@@ -1074,32 +1083,93 @@ def _detached_key(res: dict, cmd: list, entry: dict, env_extra: dict) -> str:
                                   "replicate": res.get("replicate"), "env": env_extra}))[:16]
 
 
-def _drop_detached(root: Path, d: Path) -> None:
+def _detached_alive(d: Path) -> int | None:
+    """The process group of the check in `d` while any of it runs (the recorded leader, or the command it
+    started, which outlives a killed wrapper), else None."""
+    try:
+        pgid = int(json.loads((d / adapter_base.PGID_FILE).read_text())["pgid"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if adapter_base.record_state(d / adapter_base.PGID_FILE) == "alive":
+        return pgid
+    try:
+        child = json.loads((d / "child").read_text())
+        pid = int(child["pid"])
+        if child.get("start") and adapter_base._start_time(pid) == child["start"] and os.getpgid(pid) == pgid:
+            return pgid
+    except (OSError, ValueError, TypeError, KeyError):  # ProcessLookupError is an OSError
+        pass
+    return None
+
+
+def _stop_detached(d: Path, wait_s: float = 10.0) -> bool:
+    """Kill the check's process group while any of it runs; True once none of it does (bounded wait)."""
+    end = time.time() + wait_s
+    while (pgid := _detached_alive(d)) is not None:
+        adapter_base._kill_group(pgid)
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _drop_tree(root: Path, d: Path) -> None:
     if (d / "tree").exists():
         try:
             _discard(root, d / "tree")
         except MaestroError:
-            pass
-    shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(d / "tree", ignore_errors=True)
     git(root, "worktree", "prune")
+
+
+def _drop_detached(root: Path, d: Path) -> None:
+    _drop_tree(root, d)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _run_closed(root: Path, run_id: str) -> bool:
+    conn = store.connect(root / ".maestro")
+    try:
+        return store.get_run(conn, run_id)["state"] in TERMINAL
+    finally:
+        conn.close()
 
 
 def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, log_dir: Path, env: dict) -> dict:
     """Start the check in its own process group and checkout, or reattach to the one a stopped drive left
-    (alive: wait for it; finished: read it). Waits until it ends or `timeout_seconds` (wall clock since it
-    started) passes. The check dir is renamed once read, so a later validation runs the check again."""
+    (still running: wait; finished: read). One caller per check at a time (a lock): a concurrent caller waits,
+    then reuses a passed result. A passed result is reused by later validations of the same candidate and
+    settings; any other result is read once and the check runs again next time."""
+    import fcntl  # late: POSIX only, like process groups
     extra = {k: v for k, v in env.items() if k.startswith("MAESTRO_DATA_") or k == "MAESTRO_REPLICATE"}
-    d = log_dir / f"{res['check']}-detached-{_detached_key(res, cmd, entry, extra)}"
-    rec_path, done, started = d / adapter_base.PGID_FILE, d / "exit.json", d / "started.json"
+    d = log_dir / f"{res['check']}{DETACHED}{_detached_key(res, cmd, entry, extra)}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with open(log_dir / f".{d.name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
+            rec = json.loads(prev.read_text())
+            if rec.get("status") == "passed":
+                return rec
+        return _detached_locked(root, run_id, res, cmd, entry, d, env)
+
+
+def _detached_locked(root: Path, run_id: str, res: dict, cmd: list, entry: dict, d: Path, env: dict) -> dict:
+    done, started = d / "exit.json", d / "started.json"
+    timeout = entry.get("timeout_seconds", 600)
     proc = None
-    if d.exists() and not done.exists():  # a stopped drive left it: alive (or still launching), or lost
-        wait_until = time.time() + DETACHED_LAUNCH_S
-        while (state := adapter_base.record_state(rec_path)) == "missing" and time.time() < wait_until \
-                and not done.exists():
+    if d.exists() and not done.exists():  # a stopped drive left it: running (or still recording itself), or lost
+        until = time.time() + DETACHED_LAUNCH_S
+        while not (d / adapter_base.PGID_FILE).exists() and not done.exists() and time.time() < until:
             time.sleep(DETACHED_POLL_S)
-        if state != "alive" and not done.exists():
+        if _detached_alive(d) is None and not done.exists():
             _drop_detached(root, d)
     if not d.exists():
+        if _run_closed(root, run_id):
+            return {**res, "status": "not_run", "reason": "run_closed"}
+        for other in d.parent.glob(f"{res['check']}{DETACHED}*"):  # this check under settings that changed
+            if other.is_dir() and READ not in other.name and other != d:
+                _stop_detached(other)
+                _drop_tree(root, other)
         d.mkdir(parents=True)
         git(root, "worktree", "add", "-q", "--detach", "--", str(d / "tree"), res["candidate_sha"])
         if entry.get("outputs"):
@@ -1114,56 +1184,93 @@ def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, lo
             _drop_detached(root, d)
             return {**res, "status": "not_run", "reason": f"could not start the detached check: {e}"}
     t0 = json.loads(started.read_text())["started_at"]
-    timeout = entry.get("timeout_seconds", 600)
     end = None
     while not done.exists():
-        gone = proc.poll() is not None if proc is not None else adapter_base.record_state(rec_path) != "alive"
-        if gone and not done.exists():  # killed from outside, or the machine restarted
-            _drop_detached(root, d)
-            return {**res, "status": "failed", "reason": "detached_lost", "exit_code": None}
-        if time.time() - t0 > timeout:
-            if adapter_base.record_state(rec_path) == "alive":
-                adapter_base._kill_group(json.loads(rec_path.read_text())["pgid"])
+        if _run_closed(root, run_id):  # cancelled meanwhile: stop it, start nothing more
+            _stop_detached(d)
             if proc is not None:
                 proc.wait()
-            end = {"exit_code": None, "timeout": True}  # its partial log is kept; outputs are not hashed
+            _drop_tree(root, d)
+            return {**res, "status": "not_run", "reason": "run_closed"}
+        gone = proc.poll() is not None if proc is not None else _detached_alive(d) is None
+        if gone and not done.exists():  # killed from outside, or the machine restarted: never a code problem
+            _stop_detached(d)  # the command may outlive its wrapper
+            _drop_detached(root, d)
+            return {**res, "status": "not_run", "reason": "detached_lost"}
+        if time.time() - t0 > timeout:
+            if proc is not None:
+                adapter_base._kill_group(proc.pid)  # our child, not reaped yet: its pid is still the group's
+            _stop_detached(d)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            end = {"exit_code": None, "timeout": True, "ended_at": time.time()}
             break
         time.sleep(DETACHED_POLL_S)
-    if proc is not None:
+    if proc is not None and end is None:
         proc.wait()
     end = end or json.loads(done.read_text())
     if end.get("exit_code") is None and not end.get("timeout"):
         _drop_detached(root, d)
-        return {**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"}
-    head = git(d / "tree", "rev-parse", "HEAD").strip()
-    changed = workspace.uncommitted(d / "tree")
-    _discard(root, d / "tree")
-    final = d.with_name(f"{d.name}-{uuid.uuid4().hex[:8]}")
-    d.rename(final)  # read: the next validation of this candidate starts a fresh run
+        why = f"executable not found: {cmd[0]}" if end.get("error") == "FileNotFoundError" \
+            else f"the detached check could not start: {end.get('error')}"
+        return {**res, "status": "not_run", "reason": why}
+    if not end.get("timeout") and end.get("ended_at", t0) - t0 > timeout:  # ended, but after its deadline
+        end = {"exit_code": None, "timeout": True, "ended_at": end["ended_at"]}
+    return _detached_finish(root, run_id, res, entry, d, t0, end)
+
+
+def _detached_finish(root: Path, run_id: str, res: dict, entry: dict, d: Path, t0: float, end: dict) -> dict:
+    """Read a finished check: its checkout state (kept in verify.json before the checkout goes, so a drive
+    that dies here can finish later), log, outputs; then rename the directory and keep the record."""
+    verify = d / "verify.json"
+    if (d / "tree").exists():
+        verify.write_text(json.dumps({"head": git(d / "tree", "rev-parse", "HEAD").strip(),
+                                      "changes": workspace.uncommitted(d / "tree")}))
+        _drop_tree(root, d)
+    state = json.loads(verify.read_text()) if verify.exists() else None
+    final = d.with_name(f"{d.name}{READ}{uuid.uuid4().hex[:8]}")
+    d.rename(final)
     (final / adapter_base.PGID_FILE).unlink(missing_ok=True)
     read = lambda name: (final / name).read_bytes() if (final / name).exists() else b""  # noqa: E731
     data = read("stdout") + b"\n--- stderr ---\n" + read("stderr")
     (final / "check.log").write_bytes(data)
     run_dir = _run_dir(root, run_id)
     rec = {**res, "status": "passed" if end["exit_code"] == 0 else "failed", "exit_code": end["exit_code"],
-           "detached": True, "duration_s": round(((final / "exit.json").stat().st_mtime if not end.get("timeout")
-                                                  else time.time()) - t0, 3),
+           "detached": True, "duration_s": round(end.get("ended_at", time.time()) - t0, 3),
            "log": str((final / "check.log").relative_to(run_dir)), "log_sha256": sha256(data)}
-    if end.get("timeout"):
-        return rec | {"reason": "timeout"}
-    if entry.get("outputs"):
+    if end.get("timeout"):  # its partial log is kept; outputs are incomplete, never hashed
+        rec["reason"] = "timeout"
+    elif entry.get("outputs"):
         rec |= collect_outputs(final / "out", run_dir)
         if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
             rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
                     else "invalid_metrics"}
-    if head != res["candidate_sha"] or changed:
-        rec |= {"status": "failed", "reason": "tree_modified", "head": head, "changes": changed}
+    if state is None or state["head"] != res["candidate_sha"] or state["changes"]:  # not the lead's to fix
+        rec |= {"status": "failed", "reason": "tree_modified",
+                "tree_modified": state or {"head": None, "changes": []}}
+    (final / "record.json").write_text(json.dumps(rec))
     return rec
 
 
-def kill_detached(root: Path, run_id: str) -> list[int]:
-    """Kill every detached check of the run that still runs (a cancelled run leaves none behind)."""
-    return [g for d in sorted((_run_dir(root, run_id) / "validations").glob("*/")) for g in kill_attempt_groups(d)]
+def kill_detached(root: Path, run_id: str) -> int:
+    """Stop every detached check of the run that still runs and remove its checkout (its logs stay).
+    Returns how many were running."""
+    n = 0
+    for d in sorted((_run_dir(root, run_id) / "validations").glob(f"*/*{DETACHED}*")):
+        if not d.is_dir() or READ in d.name:
+            continue
+        until = time.time() + DETACHED_LAUNCH_S  # a wrapper may still be recording itself
+        while (d / "started.json").exists() and not (d / adapter_base.PGID_FILE).exists() \
+                and not (d / "exit.json").exists() and time.time() < until:
+            time.sleep(0.05)
+        if _detached_alive(d) is not None:
+            _stop_detached(d)
+            n += 1
+        _drop_tree(root, d)
+    return n
 
 
 def compute_budget(root: Path) -> float | None:
@@ -1284,6 +1391,10 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if type(entry.get("detached", False)) is not bool:
             out.append({**res, "status": "not_run", "reason": "detached must be true or false"})
             continue
+        t = entry.get("timeout_seconds", 600)
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0:
+            out.append({**res, "status": "not_run", "reason": "timeout_seconds must be a positive number"})
+            continue
         budget = compute_budget(root)
         cost = entry.get("timeout_seconds", 600) * (entry["reproduce"]["runs"] if "reproduce" in entry else 1)
         if budget is not None and cost > budget and not approved:  # before it runs (ADR-0026)
@@ -1304,6 +1415,9 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if used and (moved := _data_moved(root, used)) and rec["status"] in ("passed", "failed"):
             rec |= {"status": "failed", "reason": "data_modified", "data_modified": moved}
         out.append(rec)
+        if tm := rec.get("tree_modified"):  # a detached check changed its own checkout: never the lead's fix
+            out.append({"check": None, "candidate_sha": cand["candidate_sha"], "status": "failed",
+                        "reason": "tree_modified", **tm})
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -1814,7 +1928,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
     Resolves needs_decision."""
     if not isinstance(doc, dict) or not isinstance(doc.get("decision"), str) or not doc["decision"].strip():
         raise MaestroError("decision file needs a non-empty 'decision' string", code="invalid_decision")
-    for key in ("extra_review_rounds", "extra_real_calls", "approve_compute"):
+    for key in ("extra_review_rounds", "extra_real_calls"):
         v = doc.get(key, 0)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise MaestroError(f"{key} must be a non-negative integer", code="invalid_decision")
@@ -1836,8 +1950,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         store.record_artifact(conn, run_id, rel, digest)
         store.append_event(conn, run_id, "run_decision_recorded",
                            {"path": rel, "sha256": digest, "question": question, "extra_review_rounds": extra,
-                            "extra_real_calls": doc.get("extra_real_calls", 0), "approve_fallbacks": approve,
-                            **({"approve_compute": doc["approve_compute"]} if doc.get("approve_compute") else {})})
+                            "extra_real_calls": doc.get("extra_real_calls", 0), "approve_fallbacks": approve})
         from . import autopilot  # late: the follow-up is owed in the same transaction as the decision
         autopilot.schedule(conn, run_id, rel, "run decision recorded")
         if run["state"] == "needs_decision":

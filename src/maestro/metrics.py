@@ -230,6 +230,10 @@ def _validated(events, pv, candidate_id: str) -> bool | None:
     for e in events:
         if start < e["seq"] < end and e["type"] in ("validation_recorded", "task_ready"):
             p = json.loads(e["payload"])
+            failed = p.get("checks") if e["type"] == "validation_recorded" else p.get("missing_evidence")
+            if failed and all(c.get("status") == "passed" or c.get("reason") == "compute_budget" for c in failed) \
+                    and any(c.get("reason") == "compute_budget" for c in failed):
+                continue  # waited for compute approval (ADR-0026): the checks never ran, not a failure
             if p.get("candidate_id") == candidate_id:
                 return p["passed"] if e["type"] == "validation_recorded" else p.get("status") == "ready"
     return None

@@ -482,7 +482,7 @@ def cancel(p: Project, run_id: str) -> dict:
         out = questions.cancel_open(p.conn, run_id)
         out["outbox_cancelled"] = slack_bridge.cancel_run(p.conn, run_id)
     if killed := reviews.kill_detached(p.root, run_id):  # detached checks outlive a drive, not their run
-        out["detached_checks_killed"] = len(killed)
+        out["detached_checks_killed"] = killed
     return {"run_id": run_id, "state": "cancelled", **out}
 
 
