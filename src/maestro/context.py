@@ -58,10 +58,11 @@ def _entries(root: Path, sha: str, directory: str) -> list[dict]:
 
 
 def _commit_times(root: Path, sha: str) -> dict[str, int]:
-    """{path: committer time of the newest commit up to `sha` that touched it}. A file only a merge commit
-    changed is missing (no time: treated as oldest)."""
+    """{path: committer time of the newest first-parent commit up to `sha` that changed it}: a document that
+    came in through a merge counts from the merge."""
     out, when = {}, 0
-    for token in git(root, "log", "-z", "--format=%x01%ct", "--name-only", "--no-renames", sha, "--",
+    for token in git(root, "log", "-z", "--first-parent", "--diff-merges=first-parent", "--format=%x01%ct",
+                     "--name-only", "--no-renames", sha, "--",
                      *CONTEXT_DIRS).split("\0"):
         token = token.lstrip("\n")
         if token.startswith("\x01"):

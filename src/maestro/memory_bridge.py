@@ -49,7 +49,6 @@ from semantic_memory.git_source import read_verified
 
 from . import MaestroError
 from . import store
-from .context import CONTEXT_DIRS, git
 from .artifacts import canonical_json, migrate, pretty_json, sha256, write_once
 
 POLICY_PATH = Path("orchestration/memory-policy.yaml")
@@ -65,6 +64,7 @@ DEFAULT_POLICY = {
 }
 KINDS_L2 = ("decision", "handoff", "architectural", "knowledge", "episodic")
 KINDS_L3 = KINDS_L2 + ("strategic",)
+BUNDLED_KINDS = ("decision", "handoff")  # every one at base_sha is in the run's context bundle (ADR-0021)
 MAX_RESULTS = {"L2": 8, "L3": 20}
 RUNTIME = "maestro-runtime"
 
@@ -288,8 +288,8 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
              run_id: str, task_id: str, job_id: str, purpose: str, query: str = "",
              required_refs=(), max_tokens: int = 8000, policy: dict | None = None) -> dict:
     """Memory items for a packet. L0/L1: only `required_refs` (no ranked retrieval).
-    From L2 the context bundle already carries every decision and handoff, so those take none of the
-    ranked slots or tokens: the provider is asked for that many more, and the caps apply to the rest.
+    A ranked query without required refs leaves out decisions and handoffs (the grant is narrowed): the
+    context bundle already carries them, so they would only take the provider's slots from knowledge.
     Returned item content is read from Git at the snapshot's base_sha and hash-checked."""
     policy = policy or load_policy(root)
     lvl = ContextLevel(level)
@@ -311,24 +311,20 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
             or destination not in destinations(policy, provider.provider_id)):
         return {**out, "status": "denied", "required_missing": list(required_refs),
                 "fallback_reason": f"destination {destination!r} not allowed for this provider"}
+    kinds = None
+    if query and not required_refs:  # ponytail: a decision-kind source outside docs/decisions is not ranked
+        kinds = tuple(k for k in (KINDS_L3 if lvl.rank >= 3 else KINDS_L2) if k not in BUNDLED_KINDS)
     grant = issue_grant(snapshot["project_id"], role, level, destination, policy, job_id=job_id,
-                        actions=("retrieve",))
+                        actions=("retrieve",), kinds=kinds)
     out["retrieval_scope"] = {"level": level, "scopes": list(grant.allowed_scopes),
                               "kinds": list(grant.allowed_source_kinds),
                               "max_results": MAX_RESULTS.get(level, len(required_refs))}
-    cap, bundled = max(1, out["retrieval_scope"]["max_results"]), {}
-    if lvl.rank >= 2:
-        for rec in filter(None, git(root, "ls-tree", "-l", "-z", snapshot["base_sha"], "--",
-                                    *(f"{d}/" for d in CONTEXT_DIRS)).split("\0")):
-            head, path = rec.split("\t", 1)
-            if path.endswith(".md") and head.split()[1] == "blob":
-                bundled[path] = int(head.split()[3]) // 4 + 1  # tokens as the provider estimates them, or more
     request = RetrievalRequest(
         project_id=snapshot["project_id"], run_id=run_id, task_id=task_id,
         snapshot_id=out["snapshot_id"], purpose=purpose, query=query,
         required_refs=tuple(required_refs), scope=grant.allowed_scopes, context_level=lvl,
-        budget=Budget(max_nodes=50, max_results=cap + len(bundled),
-                      max_tokens=max_tokens + sum(bundled.values()), max_model_calls=0, max_elapsed_ms=10000),
+        budget=Budget(max_nodes=50, max_results=max(1, out["retrieval_scope"]["max_results"]),
+                      max_tokens=max_tokens, max_model_calls=0, max_elapsed_ms=10000),
         request_id=sha256(canonical_json([run_id, task_id, job_id, purpose, query, list(required_refs)]))[:16])
     try:
         result = provider.retrieve(request, grant)
@@ -341,15 +337,7 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
         out["required_missing"] = list(required_refs)
         return out
     required_ids = {r.partition("@")[0] for r in required_refs}
-    slots = tokens = 0
     for ref in result.refs:
-        if ref.locator not in bundled:
-            estimate = ref.token_estimate or 0
-            if ref.source_id not in required_ids and (slots >= cap or tokens + estimate > max_tokens):
-                out["status"] = "partial"
-                out["notes"].append(f"{ref.source_id}: dropped by the retrieval budget")
-                continue
-            slots, tokens = slots + 1, tokens + estimate
         try:
             text = read_verified(root, snapshot["base_sha"], ref.locator, ref.sha256)[1].decode("utf-8")
         except (GitSourceError, UnicodeDecodeError):

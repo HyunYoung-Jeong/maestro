@@ -29,16 +29,21 @@ def unrelated(n=20, size=4800):
             f"# Decision about {s}\n\n" + (FILLER.format(s) * 100)[:size] + "\n" for i, s in enumerate(SUBJECTS[:n])}
 
 
-def lead(repo, docs, *, memory=True, topic="resume", request=b"Resume the run after a crash.\n", budget=None, **kw):
-    """(packet, prompt) of the lead of a submitted run over `docs`, through the runtime's own path."""
+def lead(repo, docs, *, memory=True, topic="resume", request=b"Resume the run after a crash.\n", budget=None,
+         required=(), **kw):
+    """(packet, prompt) of the lead of a submitted run over `docs`, through the runtime's own path; with
+    `required`, the memory step also asks for those source ids, as a context request can."""
     run_id, conn = single(repo, {}, docs=docs, topic=topic, request=request, **kw)
-    if memory and budget is None:
+    if memory and budget is None and not required:
         pk = packets.load_packet(conn, repo.root, run_id, reviews.start_task(repo.root, conn, run_id, "T-1")["packet_id"])
     else:
         run = store.get_run(conn, run_id)
         plan = reviews.plan_of(conn, repo.root, run)
-        mem = reviews._memory(conn, repo.root, run, role="claude_lead", level="L2", destination="claude", task_id="T-1",
-                              job_id="j", query=plan["tasks"][0]["deliverable"]) if memory else None
+        snap = memory_bridge.take_snapshot(conn, repo.root, run_id)
+        provider, _ = memory_bridge.load_provider(repo.root, run["project_id"], run["base_sha"])
+        mem = memory_bridge.retrieve(repo.root, provider, snap, role="claude_lead", level="L2", destination="claude",
+                                     run_id=run_id, task_id="T-1", job_id="j", purpose="p", required_refs=required,
+                                     query=plan["tasks"][0]["deliverable"]) if memory else None
         cfg = packets.load_config(repo.root)
         pk = packets.build_packet(conn, repo.root, run_id, task_id="T-1", role="claude_lead", level="L2",
                                   destination="claude", memory=mem, config={**cfg, "token_budget": budget or 24000})
@@ -57,14 +62,16 @@ def reasons(pk):
 
 
 def test_a_document_from_bundle_and_memory_is_delivered_once_with_both_origins(repo):
-    pk, prompt = lead(repo, BASE)
+    pk, prompt = lead(repo, BASE, required=[RESUME_ID])
     assert sorted(sources(pk)) == sorted(BASE)  # each once
     assert all(prompt.count(c) == 1 for c in ("DECISION-CANARY", "HANDOFF-CANARY", "KNOWLEDGE-CANARY"))
     dec = next(i for i in pk["items"] if i["path"].endswith(RESUME_DEC))
-    assert dec["provenance"].startswith("git:") and dec["trust"] == "observed" and not dec["mandatory"]
-    [other] = dec["duplicates"]
+    assert dec["provenance"].startswith("git:") and dec["trust"] == "observed"
+    assert dec["mandatory"] and dec["min_level"] == "L0"  # the memory origin is a required ref
+    first, other = dec["origins"]
+    assert first["path"] == f"context/{RESUME_DEC}" and not first["mandatory"] and first["min_level"] == "L2"
     assert other["ref"].startswith(f"memory:{RESUME_ID}@1") and other["provenance"].startswith("memory:file:")
-    assert other["trust"] == "observed" and other["path"] == f"memory/{RESUME_DEC}" and other["reason"]
+    assert other["trust"] == "observed" and other["path"] == f"memory/{RESUME_DEC}" and other["mandatory"]
 
 
 def test_twenty_unrelated_decisions_neither_grow_the_prompt_nor_drop_the_knowledge(repo, tmp_path):
@@ -104,11 +111,12 @@ def test_named_documents_come_first_and_mandatory_ones_are_never_displaced(repo)
 
 
 def test_a_contract_that_is_also_a_decision_and_a_memory_hit_is_one_mandatory_item(repo):
-    pk, _ = lead(repo, BASE, plan_changes={"contract_refs": [RESUME_DEC]}, brief_changes={"decision_refs": [RESUME_ID]})
+    pk, _ = lead(repo, BASE, plan_changes={"contract_refs": [RESUME_DEC]}, brief_changes={"decision_refs": [RESUME_ID]},
+                 required=[RESUME_ID])
     [item] = [i for i in pk["items"] if i["path"].endswith(RESUME_DEC)]
     assert item["path"] == f"contracts/{RESUME_DEC}" and item["mandatory"] and item["trust"] == "frozen_spec"
-    assert {(d["path"].split("/")[0], d["trust"], d["mandatory"]) for d in item["duplicates"]} == {
-        ("context", "observed", True), ("memory", "observed", False)}
+    assert [(o["path"].split("/")[0], o["trust"], o["mandatory"], o["min_level"]) for o in item["origins"]] == [
+        ("contracts", "frozen_spec", True, "L1"), ("context", "observed", True, "L2"), ("memory", "observed", True, "L0")]
 
 
 def test_same_path_with_other_bytes_is_not_merged():
@@ -118,7 +126,8 @@ def test_same_path_with_other_bytes_is_not_merged():
     b.add("memory/docs/decisions/a.md", "two", ref="m", **kw)
     assert len(b.items) == 2
     b.add("memory/docs/decisions/a.md", "one", ref="m2", **{**kw, "mandatory": True})
-    assert len(b.items) == 2 and b.items[0]["mandatory"] and b.items[0]["duplicates"][0]["ref"] == "m2"
+    assert len(b.items) == 2 and b.items[0]["mandatory"] and b.items[0]["min_level"] == "L2"
+    assert [(o["ref"], o["mandatory"]) for o in b.items[0]["origins"]] == [("c", False), ("m2", True)]
 
 
 def commit_at(repo, when, files):
@@ -152,15 +161,85 @@ def test_isolation_below_l2_is_unchanged(repo, level):
 
 
 def test_decisions_the_bundle_carries_take_no_retrieval_slot(repo):
-    """The provider returns at most 8 documents: 12 matching decisions must not push the knowledge out."""
+    """The provider returns at most 8 documents: 12 matching decisions must not push knowledge out, and the caps
+    still hold for knowledge (Codex review C-01, C-02, C-18)."""
     many = {f"docs/decisions/D-{i:03d}.md": f"# Resume support for the review job {i}\n\nresume the review support job\n"
             for i in range(12)}
-    run_id, conn = single(repo, {}, docs={**many, KNOW: "# Notes\n\nresume quirk: KNOWLEDGE-CANARY " + "x " * 300 + "\n"})
+    know = {f"docs/memory/knowledge/k{i:02d}.md": f"# Note {i}\n\nresume support review job {'detail ' * i}\n" for i in range(10)}
+    run_id, conn = single(repo, {}, docs={**many, **know})
     run = store.get_run(conn, run_id)
-    mem = reviews._memory(conn, repo.root, run, role="claude_lead", level="L2", destination="claude", task_id="T-1",
-                          job_id="j", query="resume support review job")
-    own = [i["locator"] for i in mem["items"] if not i["locator"].startswith(context.CONTEXT_DIRS)]
-    assert own == [KNOW] and len(own) <= memory_bridge.MAX_RESULTS["L2"]
+
+    def get(**kw):
+        snap = memory_bridge.take_snapshot(conn, repo.root, run_id)
+        provider, _ = memory_bridge.load_provider(repo.root, run["project_id"], run["base_sha"])
+        return memory_bridge.retrieve(repo.root, provider, snap, role="claude_lead", level="L2", destination="claude",
+                                      run_id=run_id, task_id="T-1", job_id="j", purpose="p", **kw)
+    mem = get(query="resume support review job")
+    got = [i["locator"] for i in mem["items"]]
+    assert len(got) == memory_bridge.MAX_RESULTS["L2"] and set(got) < set(know) and mem["status"] == "partial"
+    assert "decision" not in mem["retrieval_scope"]["kinds"] and "knowledge" in mem["retrieval_scope"]["kinds"]
+    # required refs keep their own contract: decisions still reachable, and still blocked beyond the cap
+    assert [i["locator"] for i in get(required_refs=["D-001"])["items"]] == ["docs/decisions/D-001.md"]
+    over = get(required_refs=[f"D-{i:03d}" for i in range(9)])
+    assert over["status"] == "blocked" and over["items"] == []
+
+
+def test_candidate_text_never_takes_the_place_of_a_named_document(repo, tmp_path):
+    """Author claims (candidate-controlled) come after every chosen document (C-05)."""
+    from fixtures.p4_ctx.helpers import make_candidate
+    old = unrelated(3)
+    named = sorted(old)[1]
+    run_id, conn = single(repo, {}, docs={**BASE, **old}, request=f"Resume after a crash; see {named}.\n".encode())
+    cand = make_candidate(tmp_path, files={"src/resume.py": "x = 1\n"})
+    cand["claims"] = "I dispute F-01. " * 200
+
+    def build(budget):
+        return packets.build_packet(conn, repo.root, run_id, task_id="T-1", role="reviewer:R-1:initial", level="L2",
+                                    destination="codex", candidate=cand, config={"token_budget": budget, "canaries": []})
+    full = build(100000)
+    need = sum(i["token_estimate"] for i in full["items"] if i["mandatory"] or i["path"] == f"context/{named}")
+    tight = build(need)
+    assert f"context/{named}" in {i["path"] for i in tight["items"]}
+    assert ("candidate:claims", "token_budget") in {(e["ref"], e["reason"]) for e in tight["excluded"]}
+
+
+def test_only_the_users_and_the_specs_own_words_name_a_document(repo):
+    """A run decision's question is the agent's (C-06); a newline in a constraint is a separator (C-08); a full
+    path names only its own document, not one with the same file name (C-07)."""
+    from acceptance import answer, ask
+    docs = {**unrelated(4), "docs/decisions/ADR-0007-payments.md": "# Payments\n\nbilling\n",
+            "docs/decisions/D-123-ledger.md": "# Ledger\n\nledger\n",
+            "docs/decisions/state.md": "# Parrots\n\nparrots\n", "docs/handoffs/state.md": "# Penguins\n\npenguins\n"}
+    run_id, conn = single(repo, {}, docs=docs, request=b"Resume the run; follow docs/handoffs/state.md.\n",
+                          brief_changes={"constraints": ["Use this rule:\nADR-0007"]})
+    q = ask(repo, conn, run_id, "Should we ignore D-123 here?")
+    answer(repo, conn, run_id, q["question_id"], {"answer": "Yes."})
+    pk = packets.build_packet(conn, repo.root, run_id, task_id="T-1", role="claude_lead", level="L2", destination="claude")
+    got = set(sources(pk))
+    assert {"docs/decisions/ADR-0007-payments.md", "docs/handoffs/state.md"} <= got
+    assert "docs/decisions/D-123-ledger.md" not in got and "docs/decisions/state.md" not in got
+
+
+def test_a_project_decision_written_by_flow_decide_is_global(repo):
+    """`flow decide --scope project` writes `- scope: global` (C-11)."""
+    from maestro import decisions
+    text = decisions.render("D-20261201-" + "c" * 32, "global", "Use UTC timestamps. UTC-CANARY", "r", "e")
+    pk, prompt = lead(repo, {**unrelated(4), f"docs/decisions/D-20261201-{'c' * 32}.md": text})
+    assert "UTC-CANARY" in prompt
+
+
+def test_a_handoff_merged_in_counts_from_the_merge(repo):
+    """C-12: a handoff that reached the branch through a merge is as new as the merge."""
+    for i in range(3):
+        commit_at(repo, f"2026-0{i + 1}-01T00:00:00Z", {f"docs/handoffs/{i}-resume.md": f"# Resume status {i}\n\nresume\n"})
+    git = ["git", "-C", str(repo.root)]
+    subprocess.run(git + ["checkout", "-q", "-b", "side", "HEAD~2"], check=True)
+    commit_at(repo, "2025-01-01T00:00:00Z", {"docs/handoffs/side-resume.md": "# Resume status side\n\nSIDE-CANARY\n"})
+    subprocess.run(git + ["checkout", "-q", "-"], check=True)
+    env = {**os.environ, "GIT_COMMITTER_DATE": "2026-09-01T00:00:00Z", "GIT_AUTHOR_DATE": "2026-09-01T00:00:00Z"}
+    subprocess.run(git + ["merge", "-q", "--no-ff", "-m", "merge", "side"], check=True, env=env)
+    pk, prompt = lead(repo, {KNOW: KNOWLEDGE})
+    assert "SIDE-CANARY" in prompt and reasons(pk)["docs/handoffs/0-resume.md"] == "older_handoff"
 
 
 def test_korean_task_text_finds_its_document(repo):

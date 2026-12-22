@@ -14,8 +14,8 @@ Levels (each includes the one before):
 - L2 task: + task decisions/handoffs from the context bundle, task decision guidance, memory items.
 - L3 full: same items as L2; the memory retrieval itself is wider (see memory_bridge).
 
-One document (same repository path and bytes) is one item, whichever paths brought it; the other origins
-stay in its `duplicates`. Optional documents are chosen by `_select` (ADR-0021): named in the task's own
+One document (same repository path and bytes) is one item, whichever paths brought it; each origin stays
+in its `origins`. Optional documents are chosen by `_select` (ADR-0021): named in the task's own
 text first, then the best of the bundle and of memory in turn, never in insertion order.
 
 Mandatory items are looked up deterministically. Missing or tampered -> status "blocked" with
@@ -148,19 +148,20 @@ class _Builder:
     def add(self, path, content, *, ref, provenance, trust, reason, mandatory, min_level, source_sha=None,
             source=None):
         """`source`: repository path of a project document. The same path and bytes again are not a second
-        item: the first keeps its place and trust, becomes mandatory if either is, and lists the other."""
+        item: the first keeps its place and trust, is mandatory if any origin is, and `origins` records every
+        origin as it came (path, ref, provenance, trust, reason, mandatory, min_level)."""
         if any(has_secret(t, self.canaries) for t in (content, path, reason)):  # the lead prompt shows all three
             (self.secrets if mandatory else self.excluded).append(
                 {"path": path, "ref": ref, "reason": "secret_pattern"})
             return
         digest = sha256(content.encode("utf-8"))
         same = source and self.documents.get((source, digest))
+        origin = {"path": path, "ref": ref, "provenance": provenance, "trust": trust, "reason": reason,
+                  "mandatory": mandatory, "min_level": min_level}
         if same:
             same["mandatory"] |= mandatory
             same["min_level"] = min(same["min_level"], min_level)
-            same.setdefault("duplicates", []).append({
-                "path": path, "ref": ref, "provenance": provenance, "trust": trust, "reason": reason,
-                "mandatory": mandatory, "min_level": min_level})
+            same["origins"].append(origin)
             return
         self.items.append({
             "path": path, "ref": ref, "sha256": digest,
@@ -169,6 +170,7 @@ class _Builder:
             "destination": self.destination, "reason": reason, "mandatory": mandatory,
             "min_level": min_level, "token_estimate": tokens(content), "content": content})
         if source:
+            self.items[-1]["origins"] = [origin]
             self.documents[source, digest] = self.items[-1]
 
     def exclude(self, ref, reason, path=None):
@@ -254,7 +256,7 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
               trust="runtime_evidence", reason="validation evidence", mandatory=True, min_level="L1")
 
 
-_META = re.compile(r"^\s*(?:[-*]\s*)?(topic|run)\s*:\s*(\S.*?)\s*$", re.I | re.M)
+_META = re.compile(r"^\s*(?:[-*]\s*)?(topic|run|scope)\s*:\s*(\S.*?)\s*$", re.I | re.M)
 
 
 def _meta(content: str) -> dict[str, set[str]]:
@@ -264,12 +266,17 @@ def _meta(content: str) -> dict[str, set[str]]:
     return meta
 
 
+def _global(meta: dict) -> bool:
+    """`topic: global`, or `scope: global` as `flow decide` writes a project decision."""
+    return "global" in meta.get("topic", set()) | meta.get("scope", set())
+
+
 def off_topic(content: str, topic: str | None, run_id: str) -> str | None:
     """Why a decision/handoff does not belong in this run's packet, or None. Metadata lines near the
-    top (`topic: X`, `run: r-...`, optionally as `- topic: X`): `topic: global` always belongs; a
+    top (`topic: X`, `run: r-...`, optionally as `- topic: X`): `topic: global` (or `scope: global`) always belongs; a
     document of another run or another topic does not; one without metadata is left to `_select`."""
     meta = _meta(content)
-    if "global" in meta.get("topic", set()):
+    if _global(meta):
         return None
     if meta.get("run") and run_id.casefold() not in meta["run"]:
         return "other_run"
@@ -301,13 +308,24 @@ def _terms(text: str) -> set[str]:
 
 
 def _named(text: str, path: str) -> bool:
-    """Whether `text` names the document: its path, file name, or id (`ADR-0007` for ADR-0007-title.md). An
-    id without a digit is an ordinary word (`resume`), not a reference."""
+    """Whether `text` names the document: its path or a tail of it (`handoffs/state.md`, `state.md`), or its
+    id (`ADR-0007` for ADR-0007-title.md). A tail inside another path (`docs/handoffs/state.md` for
+    docs/decisions/state.md) is not a reference; nor is an id without a digit (`resume`, an ordinary word)."""
+    parts = path.split("/")
     stem = Path(path).stem
-    names = [path, stem + ".md"] + ([stem] if re.search(r"\d", stem) else [])
+    names = ["/".join(parts[i:]) for i in range(len(parts))] + ([stem] if re.search(r"\d", stem) else [])
     if m := re.match(r"[A-Za-z]+-\d{1,5}(?!\w)", stem):  # not D-20261206: a day, not a document
         names.append(m.group(0))
-    return any(re.search(rf"(?<!\w){re.escape(n)}(?!-?\w)", text, re.I) for n in names)
+    return any(re.search(rf"(?<![\w/.-]){re.escape(n)}(?!-?\w)", text, re.I) for n in names)
+
+
+def _strings(value) -> list[str]:
+    """Every string in a JSON value, in order (keys left out)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = list(value.values())
+    return [s for v in value for s in _strings(v)] if isinstance(value, list) else []
 
 
 def _select(bundle: list[tuple[dict, dict]], memory: list[dict], text: str, about: str):
@@ -336,16 +354,17 @@ def _select(bundle: list[tuple[dict, dict]], memory: list[dict], text: str, abou
     telling = {t for t in want if len(bundle) < 4 or shared[t] <= len(bundle) / 2}
     scored, rest = [], []
     for item, e in bundle:
-        tags = _meta(e["content"])  # off_topic already removed other topics and other runs
+        meta = _meta(e["content"])  # off_topic already removed other topics and other runs
+        tags = "topic" in meta or "run" in meta or _global(meta)
         hits, in_title = len(telling & body[item["path"]]), len(want & title[item["path"]])
-        score = (hits + 2 * in_title) / max(1, len(want)) + bool(tags)
+        score = (hits + 2 * in_title) / max(1, len(want)) + tags
         (scored if tags or in_title or hits >= max(3, len(telling) / 3) else rest).append((score, item, e))
 
     def newest(x):  # equal times (one commit): the later name, as ADR numbers and dated names sort
         return x[2].get("committed_at", 0), x[2]["path"]
 
     def is_handoff(x):  # a `topic: global` one is a standing rule, not a state report
-        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1]) and "global" not in _meta(x[2]["content"]).get("topic", ())
+        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1]) and not _global(_meta(x[2]["content"]))
 
     handoffs = sorted(filter(is_handoff, scored), key=newest, reverse=True)
     keep = [x for x in scored if not is_handoff(x)] + handoffs[:MAX_HANDOFFS]
@@ -491,7 +510,7 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
                   ref=f"brief-v{bv}.json#decisions", provenance="runtime_frozen", trust="frozen_spec",
                   reason="task decision guidance", mandatory=True, min_level="L2")
 
-    entries = {}  # repository path -> bundle entry of each decision/handoff offered to the packet
+    entries = {}  # (repository path, sha256) -> bundle entry of each decision/handoff offered to the packet
     if brief is not None:
         cref = brief["context_ref"]
         if rank < 2:
@@ -515,7 +534,7 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
                                   provenance=f"git:{bundle['base_sha']}", trust="observed",
                                   reason="decision named by the brief" if mandatory else f"project {kind[:-1]}",
                                   mandatory=mandatory, min_level="L2", source_sha=e["sha256"], source=e["path"])
-                            entries[e["path"]] = e
+                            entries[e["path"], e["sha256"]] = e
                 for missing in sorted(refs - {e["id"] for e in bundle["decisions"]}):
                     b.miss(f"{cref}#{missing}", "decision_not_in_context")
 
@@ -569,26 +588,35 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
         return {"status": "blocked", "code": "budget_exceeded", **head, "missing": [],
                 "token_estimate": mandatory_tokens, "token_budget": budget}
 
-    documents = {id(it): src for (src, _), it in b.documents.items() if not it["mandatory"]}
+    documents = {id(it): key for key, it in b.documents.items() if not it["mandatory"]}
     offered = [it for it in b.items if id(it) in documents]
-    # what the user and the frozen spec say; never the candidate, its logs, earlier reviews or other documents
-    said = "\n".join(it["content"] for it in b.items
-                     if it["mandatory"] and it["trust"] in ("user_verbatim", "user_decision", "frozen_spec"))
+    # what the user and the frozen spec say, as plain strings (no JSON escapes); of the run's decisions only the
+    # answers (the questions are an agent's words); never the candidate, its logs, reviews or other documents
+    said = []
+    for it in b.items:
+        if not it["mandatory"] or it["trust"] not in ("user_verbatim", "user_decision", "frozen_spec"):
+            continue
+        if it["path"] == DECISIONS_ITEM:
+            said += [d["answer"] for d in json.loads(it["content"])]
+        elif it["path"].endswith(".json"):
+            said += _strings(json.loads(it["content"]))
+        else:
+            said.append(it["content"])
     about = [brief["goal"], task["deliverable"], *task["owned_paths"], run["topic"] or "",
              *(a[k] for a in req["acceptance"] for k in ("given", "when", "then"))]
     ranked, left_out = _select(
         [(it, entries[documents[id(it)]]) for it in offered if documents[id(it)] in entries],
-        [it for it in offered if documents[id(it)] not in entries], said, " ".join(about))
+        [it for it in offered if documents[id(it)] not in entries], "\n".join(said), " ".join(about))
 
     def leave_out(it, why):
-        for origin in (it, *it.get("duplicates", ())):
+        for origin in it.get("origins") or (it,):
             b.exclude(origin["ref"], why, origin["path"])
 
     for it, why in left_out:
         leave_out(it, why)
     used = mandatory_tokens
     kept = [it for it in b.items if it["mandatory"]]
-    for it in [it for it in b.items if not it["mandatory"] and id(it) not in documents] + ranked:
+    for it in ranked + [it for it in b.items if not it["mandatory"] and id(it) not in documents]:  # then claims
         if used + it["token_estimate"] > budget:
             leave_out(it, "token_budget")
             continue

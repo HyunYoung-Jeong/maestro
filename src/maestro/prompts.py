@@ -17,7 +17,7 @@ def _item(packet: dict, path: str) -> str | None:
 
 def _trust(item: dict) -> str:
     """The item's trust, and that of each other origin that gives the same document another one."""
-    return "/".join(dict.fromkeys([item["trust"], *(d["trust"] for d in item.get("duplicates", ()))]))
+    return "/".join(dict.fromkeys([item["trust"], *(o["trust"] for o in item.get("origins", ()))]))
 
 
 def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
