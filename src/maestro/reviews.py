@@ -702,10 +702,10 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
                        (run_id, versions[0], jobs[0]["candidate_id"])).fetchone()
     cand = _frozen_json(conn, root, run_id, f"{row['path']}/candidate.json")
     val = _validation_of(conn, run_id, cand["candidate_id"])
-    checks = recorded_checks(val["results"]) if val else None
+    checks, damage = evidence_shown(root, conn, run_id, plan, cand["candidate_sha"], val)
     evidence = {"checks.json": checks_evidence([  # said, and it blocks completion
         {"check": None, "candidate_sha": cand["candidate_sha"], "status": "not_run",
-         "reason": "no readable validation record"}] if checks is None else checks)}
+         "reason": "no intact validation record; its values are withheld", "problems": damage}] if damage else checks)}
     tree = _checkout(root, run_id, cand)
     try:
         specs = []
@@ -910,6 +910,14 @@ def parse_metrics(data: bytes) -> tuple[dict | None, str | None]:
     return (None, why) if why else (doc, None)
 
 
+def _output_files(out_dir: Path) -> list[str]:
+    """Every regular file under `out_dir` (relative, links left out); OSError if a directory cannot be read."""
+    def fail(e):
+        raise e
+    return [p.relative_to(out_dir).as_posix() for d, _, names in os.walk(out_dir, onerror=fail)
+            for p in (Path(d) / n for n in names) if not p.is_symlink() and p.is_file()]
+
+
 def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
     """{outputs_dir, outputs: [{path, sha256, bytes}] sorted by path, metrics | metrics_problem} of a
     finished check, or {outputs_dir, outputs_problem} if the directory cannot be read completely. Only
@@ -918,27 +926,19 @@ def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
     if out_dir.is_symlink() or not out_dir.is_dir():
         return rec | {"outputs_problem": "the output directory was replaced (a link or not a directory)"}
     files, metrics_bytes = [], None
-
-    def fail(e):
-        raise e
     try:
-        for dirpath, dirnames, names in os.walk(out_dir, onerror=fail):
-            for n in names:
-                p = Path(dirpath) / n
-                if p.is_symlink() or not p.is_file():
-                    continue
-                rel = p.relative_to(out_dir).as_posix()
-                h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
-                data = bytearray()
-                with p.open("rb") as f:
-                    while chunk := f.read(1 << 20):
-                        h.update(chunk)
-                        size += len(chunk)
-                        if keep and len(data) <= MAX_METRICS_BYTES:
-                            data += chunk
-                files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
-                if keep:
-                    metrics_bytes = bytes(data)
+        for rel in _output_files(out_dir):
+            h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
+            data = bytearray()
+            with (out_dir / rel).open("rb") as f:
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+                    size += len(chunk)
+                    if keep and len(data) <= MAX_METRICS_BYTES:
+                        data += chunk
+            files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
+            if keep:
+                metrics_bytes = bytes(data)
     except OSError as e:
         return rec | {"outputs_problem": f"output files could not be read: {type(e).__name__}"}
     rec["outputs"] = sorted(files, key=lambda f: f["path"])
@@ -1155,8 +1155,9 @@ def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, lo
         fcntl.flock(lock, fcntl.LOCK_EX)
         for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
             try:
-                rec = json.loads(prev.read_text())
-                same = (rec["check"], rec.get("replicate")) == (res["check"], res.get("replicate"))
+                rec, at = json.loads(prev.read_text()), prev.parent.relative_to(_run_dir(root, run_id))
+                same = (rec["check"], rec.get("replicate")) == (res["check"], res.get("replicate")) \
+                    and rec["log"] == str(at / "check.log") and rec.get("outputs_dir") in (None, str(at / "out"))
                 if same and not _record_problems(_run_dir(root, run_id), rec, res["candidate_sha"],
                                                  {k: v for k, v in entry.items() if k != "reproduce"}):  # one replicate
                     return rec
@@ -1350,11 +1351,21 @@ def recorded_checks(results) -> list | None:
     return checks if isinstance(checks, list) and all(isinstance(c, dict) for c in checks) else None
 
 
+def _file_id(run_dir: Path, rel: str):
+    """What tells a file or directory apart whatever its spelling or hard links; the text if it is not there."""
+    try:
+        st = os.stat(run_dir / rel)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return rel
+
+
 def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, read: bool = True) -> list[dict]:
     """Why one check record is not intact evidence that the check passed for `candidate_sha` ([] if it is):
     its status, exit code and commit, the configured number of replicates (`entry`: the check's config, {} if
-    it is no longer known), every log and output it names, and its metrics and reproduction table, which are
-    worked out again from the metrics.json files. Every runtime with this state schema records all of it.
+    it is no longer known), each with files of its own; every log and output it names, with no output left out;
+    and its metrics and reproduction table, which are worked out again from the metrics.json files. Every runtime
+    with this state schema records all of it.
     `read` False: a file whose digest is not known yet counts as changed instead of being hashed here."""
     out, base = [], Path(os.path.realpath(run_dir))
 
@@ -1397,6 +1408,10 @@ def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, 
         return out
     if reps and any(rec.get(k) != reps[0].get(k) for k in REPLICATE_KEYS if k != "metrics"):
         bad("replicates_inconsistent")  # the record is its first replicate's
+    for k in ("log", "outputs_dir"):  # each replicate is a run of its own: another number on the same files is none
+        at = [_file_id(run_dir, r[k]) for r in reps or [] if isinstance(r.get(k), str)]
+        if len(set(at)) < len(at):
+            bad("replicates_not_independent", shared=k)
     measured = []
     for r in reps or [rec]:
         look(r, "log", r.get("log"), r.get("log_sha256"))
@@ -1406,6 +1421,16 @@ def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, 
                     or not all(isinstance(o, dict) and isinstance(o.get("path"), str) for o in r["outputs"]):
                 bad("output_unrecorded", r)
                 continue
+            listed = {o["path"] for o in r["outputs"]}
+            try:
+                d = Path(os.path.realpath(run_dir / r["outputs_dir"]))
+                if d != base / r["outputs_dir"] or base not in d.parents or not d.is_dir():
+                    bad("output_missing", r, path=r["outputs_dir"])
+                elif len(listed) < len(r["outputs"]) or any(  # Finder's own file is no output
+                        f not in listed and Path(f).name != ".DS_Store" for f in _output_files(d)):
+                    bad("outputs_incomplete", r)
+            except (OSError, ValueError):
+                bad("output_unreadable", r, path=r["outputs_dir"])
             for o in r["outputs"]:
                 p = look(r, "output", f"{r['outputs_dir']}/{o['path']}", o.get("sha256"), o.get("bytes"))
                 if p is not None and o["path"] == METRICS_FILE:
@@ -1435,23 +1460,46 @@ def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, 
     return out
 
 
-def evidence_problems(root: Path, conn, run_id: str, plan: dict, candidate_sha: str, val, checks_cfg=None) -> list[dict]:
-    """Why the recorded validation `val` (a row, or None) cannot stand as the execution evidence of
-    `candidate_sha` ([] if it can), from the records and files alone, never from what a reviewer wrote
-    (ADR-0027). Damage of any kind is a problem in this list, never an exception. Inside a transaction no
-    file is hashed (the write lock is held): `evaluating` hashed them just before, and a file that has other
-    metadata since then counts as changed."""
-    if val is None:
-        return [{"reason": "no_validation"}]
-    from . import integration  # late: integration imports this module
-    checks, out = recorded_checks(val["results"]), []
-    if checks is None:
+def _stored_problems(conn, run_id: str, val) -> list[dict]:
+    """Why the stored results of a validation row are not what was recorded ([] if nothing says so)."""
+    if recorded_checks(val["results"]) is None:
         return [{"reason": "record_invalid"}]
     said = conn.execute("SELECT json_extract(payload, '$.results_sha256') FROM events WHERE run_id=? AND"
                         " type='validation_recorded' AND json_extract(payload, '$.validation_id')=?",
                         (run_id, val["id"])).fetchone()  # none for a validation an older runtime recorded
-    if said and said[0] != sha256(val["results"].encode("utf-8")):
-        out.append({"reason": "record_changed"})
+    return [{"reason": "record_changed"}] if said and said[0] != sha256(val["results"].encode("utf-8")) else []
+
+
+def evidence_shown(root: Path, conn, run_id: str, plan: dict, candidate_sha: str, val, read=None) -> tuple[list, list]:
+    """(check records, []) of validation `val` for a reviewer, a specialist or a report, or ([], why not) if it
+    is damaged: its values are then shown to nobody. The reasons carry no text of the damaged record. A failed
+    validation is evidence of nothing: its stored record is checked, and that it does say something failed."""
+    try:
+        problems = [{"reason": "no_validation"}] if val is None else _stored_problems(conn, run_id, val)
+        if not problems and (val["passed"] or all(c.get("status") == "passed" for c in recorded_checks(val["results"]))):
+            problems = evidence_problems(root, conn, run_id, plan, candidate_sha, val, read=read)
+    except MaestroError as e:  # e.g. the check settings cannot be read now
+        problems = [{"reason": "not_checked", "detail": e.code}]
+    if not problems:
+        return recorded_checks(val["results"]), []
+    known = plan["integration"]["checks"]
+    keys = ("check", "reason", "replicate", "detail")
+    return [], [{k: p[k] for k in keys if k in p and (k != "check" or p[k] in known)} for p in problems]
+
+
+def evidence_problems(root: Path, conn, run_id: str, plan: dict, candidate_sha: str, val, checks_cfg=None,
+                      read=None) -> list[dict]:
+    """Why the recorded validation `val` (a row, or None) cannot stand as the execution evidence of
+    `candidate_sha` ([] if it can), from the records and files alone, never from what a reviewer wrote
+    (ADR-0027). Damage of any kind is a problem in this list, never an exception. Inside a transaction no
+    file is hashed (the write lock is held) unless `read`: `evaluating` hashed them just before, and a file that
+    has other metadata since then counts as changed."""
+    if val is None:
+        return [{"reason": "no_validation"}]
+    from . import integration  # late: integration imports this module
+    checks, out = recorded_checks(val["results"]), _stored_problems(conn, run_id, val)
+    if checks is None:
+        return out
     cfg = integration.checks_snapshot(root, plan)[0] if checks_cfg is None else checks_cfg
     if val["checks_sha256"] != sha256(canonical_json(cfg)):
         cfg = {}  # it ran under another config: judged by what the record itself says
@@ -1461,15 +1509,29 @@ def evidence_problems(root: Path, conn, run_id: str, plan: dict, candidate_sha: 
         try:
             entry = cfg.get(c.get("check"))
             out += _record_problems(_run_dir(root, run_id), c, candidate_sha, entry if isinstance(entry, dict) else {},
-                                    read=not conn.in_transaction)
+                                    read=not conn.in_transaction if read is None else read)
         except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as e:  # a shape nobody wrote
             out.append({"check": str(c.get("check")), "reason": "record_invalid", "detail": type(e).__name__})
     return out or ([] if val["passed"] else [{"reason": "not_passed"}])
 
 
 def _validation_of(conn, run_id: str, candidate_id: str):
-    return conn.execute("SELECT id, passed, checks_sha256, results FROM validations WHERE run_id=? AND candidate_id=?"
-                        " AND passed IS NOT NULL ORDER BY id DESC LIMIT 1", (run_id, candidate_id)).fetchone()
+    """The validation the candidate's newest review round started with: its later phases, the completion and the
+    reports use that one, never a newer record made under other check settings. Without a round (or if the
+    validation after it failed) the newest one. A round an older runtime started names none: the newest passed
+    one, or None if the candidate passed under more than one setting (nobody can say which one it was)."""
+    rows = conn.execute("SELECT id, passed, checks_sha256, results FROM validations WHERE run_id=? AND candidate_id=?"
+                        " AND passed IS NOT NULL ORDER BY id DESC", (run_id, candidate_id)).fetchall()
+    ev = conn.execute("SELECT type, json_extract(payload, '$.validation_id') FROM events WHERE run_id=? AND type IN"
+                      " ('validation_passed','validation_failed') AND json_extract(payload, '$.candidate_id')=?"
+                      " ORDER BY seq DESC LIMIT 1", (run_id, candidate_id)).fetchone()
+    if ev and ev[1] is not None:
+        return next((r for r in rows if r["id"] == ev[1]), None)
+    if ev and ev[0] == "validation_passed":
+        rows = [r for r in rows if r["passed"]] or rows
+        if len({r["checks_sha256"] for r in rows}) > 1:
+            return None
+    return rows[0] if rows else None
 
 
 @contextmanager
@@ -1749,7 +1811,8 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
                             "results_sha256": sha256(results.encode("utf-8")),  # events are append-only
                             "checks": [{k: c.get(k) for k in ("check", "status", "exit_code", "reason")}
                                        for c in checks]})
-    base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
+    base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks,
+            "validation_id": prev["id"] if prev else claim}  # the round's one validation from here on (_validation_of)
     if not passed:
         return _validation_failed(root, conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
                                   record=record)
@@ -1789,7 +1852,7 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
         inserted = _insert_jobs(conn, root, run_id, plan, versions, cand["candidate_id"], rounds_used + 1, specs)
         jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
-                               {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
+                               {**{k: base[k] for k in ("candidate_id", "candidate_sha", "validation_id")},
                                 "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs],
                                 "isolation": inserted,
                                 "isolation_level": isolation_label(conn, root, run_id, versions[0])})
@@ -1996,6 +2059,8 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     val = _validation_of(conn, run_id, latest["candidate_id"])
     stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" \
         else _lead_problems(root, run, plan, latest, val)
+    if plan["mode"] == "parallel" and val and val["checks_sha256"] != (ck := integration.checks_sha(root, plan)):
+        stale.append({"reason": "checks_changed", "validated_under": val["checks_sha256"], "current": ck})
     ruling = finding_ruling(conn, run_id) if decided else None  # a person's answer to a needs_user park
     if ruling == "dismiss":
         statuses = [x for x in statuses if x != "needs_user"]
@@ -2046,7 +2111,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
                                     "round": round_, "findings": fixed})
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
-                                    "candidate_sha": latest["candidate_sha"]})
+                                    "candidate_sha": latest["candidate_sha"], "validation_id": val["id"]})
 
 
 EVIDENCE = "evidence_incomplete"  # the park of a run whose execution evidence is missing or damaged (ADR-0027)
@@ -2466,7 +2531,7 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
         return None
     row = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed=0"
                        " ORDER BY id DESC LIMIT 1", (run["run_id"], latest["candidate_id"])).fetchone()
-    failed = [c for c in json.loads(row[0]) if c.get("status") == "failed" and c.get("check")] if row else []
+    failed = [c for c in recorded_checks(row and row[0]) or [] if c.get("status") == "failed" and c.get("check")]
     if not failed:
         return None
     rd = _run_dir(root, run["run_id"])

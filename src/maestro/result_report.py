@@ -99,18 +99,24 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
         L.append("")
 
     # --- acceptance criteria -----------------------------------------------------------------------
-    final_val = None
-    if final is not None:
-        final_val = conn.execute("SELECT * FROM validations WHERE run_id=? AND candidate_id=? AND passed=1"
-                                 " ORDER BY id DESC LIMIT 1", (run_id, final["candidate_id"])).fetchone()
-    checks = (reviews.recorded_checks(final_val["results"]) or []) if final_val else []
-    evidence = "; ".join(f"validation #{final_val['id']} {c.get('check')}: {c.get('status')}"
+    final_val, checks, damage = None, [], []
+    if final is not None and plan is not None:  # the one its last review round used
+        final_val = reviews._validation_of(conn, run_id, final["candidate_id"])
+        if final_val and not final_val["passed"]:
+            final_val = None
+        if final_val:  # read: this is a read transaction, no writer waits while a file is hashed
+            checks, damage = reviews.evidence_shown(root, conn, run_id, plan, final["candidate_sha"], final_val,
+                                                    read=True)
+    why = ", ".join(sorted({p["reason"] for p in damage}))
+    evidence = f"validation #{final_val['id']}: damaged or unchecked record ({why}); its results are not shown" \
+        if damage else \
+        "; ".join(f"validation #{final_val['id']} {c.get('check')}: {c.get('status')}"
                          f" (exit {_v(c.get('exit_code'))}, candidate `{_short(c.get('candidate_sha'))}`,"
                          f" log sha256 `{_short(c.get('log_sha256'))}`)"
                          + (f", metrics {json.dumps(c['metrics'], sort_keys=True)}" if "metrics" in c else "")
                          + (f", {len(c['outputs'])} output files" if isinstance(c.get("outputs"), list) else "")
                          for c in checks) if final_val \
-        else "no passed validation of the final candidate"
+        else "no passed validation of the final candidate's review is on record"
     tasks_of: dict[str, list[str]] = {}
     for t in (plan or {}).get("tasks", []):
         for ac in t["criteria"]:
@@ -128,12 +134,16 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
         rows) + [""]
 
     # --- validations and reviews ------------------------------------------------------------------
+    # ponytail: only the final candidate's evidence is hashed again; of the others the stored record is checked
+    history = [(v, damage if final_val and v["id"] == final_val["id"] else reviews._stored_problems(conn, run_id, v))
+               for v in conn.execute("SELECT * FROM validations WHERE run_id=? ORDER BY id", (run_id,)).fetchall()]
     L += ["## Validation history", ""] + _table(
         ["#", "Candidate SHA", "Passed", "Checks"],
-        [[v["id"], _short(cand_sha.get(v["candidate_id"])), {1: "yes", 0: "no"}.get(v["passed"], "in progress"),
-          ", ".join(f"{c.get('check')}={c.get('status')}" for c in reviews.recorded_checks(v["results"]) or [])
-          if reviews.recorded_checks(v["results"]) is not None else "unreadable record"]
-         for v in conn.execute("SELECT * FROM validations WHERE run_id=? ORDER BY id", (run_id,))]) + [""]
+        [[v["id"], _short(cand_sha.get(v["candidate_id"])),
+          "damaged record" if bad else {1: "yes", 0: "no"}.get(v["passed"], "in progress"),
+          "not shown" if bad else ", ".join(f"{c.get('check')}={c.get('status')}"
+                                            for c in reviews.recorded_checks(v["results"]))]
+         for v, bad in history]) + [""]
     L += ["## Review history", ""] + _table(
         ["Job", "Plan", "Round", "Scope", "Slot/phase", "Reviewer (role)", "Candidate SHA", "State", "Findings"],
         [[j["job_id"], j["plan_version"], j["round"], j["scope_id"], f"{j['review_slot_id']}/{j['phase']}",

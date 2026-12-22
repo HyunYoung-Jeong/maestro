@@ -673,12 +673,13 @@ def _resolve(root: Path, conn, run, ref: str) -> tuple[str, str]:
         cand = reviews.latest_candidate(conn, run["run_id"], run["plan_version"], rest)
         if cand is None:
             raise MaestroError(f"input {ref}: task {rest} has no candidate", code="artifact_missing", ref=ref)
-        val = conn.execute("SELECT passed, results, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=?"
-                           " AND passed IS NOT NULL ORDER BY id DESC LIMIT 1",
-                           (run["run_id"], cand["candidate_id"])).fetchone()
+        val = reviews._validation_of(conn, run["run_id"], cand["candidate_id"])  # of its review round, if there is one
+        checks, damage = reviews.evidence_shown(root, conn, run["run_id"], reviews.plan_of(conn, root, run),
+                                                cand["candidate_sha"], val)
         data = pretty_json({"task_id": rest, "candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"],
-                            "validation": val and {"passed": bool(val["passed"]), "checks_sha256": val["checks_sha256"],
-                                                   "results": json.loads(val["results"])}})
+                            "validation": val and {"passed": None if damage else bool(val["passed"]),
+                                                   "checks_sha256": val["checks_sha256"], "results": checks,
+                                                   **({"damaged": damage} if damage else {})}})
         name = f"inputs/task/{rest}/evidence.json"
     elif kind == "task":
         tid, _, path = rest.partition(":")
