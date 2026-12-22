@@ -148,6 +148,31 @@ def supersede_old(conn, run_id: str, brief_version: int, plan_version: int) -> i
                         (store.now(), run_id, brief_version, plan_version)).rowcount
 
 
+# parks whose checkpoint needs what only its own answer carries (a ruling, an approval, who fixes)
+ANSWER_ONLY = ("needs_user", "compute_budget_exceeded", "integration_checks_failed")
+
+
+def supersede_checkpoint(conn, run_id: str, question: str | None = None) -> list[str]:
+    """Inside the tx of a run decision (`flow decide --file`) that resolves a park: the checkpoint question
+    asked for that park has its answer now, so it stops blocking and a later answer to it is stale. Not for
+    a park in ANSWER_ONLY, and with `question`, only if that is the park's own open question."""
+    park = conn.execute("SELECT seq, payload FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq"
+                        " DESC LIMIT 1", (run_id,)).fetchone()
+    if park is None or json.loads(park["payload"]).get("reason") in ANSWER_ONLY:
+        return []
+    ids = [r[0] for r in conn.execute("SELECT question_id FROM questions WHERE run_id=? AND park_seq=? AND state IN"
+                                      " ('open','held') ORDER BY n", (run_id, park["seq"]))]
+    if question is not None and question not in ids:
+        return []
+    park = park["seq"]
+    if ids:
+        conn.execute(f"UPDATE questions SET state='superseded', updated_at=? WHERE run_id=? AND question_id IN"
+                     f" ({','.join('?' * len(ids))})", (store.now(), run_id, *ids))
+        store.append_event(conn, run_id, "checkpoint_superseded", {"questions": ids, "park_seq": park,
+                                                                   "by": "run_decision"})
+    return ids
+
+
 # --- options ----------------------------------------------------------------------------------------
 
 def _norm(s: str) -> str:
