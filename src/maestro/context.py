@@ -14,23 +14,27 @@ from .artifacts import sha256
 
 CONTEXT_DIRS = ("docs/decisions", "docs/handoffs")
 MAX_EXTRA_DIRS = 8
-_DIR = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
+MEMORY_DIRS = ("docs/memory",)  # memory-managed: reached only through retrieval and its grants
+_DIR = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
 
 def extra_dirs(cfg: dict) -> list[str]:
     """`[context] extra_dirs` (ADR-0023): more repository directories whose `.md` files join the bundle as
     project documents, e.g. ["docs/experiments"]. Relative, no `.`/`..` part, not inside or around the
     fixed directories."""
-    v = (cfg.get("context") or {}).get("extra_dirs", [])
+    table = cfg.get("context", {})
+    if not isinstance(table, dict) or set(table) - {"extra_dirs"}:
+        raise MaestroError("[context] must be a table with only extra_dirs", code="invalid_config")
+    v = table.get("extra_dirs", [])
     if not isinstance(v, list) or len(v) > MAX_EXTRA_DIRS or not all(isinstance(d, str) for d in v):
         raise MaestroError(f"[context] extra_dirs must be a list of at most {MAX_EXTRA_DIRS} directory paths",
                            code="invalid_config")
     out = []
     for d in v:
         d = d.rstrip("/")
-        if not _DIR.match(d) or any(part in (".", "..") for part in d.split("/")):
+        if not _DIR.fullmatch(d) or any(part in (".", "..") for part in d.split("/")):
             raise MaestroError(f"[context] extra_dirs: {d!r} is not a plain relative directory", code="invalid_config")
-        if any(d == f or d.startswith(f + "/") or f.startswith(d + "/") for f in (*CONTEXT_DIRS, *out)):
+        if any(d == f or d.startswith(f + "/") or f.startswith(d + "/") for f in (*CONTEXT_DIRS, *MEMORY_DIRS, *out)):
             raise MaestroError(f"[context] extra_dirs: {d!r} overlaps another context directory", code="invalid_config")
         out.append(d)
     return out
@@ -62,13 +66,15 @@ def resolve_base(root: Path, ref: str = "HEAD") -> str:
     return proc.stdout.strip()
 
 
-def _entries(root: Path, sha: str, directory: str) -> list[dict]:
-    out = git(root, "ls-tree", "-z", sha, "--", f"{directory}/")
+def _entries(root: Path, sha: str, directory: str, extra: bool = False) -> list[dict]:
+    """The `.md` blobs directly in `directory` at `sha`; for an `extra` directory, also in its subfolders,
+    and only regular files (a committed link is not a document)."""
+    out = git(root, "ls-tree", *(["-r"] if extra else []), "-z", sha, "--", f"{directory}/")
     items = []
     for rec in filter(None, out.split("\0")):
         meta, path = rec.split("\t", 1)
-        _mode, kind, oid = meta.split()
-        if kind != "blob" or not path.endswith(".md"):
+        mode, kind, oid = meta.split()
+        if kind != "blob" or not path.endswith(".md") or (extra and mode not in ("100644", "100755")):
             continue
         data = git(root, "cat-file", "blob", oid, text=False)
         try:
@@ -99,7 +105,8 @@ def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: s
     # of them the task needs. Without `extra` there is no "documents" key: the bundle is as before.
     times = _commit_times(root, base_sha, (*CONTEXT_DIRS, *extra))
     decisions, handoffs, *documents = ([{**e, "committed_at": times.get(e["path"], 0)}
-                                        for e in _entries(root, base_sha, d)] for d in (*CONTEXT_DIRS, *extra))
+                                        for e in _entries(root, base_sha, d, d in extra)]
+                                       for d in (*CONTEXT_DIRS, *extra))
     return {
         "schema_version": 1,
         "run_id": run_id,

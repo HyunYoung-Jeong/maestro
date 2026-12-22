@@ -364,7 +364,7 @@ def _select(bundle: list[tuple[dict, dict]], memory: list[dict], text: str, abou
         return x[2].get("committed_at", 0), x[2]["path"]
 
     def is_handoff(x):  # a `topic: global` one is a standing rule, not a state report
-        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1]) and not _global(_meta(x[2]["content"]))
+        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1] + "/") and not _global(_meta(x[2]["content"]))
 
     handoffs = sorted(filter(is_handoff, scored), key=newest, reverse=True)
     keep = [x for x in scored if not is_handoff(x)] + handoffs[:MAX_HANDOFFS]

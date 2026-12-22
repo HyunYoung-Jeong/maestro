@@ -49,6 +49,7 @@ def project(tmp_path, monkeypatch, capsys):
     (root / "scenario.json").write_text(json.dumps({"claude_lead": {"write": {
         "experiments/e_001.py": EXPERIMENT, "docs/experiments/E-001-sample-mean.md": LEDGER}}}))
     monkeypatch.setenv("MAESTRO_FAKE_SCENARIO", str(root / "scenario.json"))
+    monkeypatch.setenv("MAESTRO_ADAPTERS", "fake")  # never a real call, whatever the environment says
     # the check runs `python3 experiments/run.py`: make python3 this interpreter
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -120,3 +121,60 @@ def test_research_profile_runs_an_analysis_task_to_done(project, tmp_path):
     bundle = json.loads((root / ".maestro" / "runs" / nxt / "context-v1.json").read_text())
     assert {d["path"] for d in bundle["documents"]} == {"docs/experiments/README.md",
                                                        "docs/experiments/E-001-sample-mean.md"}
+
+
+# --- Codex review of the profile (T1): run.py and apply.py ---------------------------------------------------
+
+def _copy(tmp_path):
+    root = tmp_path / "p"
+    shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns(".git", ".maestro", "__pycache__"))
+    return root
+
+
+def _run_py(root, tmp_path, experiments):
+    exp = root / "profiles" / "research" / "files" / "experiments"
+    for name, text in experiments.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    for f in ("run.py", "maestro_env.py"):
+        (root / "experiments").mkdir(exist_ok=True)
+        shutil.copy(exp / f, root / "experiments" / f)
+    out = tmp_path / "out"
+    out.mkdir()
+    p = subprocess.run([sys.executable, "-I", "experiments/run.py"], cwd=root, capture_output=True, text=True,
+                       env={"MAESTRO_OUTPUT_DIR": str(out), "PATH": "/usr/bin:/bin"})
+    return p, (json.loads((out / "metrics.json").read_text()) if (out / "metrics.json").exists() else None)
+
+
+def test_run_py_uses_this_checkouts_src_and_registers_modules(tmp_path):
+    root = _copy(tmp_path)
+    p, m = _run_py(root, tmp_path, {
+        "src/analysis/helper.py": "def twice(x):\n    return 2 * x\n",
+        "experiments/e_dc.py": "from __future__ import annotations\nfrom dataclasses import dataclass\n"
+                               "from analysis.helper import twice\n\n@dataclass\nclass P:\n    x: int\n\n"
+                               "def run(out_dir):\n    return {'y': twice(P(3).x)}\n"})
+    assert p.returncode == 0, p.stderr
+    assert m["e_dc__y"] == 6
+
+
+def test_run_py_fails_on_nan_and_on_colliding_names(tmp_path):
+    root = _copy(tmp_path)
+    p, m = _run_py(root, tmp_path, {"experiments/e_x.py": "def run(o):\n    return {'v': float('nan')}\n"})
+    assert p.returncode != 0 and m is None and "NaN" in p.stderr
+    root = _copy(tmp_path / "b")
+    p, m = _run_py(root, tmp_path / "b", {"experiments/e_fit.py": "def run(o):\n    return {'cv__loss': 1}\n",
+                                         "experiments/e_fit__cv.py": "def run(o):\n    return {'loss': 2}\n"})
+    assert p.returncode != 0 and "reported twice" in p.stderr
+
+
+@pytest.mark.parametrize("damage", ["experiments_is_a_file", "no_agents"])
+def test_apply_checks_everything_before_writing(tmp_path, damage):
+    root = _copy(tmp_path)
+    if damage == "experiments_is_a_file":
+        (root / "experiments").write_text("not a dir")
+    else:
+        (root / "AGENTS.md").unlink()
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    p = subprocess.run([sys.executable, "profiles/research/apply.py"], cwd=root, capture_output=True, text=True)
+    assert p.returncode != 0
+    assert {q: q.read_bytes() for q in root.rglob("*") if q.is_file()} == before   # nothing written

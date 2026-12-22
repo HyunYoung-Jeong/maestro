@@ -564,8 +564,10 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
     job_id = j["job_id"]
     cfg, name = spec["role_cfg"], spec["adapter"]
     initial = j["phase"] == "initial"
-    focus = review_routing.focus(_frozen_json(conn, root, run_id, f"review-policy-v{j['plan_version']}.json"),
-                                 j["scope_id"])
+    canaries = packets.load_config(root)["canaries"]  # screened at submit; again with today's canaries
+    focus = [f for f in review_routing.focus(_frozen_json(conn, root, run_id, f"review-policy-v{j['plan_version']}"
+                                                          ".json"), j["scope_id"])
+             if not packets.has_secret(f, canaries)]
     prompt = prompts.reviewer(pk, focus) if initial else prompts.phase_reviewer(pk, j["phase"], focus)
     schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
