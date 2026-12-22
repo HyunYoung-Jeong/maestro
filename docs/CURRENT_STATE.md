@@ -33,9 +33,15 @@ _Derived summary. Last updated 2026-12-23._
 | Release 0.6.0 | **released** (pre-release): tag `v0.6.0` = f52a8df (merged, PR #14); `maestro-template` v0.6.0 (merged, PR #3) pins it and ships `profiles/research/`; a fresh copy installs the pin from GitHub (real). R1–R5 also ran for real once (private data, reproduce, detached, budget) |
 | Release 0.6.1 | **released** (pre-release): tag `v0.6.1` = ccf2c4e, the `flow decide --file` fix; `maestro-template` v0.6.1 pins it; a fresh copy installs the pin from GitHub (real) |
 | `flow decide --file` and checkpoint questions (ADR-0018 amendment) | **done (fake + real CLI)**, released in 0.6.1: the file supersedes the park's checkpoint question (except parks that need their own answer) |
-| Review roles and missing evidence (ADR-0027) | **done (fake)**, on branch `fix/review-evidence-roles`, not released: prompts by level, `kind` on candidate findings (schemas v2), runtime evidence check before completion, park `evidence_incomplete`. Real reviewers with the new prompts and schemas: **unverified** (needs approval). The findings of two independent Codex reviews (6, then 8 on the fixes) are fixed (ADR-0027/0028 amendments); the last fixes are not reviewed |
+| Review roles and missing evidence (ADR-0027) | **done (fake)**, on branch `fix/review-evidence-roles`, not released: prompts by level, `kind` on candidate findings (schemas v2), runtime evidence check before completion, park `evidence_incomplete`. Real reviewers with the new prompts and schemas: **unverified** (needs approval). The findings of three independent reviews (6, 8 and 6: F-07 to F-12) are fixed (ADR-0027/0028 amendments); the last fixes are not reviewed |
 | Live status pane (ADR-0028) | **done (fake models, real tmux)**, same branch, not released: `status RUN --watch`; `start --run` uses it |
 
 **Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; everything through P9 pushed; `maestro-template` on GitHub).
+
+**Known issues** (found with F-07 to F-12, not fixed; none completes a run wrongly, loses data or goes beyond an approval or budget cap):
+- Outside a recovery, `flow drive` of a run whose first candidate a person made by hand still makes the first lead call of that task (as it always did). Use `flow review` for such a run, or let the lead work from the commit.
+- Mode C: a damaged `ready_records` row (not a validation) stops `flow ready`/`drive` with an exception instead of running the check again.
+- State text that is not valid UTF-8 stops every command that reads it with an SQLite error.
+- The validation history in `result.md` checks only the stored record of validations other than the final candidate's; their files are not hashed again.
 
 **Still unverified:** native sub-agents inside a lead CLI (only runtime-managed workers are observed; real worker delegation not yet run), interactive runs in `parallel` mode on real apps, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, network denial as a sandbox property, Slack disconnect/redelivery (the Slack round trip itself is real, ADR-0011).
