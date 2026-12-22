@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A decision file answers the park's checkpoint question (ADR-0018 amendment):** `flow decide RUN --file` that resolves a park now supersedes the checkpoint question asked for it, so the next drive goes on instead of stopping at `waiting_for_question`; in `parallel` mode it retries a check that could not run. Parks that need their own answer (a ruling, a compute approval, who fixes an integration) keep their question.
+
 ## 0.6.0 — 2026-12-22
 
 Data analyses and numerical experiments as runs, without a fork. Every new setting is optional; without them a project behaves as on 0.5.0, and the state schema is unchanged (still 4).
