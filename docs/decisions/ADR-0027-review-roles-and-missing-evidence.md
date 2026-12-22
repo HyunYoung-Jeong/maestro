@@ -36,3 +36,13 @@ In a real research run every registered check passed, twice reproduced. The blin
 6. **A detached check's stored record is reused only for the same check and replicate,** besides being intact.
 
 Limits: a changed worktree must be restored (or the run cancelled or replanned); there is no option to recover with the new commit. The digests are kept per process, so every `flow respond` or `flow decide` reads the outputs once.
+
+## Amendment 2 (2026-12-23, after a third code review)
+1. **A recovery calls no lead.** While an approved recovery holds, no task owes a lead call, also when a person made and committed the candidate (no `lead_committed` event). Once its round started, or a check ran and failed, the usual rules apply.
+2. **Every task is compared again in the transaction that records a mode C `ready` result.** If any worktree moved during the check, the run parks and the result is not recorded; otherwise a failure there would have ended the recovery and let the other task's commit in.
+3. **A finding a person dismissed stays dismissed** in every later evaluation of the run, not only in the one that follows the answer.
+4. **One validation per review round.** `validation_passed` names the `validation_id` whose results the reviewers got (a new or a reused one). The later phases of the round, the completion, specialist inputs and `result.md` use that row, never a newer one made under other check settings; `completion_verified` names it too. In mode C its settings are compared with the current ones as well. A round an older runtime started names none: the newest passed validation counts if the candidate passed under one setting only, else there is none (`no_validation`), and the run parks for a recovery.
+5. **Replicates have files of their own, and output lists are complete.** Two replicates whose `log` or `outputs_dir` is the same file or directory are one run (`replicates_not_independent`). A regular file in the output directory that the record does not list, or one listed twice, is `outputs_incomplete` (macOS's `.DS_Store` is ignored). A detached check's stored record counts only for the files in its own directory. All of it applies to records of older runtimes: they have these fields.
+6. **Damaged results are shown to nobody** (`reviews.evidence_shown`). A reveal or reconciliation packet, a specialist's `evidence.json` and `result.md` say that the record is damaged and why (reason codes only), without any value from it. A specialist sees `passed: null` with a `damaged` list; the format of an intact record is unchanged. A failed validation is no evidence, so only its stored record is checked.
+
+No schema change: the new facts are fields of append-only events, and older events without them are read as said above.
