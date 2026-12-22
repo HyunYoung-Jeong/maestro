@@ -10,6 +10,7 @@ Config (`orchestration/config.toml`):
                    timeout_seconds = 600
                    outputs = true          # optional (ADR-0022): MAESTRO_OUTPUT_DIR outside the tree;
                                            # its files are hashed, its metrics.json recorded
+                   reproduce = {runs = 2, tolerance = {rmse = 1e-6}}   # optional (ADR-0024)
     [adapters]     mode = "fake" | "real"     # env MAESTRO_ADAPTERS overrides; default "real".
                                               # Read once, at the run's first submit, and pinned in
                                               # its routing snapshot (run_mode); never re-read mid-run.
@@ -930,6 +931,109 @@ def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
     return rec | ({"metrics_problem": why} if why else {"metrics": doc})
 
 
+MAX_REPLICATES = 20
+
+
+def reproduce_problem(rep, entry: dict) -> str | None:
+    """`reproduce = {runs = N, tolerance = {metric = abs tolerance}}` (ADR-0024): 2 <= N <= 20, tolerances
+    finite and >= 0 under metric names; needs `outputs = true` (the metrics come from metrics.json)."""
+    if not isinstance(rep, dict) or not set(rep) <= {"runs", "tolerance"} or "runs" not in rep:
+        return "reproduce must be a table with runs (and optional tolerance)"
+    if type(rep["runs"]) is not int or not 2 <= rep["runs"] <= MAX_REPLICATES:
+        return f"reproduce.runs must be an integer from 2 to {MAX_REPLICATES}"
+    tol = rep.get("tolerance", {})
+    if not isinstance(tol, dict) or not all(
+            isinstance(k, str) and METRIC_NAME.fullmatch(k) and type(v) in (int, float) and math.isfinite(v) and v >= 0
+            for k, v in tol.items()):
+        return "reproduce.tolerance must map metric names to finite numbers >= 0"
+    if entry.get("outputs") is not True:
+        return "reproduce needs outputs = true"
+    return None
+
+
+def _number(v) -> bool:
+    return type(v) in (int, float)
+
+
+def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
+    """One row per metric any replicate reported: its values in replicate order (None: missing), the
+    spread of numbers, the tolerance and whether it holds. A metric without a tolerance is recorded only
+    (ok None); with one, every replicate must report it, numbers within it, strings equal."""
+    names = sorted({k for r in recs for k in r.get("metrics", {})} | set(tolerance))
+    rows = []
+    for n in names:
+        values = [r.get("metrics", {}).get(n) for r in recs]
+        nums = all(_number(v) for v in values)
+        row = {"metric": n, "values": values, "spread": (max(values) - min(values)) if nums else None,
+               "tolerance": tolerance.get(n), "ok": None}
+        if n in tolerance:
+            row["ok"] = row["spread"] <= tolerance[n] if nums else \
+                (None not in values and len({json.dumps(v) for v in values}) == 1)
+        rows.append(row)
+    return rows
+
+
+def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: Path, log_dir: Path,
+              replicate: int | None = None) -> dict:
+    """One execution of a check command: its record (status, log, outputs and metrics)."""
+    tag = f"{res['check']}-{uuid.uuid4().hex[:8]}"
+    log = log_dir / f"{tag}.log"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if replicate is not None:  # the command decides what it means (a seed, nothing)
+        env["MAESTRO_REPLICATE"] = str(replicate)
+        res = {**res, "replicate": replicate}
+    out_dir = None
+    if entry.get("outputs"):  # outside the checkout: the tree stays unchanged (ADR-0022)
+        out_dir = log_dir / f"{tag}-out"
+        out_dir.mkdir(parents=True)
+        env["MAESTRO_OUTPUT_DIR"] = str(out_dir)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=entry.get("timeout_seconds", 600), env=env)
+    except FileNotFoundError:
+        return {**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"}
+    except subprocess.TimeoutExpired:
+        return {**res, "status": "failed", "reason": "timeout", "exit_code": None}
+    data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
+    log.write_bytes(data)
+    rec = {**res, "status": "passed" if proc.returncode == 0 else "failed",
+           "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
+           "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
+    if out_dir is not None:
+        rec |= collect_outputs(out_dir, _run_dir(root, run_id))
+        if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
+            rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
+                    else "invalid_metrics"}
+    return rec
+
+
+REPLICATE_KEYS = ("replicate", "status", "reason", "exit_code", "duration_s", "log", "log_sha256", "outputs_dir",
+                  "outputs", "outputs_problem", "metrics", "metrics_problem")
+
+
+def _reproduced(root, run_id, res, cmd, entry, tree, log_dir) -> dict:
+    """Run the command `runs` times (MAESTRO_REPLICATE=1..N). The record is the first failed replicate's, or
+    the first one's, with every replicate and the reproduction table; a metric outside its tolerance fails
+    the check with reason not_reproducible (ADR-0024)."""
+    rep = entry["reproduce"]
+    recs = []
+    for k in range(1, rep["runs"] + 1):
+        recs.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir, replicate=k))
+        if recs[-1]["status"] != "passed":  # a replicate that failed or could not run ends the series
+            break
+    bad = next((r for r in recs if r["status"] != "passed"), None)
+    rec = {**(bad or recs[0]), "replicates": [{k: r[k] for k in REPLICATE_KEYS if k in r} for r in recs]}
+    if bad:
+        return rec
+    rec["reproduction"] = rows = reproduction(recs, rep.get("tolerance", {}))
+    if off := [r for r in rows if r["ok"] is False]:
+        rec |= {"status": "failed", "reason": "not_reproducible", "reproduce_problem": "; ".join(
+            f"{r['metric']} " + (f"spread {r['spread']:.6g} > tolerance {r['tolerance']:.6g}" if r["spread"] is not None
+                                 else "missing or different across replicates") for r in off[:10])}
+    return rec
+
+
 def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None) -> list[dict]:
     """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged.
     `checks_cfg` is a snapshot of `[checks]` (whose hash the caller records); default: read now."""
@@ -952,35 +1056,13 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if type(entry.get("outputs", False)) is not bool:
             out.append({**res, "status": "not_run", "reason": "outputs must be true or false"})
             continue
-        tag = f"{cid}-{uuid.uuid4().hex[:8]}"
-        log = log_dir / f"{tag}.log"
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        out_dir = None
-        if entry.get("outputs"):  # outside the checkout: the tree stays unchanged (ADR-0022)
-            out_dir = log_dir / f"{tag}-out"
-            out_dir.mkdir(parents=True)
-            env["MAESTRO_OUTPUT_DIR"] = str(out_dir)
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=entry.get("timeout_seconds", 600), env=env)
-        except FileNotFoundError:
-            out.append({**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"})
+        if "reproduce" in entry:
+            if why := reproduce_problem(entry["reproduce"], entry):
+                out.append({**res, "status": "not_run", "reason": why})
+                continue
+            out.append(_reproduced(root, run_id, res, cmd, entry, tree, log_dir))
             continue
-        except subprocess.TimeoutExpired:
-            out.append({**res, "status": "failed", "reason": "timeout", "exit_code": None})
-            continue
-        data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
-        log.write_bytes(data)
-        rec = {**res, "status": "passed" if proc.returncode == 0 else "failed",
-               "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
-               "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
-        if out_dir is not None:
-            rec |= collect_outputs(out_dir, _run_dir(root, run_id))
-            if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
-                rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
-                        else "invalid_metrics"}
-        out.append(rec)
+        out.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir))
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -1743,7 +1825,7 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
             else text[-1500:]
 
     def problem(c):  # its text comes from the check's own files: screened like a log
-        why = c.get("outputs_problem") or c.get("metrics_problem")
+        why = c.get("outputs_problem") or c.get("metrics_problem") or c.get("reproduce_problem")
         return why and ("(withheld: it matches a secret pattern or canary)" if packets.has_secret(why, canaries)
                         else why)
     return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",
