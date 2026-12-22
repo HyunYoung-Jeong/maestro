@@ -233,11 +233,13 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
         missing = [{k: c.get(k) for k in ("check", "status", "reason")} for c in checks if c["status"] != "passed"]
         status = "not_ready" if missing else "ready"
         with store.tx(conn):
+            # a commit of any task during the checks: this result would end the recovery and let that commit in
+            held = reviews.hold_recovery(root, conn, run_id)
             # ponytail: concurrent first calls both run the checks; only the first record is kept
-            ins = conn.execute("INSERT OR IGNORE INTO ready_records VALUES (?,?,?,?,?,?,?,?,?)",
-                               (run_id, pv, task_id, cand["candidate_id"], ck, cand["candidate_sha"], status,
-                                json.dumps({"checks": checks, "missing_evidence": missing}), store.now()))
-            if ins.rowcount:
+            if not held and conn.execute(
+                    "INSERT OR IGNORE INTO ready_records VALUES (?,?,?,?,?,?,?,?,?)",
+                    (run_id, pv, task_id, cand["candidate_id"], ck, cand["candidate_sha"], status,
+                     json.dumps({"checks": checks, "missing_evidence": missing}), store.now())).rowcount:
                 reused = False
                 conn.execute("INSERT INTO validations (run_id, candidate_id, passed, results, created_at,"
                              " checks_sha256) VALUES (?,?,?,?,?,?)", (run_id, cand["candidate_id"], int(not missing),
@@ -247,6 +249,7 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
                                     "candidate_sha": cand["candidate_sha"], "status": status,
                                     "missing_evidence": missing})
             row = _ready_row(conn, run_id, pv, task_id, cand["candidate_id"], ck)
+        reviews.refuse_held(held)
     result = json.loads(row["result"])
     out = {"run_id": run_id, "task_id": task_id, "candidate_id": row["candidate_id"],
            "candidate_sha": row["candidate_sha"], "status": row["status"], "reused": reused,

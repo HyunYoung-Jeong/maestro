@@ -1981,7 +1981,9 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
     if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
         return  # a required result or response is missing
-    open_ids = {j["job_id"]: {f["id"] for f in _open_findings(conn, root, j)} for j in jobs}
+    still = {j["job_id"]: [f for f in _open_findings(conn, root, j) if f["id"] not in _dismissed(conn, j["job_id"])]
+             for j in jobs}  # what a person dismissed stays dismissed, whatever the run parks for next
+    open_ids = {i: {f["id"] for f in fs} for i, fs in still.items()}
     if any(i not in {r["finding_id"] for r in resp[j["job_id"]]["responses"]} for j in jobs for i in open_ids[j["job_id"]]):
         return  # an open finding without an answer (answered before its verdicts were final): never done
     statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]
@@ -2025,7 +2027,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     elif stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
         statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if statuses:  # what a person deciding on this park needs to see
-        info = {"findings": [_finding_view(j, f) for j in jobs for f in _open_findings(conn, root, j)], **info}
+        info = {"findings": [_finding_view(j, f) for j in jobs for f in still[j["job_id"]]], **info}
     if "needs_user" in statuses and not decided:
         store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "needs_user"})
     elif statuses:
@@ -2116,7 +2118,12 @@ def hold_recovery(root: Path, conn, run_id: str, frozen: dict | None = None) -> 
 
 def refuse_other_candidate(root: Path, conn, run_id: str, frozen: dict | None = None) -> None:
     """hold_recovery for `flow ready`: the run is parked and the command refused."""
-    if held := hold_recovery(root, conn, run_id, frozen):
+    refuse_held(hold_recovery(root, conn, run_id, frozen))
+
+
+def refuse_held(held: dict | None) -> None:
+    """Raise for a parked result of hold_recovery, after the transaction that parked the run."""
+    if held:
         raise MaestroError("the approved evidence recovery is for another candidate than the worktrees hold",
                            code=EVIDENCE, moved=held["moved"], next_command=held["next_command"])
 
@@ -2684,8 +2691,8 @@ def _owes_fix(conn, root: Path, j) -> bool:
 
 def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     """The task's current slot under the run's plan (1 + review rounds with findings in its scope) and
-    its state: owed (with the next attempt), done (committed), in_flight, uncommitted (a call succeeded
-    but its changes were never committed), or failed (every attempt failed)."""
+    its state: owed (with the next attempt), done (committed, or in an approved recovery), in_flight, uncommitted
+    (a call succeeded but its changes were never committed), or failed (every attempt failed)."""
     pv = run["plan_version"]
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
                         (run["run_id"], pv, task_id)).fetchall()
@@ -2696,6 +2703,8 @@ def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
     nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
     base = {"slot": slot, "attempt": nxt, "plan_version": pv}
+    if _recovery_pin(conn, run["run_id"]):  # the reviewed commit, whoever made it, is what is validated again
+        return {**base, "status": "done"}
     if any(a["outcome"] == "committed" for a in atts):
         return {**base, "status": "done"}
     if live := [a for a in atts if a["outcome"] == "in_flight"]:
@@ -2740,7 +2749,7 @@ def _reserve_lead(root: Path, run_id: str, task_id: str, plan_version: int, retr
                                "(scope violation or an interrupted commit); no new call is made: fix or discard the "
                                "worktree changes", code="lead_not_committed", job_id=st["job_id"])
         elif st["status"] == "done":
-            raise MaestroError(f"{task_id} owes no lead call (slot {st['slot']} is committed)", code="lead_not_owed")
+            raise MaestroError(f"{task_id} owes no lead call (slot {st['slot']} is done)", code="lead_not_owed")
         c.execute("INSERT INTO lead_calls VALUES (?,?,?,?,?,?,?)",
                   (run_id, plan_version, task_id, st["slot"], st["attempt"], job_id, store.now()))
     return guard
