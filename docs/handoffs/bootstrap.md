@@ -51,4 +51,6 @@ Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a 
 
 - Codex review of that work (1 call): 18 findings, all fixed or answered (TEST_RESULTS); the template pin was moved to the fixed head.
 
-**Next action:** Ask the human for approval to push both branches, merge maestro with a merge commit, then the template, and release 0.5.0.
+- Released v0.5.0 (c2148ec, PR #12): context selection, conditional state/handoff duties, everything since 0.4.5. `maestro-template` v0.5.0 (PR #2) pins it and splits `AGENTS.md` into situation guides. A fresh copy installs it from GitHub; GitHub pre-release pages for both. Context selection has no real-model run yet.
+
+**Next action:** Run a real canary task with `integration.delegate` on, whose lead writes one `maestro-delegate.json` request (one worker, effort low), and check in the same run that the lead's context packet holds the relevant decision and knowledge and names what it left out.
