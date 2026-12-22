@@ -106,7 +106,10 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
     checks = json.loads(final_val["results"]) if final_val else []
     evidence = "; ".join(f"validation #{final_val['id']} {c.get('check')}: {c['status']}"
                          f" (exit {_v(c.get('exit_code'))}, candidate `{_short(c.get('candidate_sha'))}`,"
-                         f" log sha256 `{_short(c.get('log_sha256'))}`)" for c in checks) if final_val \
+                         f" log sha256 `{_short(c.get('log_sha256'))}`)"
+                         + (f", metrics {json.dumps(c['metrics'], sort_keys=True)}" if "metrics" in c else "")
+                         + (f", {len(c['outputs'])} output files" if "outputs" in c else "")
+                         for c in checks) if final_val \
         else "no passed validation of the final candidate"
     tasks_of: dict[str, list[str]] = {}
     for t in (plan or {}).get("tasks", []):

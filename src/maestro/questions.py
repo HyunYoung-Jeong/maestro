@@ -174,7 +174,7 @@ def _check_options(options) -> None:
         for k, v in effect.items():
             if k == "findings" and v in ("uphold", "dismiss") or k == "fix_task" and isinstance(v, str) and v:
                 continue  # runtime-built rulings (checkpoint questions), never from a model's option
-            if k not in ("extra_review_rounds", "extra_real_calls") or isinstance(v, bool) or not isinstance(v, int) \
+            if k not in ("extra_review_rounds", "extra_real_calls", "approve_compute") or isinstance(v, bool) or not isinstance(v, int) \
                     or v < 0:
                 raise bad(f"option {o['id']}: effect {k!r} is not allowed")
     if len(ids) != len(set(ids)):
@@ -191,6 +191,8 @@ OPTION_TEMPLATES = {
     "extra_real_calls": {"label": "이번 run만 실제 호출 3회 추가", "aliases": ["호출 추가"],
                          "effect": {"extra_real_calls": 3}},
     "retry": {"label": "다시 시도", "aliases": ["다시 해", "재시도"]},
+    "approve_compute": {"label": "이번 run의 장시간 검사 승인", "aliases": ["검사 승인", "계산 승인"],
+                        "effect": {"approve_compute": 1}},
     "uphold_findings": {"label": "지적대로 수정", "aliases": ["수정해"], "effect": {"findings": "uphold"}},
     "dismiss_findings": {"label": "지적 기각", "aliases": ["기각"], "effect": {"findings": "dismiss"}},
 }
@@ -560,12 +562,14 @@ CHECKPOINT_OPTIONS = {  # park reason -> option templates that resolve it (hold 
     "checks_fix_budget_exhausted": ["extra_review_round"],
     "real_call_cap": ["extra_real_calls"],
     "needs_user": ["uphold_findings", "dismiss_findings"],
+    "compute_budget_exceeded": ["approve_compute"],
 }
 REASON_TEXT = {
     "review_budget_exhausted": "리뷰 예산을 모두 썼는데 해결되지 않은 지적이 남았습니다",
     "checks_fix_budget_exhausted": "등록된 검사가 계속 실패했고 수정 호출 한도를 모두 썼습니다",
     "checks_environment_error": "검사를 실행할 수 없습니다(도구 없음 등 환경 문제). 환경을 고친 뒤 다시 시도할 수 있습니다",
     "real_call_cap": "이 run의 실제 모델 호출 한도에 도달했습니다",
+    "compute_budget_exceeded": "검사의 최대 실행 시간이 계산 예산([compute] budget_seconds)을 넘어 실행 전에 승인이 필요합니다",
     "needs_user": "리뷰 지적 중 사람의 판단이 필요한 항목이 있습니다",
     "lead_no_changes": "리드 호출이 아무 파일도 바꾸지 않았습니다",
     "packet_blocked": "컨텍스트 패킷이 막혔습니다(필수 자료 누락 또는 비밀 정보)",
@@ -736,7 +740,8 @@ def _record_decision(root, conn, run_id, q, source: str, option: dict | None, an
         store.append_event(conn, run_id, "run_decision_recorded",
                            {"path": rel, "sha256": digest, "question": q["question_id"],
                             "extra_review_rounds": effect.get("extra_review_rounds", 0),
-                            "extra_real_calls": effect.get("extra_real_calls", 0)})
+                            "extra_real_calls": effect.get("extra_real_calls", 0),
+                            **({"approve_compute": effect["approve_compute"]} if effect.get("approve_compute") else {})})
     store.append_event(conn, run_id, "question_answered",
                        {"question_id": q["question_id"], "decision_id": decision_id, "source": source,
                         "choice": option and option["id"], "path": rel, "park_seq": q["park_seq"]})

@@ -205,9 +205,13 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
         if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
             b.miss("candidate:paths", "missing")
             paths = []
+        data_paths = cand.get("data_paths") or ()
         for rel in sorted(set(paths)):
             if path_problem(rel) == "secret_file_name":
                 b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "secret_file_in_diff"})
+            elif any(rel.casefold() == d.casefold() or rel.casefold().startswith(d.casefold().rstrip("/") + "/")
+                     for d in data_paths):  # ADR-0025; case-blind: one file on a case-insensitive volume
+                b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "registered_data_in_diff"})
         b.add("candidate/change.diff", diff, ref="candidate:diff", provenance=f"candidate:{commit}",
               trust="untrusted_candidate", reason="candidate change under review", mandatory=True,
               min_level="L0", source_sha=sha256(diff.encode("utf-8")))
@@ -364,7 +368,7 @@ def _select(bundle: list[tuple[dict, dict]], memory: list[dict], text: str, abou
         return x[2].get("committed_at", 0), x[2]["path"]
 
     def is_handoff(x):  # a `topic: global` one is a standing rule, not a state report
-        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1]) and not _global(_meta(x[2]["content"]))
+        return x[2]["path"].startswith(ctx.CONTEXT_DIRS[1] + "/") and not _global(_meta(x[2]["content"]))
 
     handoffs = sorted(filter(is_handoff, scored), key=newest, reverse=True)
     keep = [x for x in scored if not is_handoff(x)] + handoffs[:MAX_HANDOFFS]
@@ -520,8 +524,8 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
             bundle = raw and json.loads(raw)
             if bundle:
                 refs = set(brief["decision_refs"])
-                for kind in ("decisions", "handoffs"):
-                    for e in bundle[kind]:
+                for kind in ("decisions", "handoffs", "documents"):  # documents: [context] extra_dirs
+                    for e in bundle.get(kind, []):
                         mandatory = kind == "decisions" and e["id"] in refs
                         problem = path_problem(e["path"]) or (None if mandatory else
                                                               off_topic(e["content"], bundle.get("topic"), run_id))

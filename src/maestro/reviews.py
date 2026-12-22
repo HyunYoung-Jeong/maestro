@@ -8,6 +8,9 @@ Mode C (parallel) builds its integrated candidate in integration.py and schedule
 Config (`orchestration/config.toml`):
     [checks.<id>]  command = ["argv", ...]   # absent command -> recorded as "not_run" (never "passed")
                    timeout_seconds = 600
+                   outputs = true          # optional (ADR-0022): MAESTRO_OUTPUT_DIR outside the tree;
+                                           # its files are hashed, its metrics.json recorded
+                   reproduce = {runs = 2, tolerance = {rmse = 1e-6}}   # optional (ADR-0024)
     [adapters]     mode = "fake" | "real"     # env MAESTRO_ADAPTERS overrides; default "real".
                                               # Read once, at the run's first submit, and pinned in
                                               # its routing snapshot (run_mode); never re-read mid-run.
@@ -20,9 +23,12 @@ numbers come from the invocations table, so they survive the detached worker and
 
 from __future__ import annotations
 
+import hashlib
+import decimal
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +41,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import MaestroError
+from . import data as data_registry
 from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
 from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
 from .adapters import base as adapter_base
@@ -560,7 +567,11 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
     job_id = j["job_id"]
     cfg, name = spec["role_cfg"], spec["adapter"]
     initial = j["phase"] == "initial"
-    prompt = prompts.reviewer(pk) if initial else prompts.phase_reviewer(pk, j["phase"])
+    canaries = packets.load_config(root)["canaries"]  # screened at submit; again with today's canaries
+    focus = [f for f in review_routing.focus(_frozen_json(conn, root, run_id, f"review-policy-v{j['plan_version']}"
+                                                          ".json"), j["scope_id"])
+             if not packets.has_secret(f, canaries)]
+    prompt = prompts.reviewer(pk, focus) if initial else prompts.phase_reviewer(pk, j["phase"], focus)
     schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", spec["role"], name,
@@ -692,7 +703,7 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT NULL"
                        " ORDER BY id DESC LIMIT 1",
                        (run_id, cand["candidate_id"])).fetchone()
-    evidence = {"checks.json": json.dumps(json.loads(val[0]) if val else [], indent=2) + "\n"}
+    evidence = {"checks.json": checks_evidence(json.loads(val[0]) if val else [])}
     tree = _checkout(root, run_id, cand)
     try:
         specs = []
@@ -741,6 +752,13 @@ def _phase_current(conn, root: Path, run_id: str, versions: tuple, round_: int, 
     return seen == sealed
 
 
+def _data_paths(root: Path, run_id: str, plan_version: int) -> list[str]:
+    """Project-relative paths (every spelling) of all registered data: the plan version's frozen entries and
+    today's registry, whether or not a check reads them. A diff touching one never reaches a reviewer."""
+    entries = [*data_registry.frozen(root, run_id, plan_version).values(), *data_registry.load(root).values()]
+    return sorted({r for e in entries for r in data_registry.project_rel(root, e["path"]) if r != "."})
+
+
 def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence, prior):
     """The packet of one (slot, phase) job: its scope of the candidate, at the phase's level, with
     exactly the review records the phase may see. Returns (packet, level, role, {job_id: sha256})."""
@@ -769,6 +787,7 @@ def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence,
                               memory=mem, prior_reviews=reviews_seen,
                               candidate={"root": tree, "commit": cand["candidate_sha"], "diff": diff, "files": files,
                                          "paths": sorted({c["path"] for c in changes}),
+                                         "data_paths": _data_paths(root, run["run_id"], plan["plan_version"]),
                                          "claims": _dispute_claims(conn, root, run, cand, slot["scope_id"]),
                                          "evidence": evidence})
     if pk["status"] == "ready":
@@ -844,7 +863,507 @@ def _discard(root: Path, tree: Path) -> None:
     git(root, "worktree", "remove", "--force", "--", str(tree))
 
 
-def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None) -> list[dict]:
+METRICS_FILE = "metrics.json"
+METRIC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # fullmatch; no dots: a document cites metrics.<name>
+MAX_METRICS, MAX_METRIC_STR, MAX_METRICS_BYTES = 200, 200, 64 * 1024
+
+
+def metrics_problem(doc) -> str | None:
+    """`metrics.json` is a flat object {name: number | string}: names are identifiers, numbers finite,
+    strings valid UTF-8."""
+    if not isinstance(doc, dict):
+        return "metrics.json must be a JSON object"
+    if len(doc) > MAX_METRICS:
+        return f"metrics.json has {len(doc)} entries, over {MAX_METRICS}"
+    for k, v in doc.items():
+        if not METRIC_NAME.fullmatch(k):
+            return f"metric name {k!r} must match {METRIC_NAME.pattern}"
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return f"metric {k}: value must be a number or a string"
+        if isinstance(v, float) and not math.isfinite(v):
+            return f"metric {k}: value must be finite"
+        if isinstance(v, str):
+            if len(v) > MAX_METRIC_STR:
+                return f"metric {k}: string over {MAX_METRIC_STR} characters"
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return f"metric {k}: string is not valid UTF-8"
+    return None
+
+
+def _no_constant(c):
+    raise ValueError(f"{c} is not a number")
+
+
+def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
+    """{outputs_dir, outputs: [{path, sha256, bytes}] sorted by path, metrics | metrics_problem} of a
+    finished check, or {outputs_dir, outputs_problem} if the directory cannot be read completely. Only
+    regular files count; links are never followed. metrics.json is validated from the bytes hashed."""
+    rec = {"outputs_dir": str(out_dir.relative_to(run_dir))}
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        return rec | {"outputs_problem": "the output directory was replaced (a link or not a directory)"}
+    files, metrics_bytes = [], None
+
+    def fail(e):
+        raise e
+    try:
+        for dirpath, dirnames, names in os.walk(out_dir, onerror=fail):
+            for n in names:
+                p = Path(dirpath) / n
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(out_dir).as_posix()
+                h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
+                data = bytearray()
+                with p.open("rb") as f:
+                    while chunk := f.read(1 << 20):
+                        h.update(chunk)
+                        size += len(chunk)
+                        if keep and size <= MAX_METRICS_BYTES:
+                            data += chunk
+                files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
+                if keep:
+                    metrics_bytes = bytes(data) if size <= MAX_METRICS_BYTES else b""
+                    metrics_size = size
+    except OSError as e:
+        return rec | {"outputs_problem": f"output files could not be read: {type(e).__name__}"}
+    rec["outputs"] = sorted(files, key=lambda f: f["path"])
+    if metrics_bytes is None:
+        return rec
+    if metrics_size > MAX_METRICS_BYTES:
+        return rec | {"metrics_problem": f"metrics.json is over {MAX_METRICS_BYTES} bytes"}
+    try:
+        doc = json.loads(metrics_bytes.decode("utf-8"), parse_constant=_no_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError) as e:
+        return rec | {"metrics_problem": f"metrics.json is not valid JSON: {str(e)[:200] or type(e).__name__}"}
+    why = metrics_problem(doc)
+    return rec | ({"metrics_problem": why} if why else {"metrics": doc})
+
+
+MAX_REPLICATES = 20
+
+
+def reproduce_problem(rep, entry: dict) -> str | None:
+    """`reproduce = {runs = N, tolerance = {metric = abs tolerance}}` (ADR-0024): 2 <= N <= 20, tolerances
+    finite and >= 0 under metric names; needs `outputs = true` (the metrics come from metrics.json)."""
+    if not isinstance(rep, dict) or not set(rep) <= {"runs", "tolerance"} or "runs" not in rep:
+        return "reproduce must be a table with runs (and optional tolerance)"
+    if type(rep["runs"]) is not int or not 2 <= rep["runs"] <= MAX_REPLICATES:
+        return f"reproduce.runs must be an integer from 2 to {MAX_REPLICATES}"
+    tol = rep.get("tolerance", {})
+    if not isinstance(tol, dict) or not all(
+            isinstance(k, str) and METRIC_NAME.fullmatch(k) and (type(v) is int or type(v) is float and math.isfinite(v))
+            and v >= 0
+            for k, v in tol.items()):
+        return "reproduce.tolerance must map metric names to finite numbers >= 0"
+    if entry.get("outputs") is not True:
+        return "reproduce needs outputs = true"
+    return None
+
+
+def _number(v) -> bool:
+    return type(v) in (int, float)
+
+
+_EXACT = decimal.Context(prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
+
+
+def _dec(v) -> decimal.Decimal:
+    """A metric as written (a float's shortest repr), so 0.53 - 0.51 is 0.02 and big integers stay exact."""
+    return decimal.Decimal(repr(v) if type(v) is float else v)
+
+
+def _spread(values: list) -> tuple:
+    """(spread as a JSON number, or its decimal string when no float can hold it; the exact Decimal)."""
+    d = _EXACT.subtract(max(map(_dec, values)), min(map(_dec, values)))
+    f = float(d)
+    return (f if math.isfinite(f) else str(d)), d
+
+
+def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
+    """One row per metric any replicate reported: its values in replicate order (None: missing), the
+    spread of numbers, the tolerance and whether it holds. A metric without a tolerance is recorded only
+    (ok None); with one, every replicate must report it, numbers within it, strings equal."""
+    names = sorted({k for r in recs for k in r.get("metrics", {})} | set(tolerance))
+    rows = []
+    for n in names:
+        values = [r.get("metrics", {}).get(n) for r in recs]
+        nums = all(_number(v) for v in values)
+        spread, exact = _spread(values) if nums else (None, None)
+        row = {"metric": n, "values": values, "spread": spread, "tolerance": tolerance.get(n), "ok": None}
+        if n in tolerance:
+            row["ok"] = exact <= _dec(tolerance[n]) if nums else \
+                (None not in values and len({json.dumps(v) for v in values}) == 1)
+            if row["ok"] is False and nums:
+                row["spread_exact"] = str(exact)
+        rows.append(row)
+    return rows
+
+
+RESERVED_ENV = ("MAESTRO_DATA_", "MAESTRO_REPLICATE", "MAESTRO_OUTPUT_DIR")  # never inherited by a check
+
+
+def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: Path, log_dir: Path,
+              replicate: int | None = None, extra_env: dict | None = None) -> dict:
+    """One execution of a check command: its record (status, log, outputs and metrics)."""
+    tag = f"{res['check']}-{uuid.uuid4().hex[:8]}"
+    log = log_dir / f"{tag}.log"
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(RESERVED_ENV)},  # only this check's own
+           "PYTHONDONTWRITEBYTECODE": "1", **(extra_env or {})}
+    if replicate is not None:  # the command decides what it means (a seed, nothing)
+        env["MAESTRO_REPLICATE"] = str(replicate)
+        res = {**res, "replicate": replicate}
+    out_dir = None
+    if entry.get("outputs") and not entry.get("detached"):  # outside the checkout: the tree stays unchanged (ADR-0022)
+        out_dir = log_dir / f"{tag}-out"
+        out_dir.mkdir(parents=True)
+        env["MAESTRO_OUTPUT_DIR"] = str(out_dir)
+    if entry.get("detached"):  # its own checkout and record: a restarted drive reattaches (ADR-0026)
+        return _run_detached(root, run_id, res, cmd, entry, log_dir, env)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=entry.get("timeout_seconds", 600), env=env)
+    except FileNotFoundError:
+        return {**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"}
+    except subprocess.TimeoutExpired as e:  # what it printed before it hung; outputs are incomplete, not hashed
+        data = (e.stdout or b"") + b"\n--- stderr ---\n" + (e.stderr or b"")
+        log.write_bytes(data)
+        return {**res, "status": "failed", "reason": "timeout", "exit_code": None,
+                "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
+    data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
+    log.write_bytes(data)
+    rec = {**res, "status": "passed" if proc.returncode == 0 else "failed",
+           "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
+           "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
+    if out_dir is not None:
+        rec |= collect_outputs(out_dir, _run_dir(root, run_id))
+        if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
+            rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
+                    else "invalid_metrics"}
+    return rec
+
+
+# A detached check (ADR-0026). The wrapper leads a new session and process group; it starts the command only
+# once it has recorded itself (pgid and leader start, the `pgid` record CLI attempts use), records the command
+# (pid and start) too, waits for it and writes exit.json with the end time. Stdlib only, run with -I.
+_DETACHED = """
+import json, os, subprocess, sys, time
+d, ps, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+def put(name, doc):
+    tmp = os.path.join(d, name + '.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(doc, f)
+    os.replace(tmp, os.path.join(d, name))
+def started(pid):
+    return subprocess.run([ps, '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+me = started(os.getpid())
+if not me:
+    put('exit.json', {'exit_code': None, 'error': 'no leader start time', 'ended_at': time.time()})
+    sys.exit(125)
+put('pgid', {'pgid': os.getpgid(0), 'leader_start': me, 'attempt_id': os.path.basename(d)})
+try:
+    with open(os.path.join(d, 'stdout'), 'wb') as o, open(os.path.join(d, 'stderr'), 'wb') as e:
+        p = subprocess.Popen(argv, cwd=os.path.join(d, 'tree'), stdin=subprocess.DEVNULL, stdout=o, stderr=e)
+        put('child', {'pid': p.pid, 'start': started(p.pid)})
+        code = p.wait()
+    put('exit.json', {'exit_code': code, 'ended_at': time.time()})
+except OSError as e:
+    put('exit.json', {'exit_code': None, 'error': type(e).__name__, 'ended_at': time.time()})
+"""
+DETACHED, READ = "-detached-", "-read-"
+DETACHED_POLL_S, DETACHED_LAUNCH_S = 0.5, 10.0
+
+
+def _detached_key(res: dict, cmd: list, entry: dict, env_extra: dict) -> str:
+    """Same candidate, command, check settings (frozen data hashes included), replicate and data paths:
+    the same detached check, so a restarted drive reattaches to it instead of starting another."""
+    return sha256(canonical_json({"candidate": res["candidate_sha"], "cmd": cmd, "entry": entry,
+                                  "replicate": res.get("replicate"), "env": env_extra}))[:16]
+
+
+def _detached_alive(d: Path) -> int | None:
+    """The process group of the check in `d` while any of it runs (the recorded leader, or the command it
+    started, which outlives a killed wrapper), else None."""
+    try:
+        pgid = int(json.loads((d / adapter_base.PGID_FILE).read_text())["pgid"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if adapter_base.record_state(d / adapter_base.PGID_FILE) == "alive":
+        return pgid
+    try:
+        child = json.loads((d / "child").read_text())
+        pid = int(child["pid"])
+        if child.get("start") and adapter_base._start_time(pid) == child["start"] and os.getpgid(pid) == pgid:
+            return pgid
+    except (OSError, ValueError, TypeError, KeyError):  # ProcessLookupError is an OSError
+        pass
+    return None
+
+
+def _stop_detached(d: Path, wait_s: float = 10.0) -> bool:
+    """Kill the check's process group while any of it runs; True once none of it does (bounded wait)."""
+    end = time.time() + wait_s
+    while (pgid := _detached_alive(d)) is not None:
+        adapter_base._kill_group(pgid)
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _drop_tree(root: Path, d: Path) -> None:
+    if (d / "tree").exists():
+        try:
+            _discard(root, d / "tree")
+        except MaestroError:
+            shutil.rmtree(d / "tree", ignore_errors=True)
+    git(root, "worktree", "prune")
+
+
+def _drop_detached(root: Path, d: Path) -> None:
+    _drop_tree(root, d)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _run_closed(root: Path, run_id: str) -> bool:
+    conn = store.connect(root / ".maestro")
+    try:
+        return store.get_run(conn, run_id)["state"] in TERMINAL
+    finally:
+        conn.close()
+
+
+def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, log_dir: Path, env: dict) -> dict:
+    """Start the check in its own process group and checkout, or reattach to the one a stopped drive left
+    (still running: wait; finished: read). One caller per check at a time (a lock): a concurrent caller waits,
+    then reuses a passed result. A passed result is reused by later validations of the same candidate and
+    settings; any other result is read once and the check runs again next time."""
+    import fcntl  # late: POSIX only, like process groups
+    extra = {k: v for k, v in env.items() if k.startswith("MAESTRO_DATA_") or k == "MAESTRO_REPLICATE"}
+    d = log_dir / f"{res['check']}{DETACHED}{_detached_key(res, cmd, entry, extra)}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with open(log_dir / f".{d.name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
+            rec = json.loads(prev.read_text())
+            if rec.get("status") == "passed":
+                return rec
+        return _detached_locked(root, run_id, res, cmd, entry, d, env)
+
+
+def _detached_locked(root: Path, run_id: str, res: dict, cmd: list, entry: dict, d: Path, env: dict) -> dict:
+    done, started = d / "exit.json", d / "started.json"
+    timeout = entry.get("timeout_seconds", 600)
+    proc = None
+    if d.exists() and not done.exists():  # a stopped drive left it: running (or still recording itself), or lost
+        until = time.time() + DETACHED_LAUNCH_S
+        while not (d / adapter_base.PGID_FILE).exists() and not done.exists() and time.time() < until:
+            time.sleep(DETACHED_POLL_S)
+        if _detached_alive(d) is None and not done.exists():
+            _drop_detached(root, d)
+    if not d.exists():
+        if _run_closed(root, run_id):
+            return {**res, "status": "not_run", "reason": "run_closed"}
+        for other in d.parent.glob(f"{res['check']}{DETACHED}*"):  # this check under settings that changed
+            if other.is_dir() and READ not in other.name and other != d:
+                _stop_detached(other)
+                _drop_tree(root, other)
+        d.mkdir(parents=True)
+        git(root, "worktree", "add", "-q", "--detach", "--", str(d / "tree"), res["candidate_sha"])
+        if entry.get("outputs"):
+            (d / "out").mkdir()
+            env = {**env, "MAESTRO_OUTPUT_DIR": str(d / "out")}
+        started.write_text(json.dumps({"started_at": time.time()}))
+        try:
+            proc = subprocess.Popen([sys.executable, "-I", "-c", _DETACHED, str(d), adapter_base._ps(), *cmd],
+                                    cwd=d / "tree", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, env=env, start_new_session=True, close_fds=True)
+        except OSError as e:
+            _drop_detached(root, d)
+            return {**res, "status": "not_run", "reason": f"could not start the detached check: {e}"}
+    t0 = json.loads(started.read_text())["started_at"]
+    end = None
+    while not done.exists():
+        if _run_closed(root, run_id):  # cancelled meanwhile: stop it, start nothing more
+            _stop_detached(d)
+            if proc is not None:
+                proc.wait()
+            _drop_tree(root, d)
+            return {**res, "status": "not_run", "reason": "run_closed"}
+        gone = proc.poll() is not None if proc is not None else _detached_alive(d) is None
+        if gone and not done.exists():  # killed from outside, or the machine restarted: never a code problem
+            _stop_detached(d)  # the command may outlive its wrapper
+            _drop_detached(root, d)
+            return {**res, "status": "not_run", "reason": "detached_lost"}
+        if time.time() - t0 > timeout:
+            if proc is not None:
+                adapter_base._kill_group(proc.pid)  # our child, not reaped yet: its pid is still the group's
+            _stop_detached(d)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            end = {"exit_code": None, "timeout": True, "ended_at": time.time()}
+            break
+        time.sleep(DETACHED_POLL_S)
+    if proc is not None and end is None:
+        proc.wait()
+    end = end or json.loads(done.read_text())
+    if end.get("exit_code") is None and not end.get("timeout"):
+        _drop_detached(root, d)
+        why = f"executable not found: {cmd[0]}" if end.get("error") == "FileNotFoundError" \
+            else f"the detached check could not start: {end.get('error')}"
+        return {**res, "status": "not_run", "reason": why}
+    if not end.get("timeout") and end.get("ended_at", t0) - t0 > timeout:  # ended, but after its deadline
+        end = {"exit_code": None, "timeout": True, "ended_at": end["ended_at"]}
+    return _detached_finish(root, run_id, res, entry, d, t0, end)
+
+
+def _detached_finish(root: Path, run_id: str, res: dict, entry: dict, d: Path, t0: float, end: dict) -> dict:
+    """Read a finished check: its checkout state (kept in verify.json before the checkout goes, so a drive
+    that dies here can finish later), log, outputs; then rename the directory and keep the record."""
+    verify = d / "verify.json"
+    if (d / "tree").exists():
+        verify.write_text(json.dumps({"head": git(d / "tree", "rev-parse", "HEAD").strip(),
+                                      "changes": workspace.uncommitted(d / "tree")}))
+        _drop_tree(root, d)
+    state = json.loads(verify.read_text()) if verify.exists() else None
+    final = d.with_name(f"{d.name}{READ}{uuid.uuid4().hex[:8]}")
+    d.rename(final)
+    (final / adapter_base.PGID_FILE).unlink(missing_ok=True)
+    read = lambda name: (final / name).read_bytes() if (final / name).exists() else b""  # noqa: E731
+    data = read("stdout") + b"\n--- stderr ---\n" + read("stderr")
+    (final / "check.log").write_bytes(data)
+    run_dir = _run_dir(root, run_id)
+    rec = {**res, "status": "passed" if end["exit_code"] == 0 else "failed", "exit_code": end["exit_code"],
+           "detached": True, "duration_s": round(end.get("ended_at", time.time()) - t0, 3),
+           "log": str((final / "check.log").relative_to(run_dir)), "log_sha256": sha256(data)}
+    if end.get("timeout"):  # its partial log is kept; outputs are incomplete, never hashed
+        rec["reason"] = "timeout"
+    elif entry.get("outputs"):
+        rec |= collect_outputs(final / "out", run_dir)
+        if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
+            rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
+                    else "invalid_metrics"}
+    if state is None or state["head"] != res["candidate_sha"] or state["changes"]:  # not the lead's to fix
+        rec |= {"status": "failed", "reason": "tree_modified",
+                "tree_modified": state or {"head": None, "changes": []}}
+    (final / "record.json").write_text(json.dumps(rec))
+    return rec
+
+
+def kill_detached(root: Path, run_id: str) -> int:
+    """Stop every detached check of the run that still runs and remove its checkout (its logs stay).
+    Returns how many were running."""
+    n = 0
+    for d in sorted((_run_dir(root, run_id) / "validations").glob(f"*/*{DETACHED}*")):
+        if not d.is_dir() or READ in d.name:
+            continue
+        until = time.time() + DETACHED_LAUNCH_S  # a wrapper may still be recording itself
+        while (d / "started.json").exists() and not (d / adapter_base.PGID_FILE).exists() \
+                and not (d / "exit.json").exists() and time.time() < until:
+            time.sleep(0.05)
+        if _detached_alive(d) is not None:
+            _stop_detached(d)
+            n += 1
+        _drop_tree(root, d)
+    return n
+
+
+def compute_budget(root: Path) -> float | None:
+    """`[compute] budget_seconds`: a check whose worst case (timeout_seconds x runs) is longer needs a
+    person's approval before it runs (ADR-0026). None: no budget."""
+    c = config(root).get("compute")
+    if c is None:
+        return None
+    if not isinstance(c, dict) or set(c) != {"budget_seconds"} or isinstance(c["budget_seconds"], bool) \
+            or not isinstance(c["budget_seconds"], (int, float)) or not math.isfinite(c["budget_seconds"]) \
+            or c["budget_seconds"] <= 0:
+        raise MaestroError("[compute] has exactly budget_seconds, a positive number", code="invalid_config")
+    return float(c["budget_seconds"])
+
+
+def compute_approved(conn, run_id: str) -> bool:
+    return _extra(conn, run_id, "approve_compute") > 0
+
+
+def checks_evidence(checks: list[dict]) -> str:
+    """The reviewers' checks.json: indented, or compact when a check has replicates (its tables are long)."""
+    return json.dumps(checks, indent=None if any("replicates" in c for c in checks) else 2) + "\n"
+
+
+REPLICATE_KEYS = ("replicate", "status", "reason", "exit_code", "duration_s", "log", "log_sha256", "outputs_dir",
+                  "outputs", "outputs_problem", "metrics", "metrics_problem")
+
+
+def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None, used=()) -> dict:
+    """Run the command `runs` times (MAESTRO_REPLICATE=1..N). The record is the first failed replicate's, or
+    the first one's, with every replicate and the reproduction table; a metric outside its tolerance fails
+    the check with reason not_reproducible (ADR-0024)."""
+    rep = entry["reproduce"]
+    recs = []
+    for k in range(1, rep["runs"] + 1):
+        recs.append(_run_once(root, run_id, res, cmd, entry, tree, log_dir, replicate=k, extra_env=extra_env))
+        if recs[-1]["status"] != "passed":  # a replicate that failed or could not run ends the series
+            break
+        if k < rep["runs"] and (git(tree, "rev-parse", "HEAD").strip() != res["candidate_sha"]
+                                or workspace.uncommitted(tree) or _data_moved(root, used)):
+            break  # the next replicate would read changed inputs; _run_checks records tree_modified/data_modified
+    bad = next((r for r in recs if r["status"] != "passed"), None)
+    rec = {**(bad or recs[0]), "replicates": [{k: r[k] for k in REPLICATE_KEYS if k in r and (k != "metrics" or bad)}
+                                              for r in recs]}
+    if bad:
+        return rec
+    rec["reproduction"] = rows = reproduction(recs, rep.get("tolerance", {}))
+    if off := [r for r in rows if r["ok"] is False]:
+        rec |= {"status": "failed", "reason": "not_reproducible", "reproduce_problem": "; ".join(
+            f"{r['metric']} " + (f"spread {r['spread_exact']} > tolerance {r['tolerance']!r}" if r["spread"] is not None
+                                 else "missing or different across replicates") for r in off[:10])}
+    return rec
+
+
+def _data_ready(root: Path, entry: dict) -> tuple[list[dict], dict | None]:
+    """([{id, path, sha256, sensitivity}] the check reads, None) or ([], why it cannot run)."""
+    try:
+        ids = data_registry.used_ids(entry)
+    except MaestroError as e:
+        return [], {"reason": str(e)}
+    frozen = entry.get("data_frozen") or {}
+    if missing := [i for i in ids if not frozen.get(i)]:
+        return [], {"reason": f"data not frozen at submit: {missing}"}
+    used = [{"id": i, **frozen[i]} for i in ids]
+    for d in used:
+        try:
+            got = data_registry.current(root, d)
+        except MaestroError as e:
+            return [], {"reason": "data_unreadable", "data_id": d["id"], "detail": str(e)}
+        if got != d["sha256"]:
+            return [], {"reason": "data_changed", "data_id": d["id"], "registered": d["sha256"], "current": got}
+    return used, None
+
+
+def data_unchanged(root: Path, checks_cfg: dict) -> bool:
+    """Every check's registered data still has its frozen hash (True when no check reads data)."""
+    return all(not _data_ready(root, e)[1] for e in checks_cfg.values() if isinstance(e, dict) and "data" in e)
+
+
+def _data_moved(root: Path, used: list[dict]) -> list[str]:
+    """Ids whose data no longer has its frozen hash after the check ran (or cannot be read)."""
+    out = []
+    for d in used:
+        try:
+            if data_registry.current(root, d) != d["sha256"]:
+                out.append(d["id"])
+        except MaestroError:
+            out.append(d["id"])
+    return out
+
+
+def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None,
+                approved: bool = False) -> list[dict]:
     """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged.
     `checks_cfg` is a snapshot of `[checks]` (whose hash the caller records); default: read now."""
     if not check_ids:
@@ -863,23 +1382,42 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
             out.append({**res, "status": "not_run", "reason": "command must be a list of strings"})
             continue
-        log = log_dir / f"{cid}-{uuid.uuid4().hex[:8]}.log"
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=entry.get("timeout_seconds", 600),
-                                  env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-        except FileNotFoundError:
-            out.append({**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"})
+        if type(entry.get("outputs", False)) is not bool:
+            out.append({**res, "status": "not_run", "reason": "outputs must be true or false"})
             continue
-        except subprocess.TimeoutExpired:
-            out.append({**res, "status": "failed", "reason": "timeout", "exit_code": None})
+        if "reproduce" in entry and (why := reproduce_problem(entry["reproduce"], entry)):
+            out.append({**res, "status": "not_run", "reason": why})
             continue
-        data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
-        log.write_bytes(data)
-        out.append({**res, "status": "passed" if proc.returncode == 0 else "failed",
-                    "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
-                    "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)})
+        if type(entry.get("detached", False)) is not bool:
+            out.append({**res, "status": "not_run", "reason": "detached must be true or false"})
+            continue
+        t = entry.get("timeout_seconds", 600)
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t <= 0:
+            out.append({**res, "status": "not_run", "reason": "timeout_seconds must be a positive number"})
+            continue
+        budget = compute_budget(root)
+        cost = entry.get("timeout_seconds", 600) * (entry["reproduce"]["runs"] if "reproduce" in entry else 1)
+        if budget is not None and cost > budget and not approved:  # before it runs (ADR-0026)
+            out.append({**res, "status": "not_run", "reason": "compute_budget", "cost_seconds": cost,
+                        "budget_seconds": budget})
+            continue
+        used, env = [], {}
+        if "data" in entry:  # the registered data it reads still has its frozen hash (ADR-0025)
+            used, why = _data_ready(root, entry)
+            if why:
+                out.append({**res, "status": "not_run", **why})
+                continue
+            env = {data_registry.env_name(d["id"]): d["path"] for d in used}
+            res = {**res, "data": [{k: d[k] for k in ("id", "sha256", "sensitivity")} for d in used]} | (
+                {"private_data": True} if any(d["sensitivity"] == "private" for d in used) else {})
+        rec = _reproduced(root, run_id, res, cmd, entry, tree, log_dir, env, used) if "reproduce" in entry else \
+            _run_once(root, run_id, res, cmd, entry, tree, log_dir, extra_env=env)
+        if used and (moved := _data_moved(root, used)) and rec["status"] in ("passed", "failed"):
+            rec |= {"status": "failed", "reason": "data_modified", "data_modified": moved}
+        out.append(rec)
+        if tm := rec.get("tree_modified"):  # a detached check changed its own checkout: never the lead's fix
+            out.append({"check": None, "candidate_sha": cand["candidate_sha"], "status": "failed",
+                        "reason": "tree_modified", **tm})
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -1012,10 +1550,20 @@ def _release(conn, run_id: str, candidate_id: str, claim: int | None = None) -> 
 
 def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks_cfg, claim) -> dict:
     run_id = run["run_id"]
-    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
+    # a passed validation of this candidate under this check config (a drive stopped before scheduling its
+    # reviews) is reused: the checks, and any experiment they run, never run twice (ADR-0022)
+    prev = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
+                        " AND passed=1 AND id<>? ORDER BY id DESC LIMIT 1",
+                        (run_id, cand["candidate_id"], sha256(canonical_json(checks_cfg)), claim)).fetchone()
+    if prev and not data_unchanged(root, checks_cfg):  # the evidence was for other data: run (and refuse) again
+        prev = None
+    checks = json.loads(prev[0]) if prev else \
+        _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg, compute_approved(conn, run_id))
     passed = all(c["status"] == "passed" for c in checks)
 
     def record():
+        if prev:  # recorded when it ran; this claim row goes when it is released
+            return
         conn.execute("UPDATE validations SET passed=?, results=?, created_at=? WHERE id=?",
                      (int(passed), json.dumps(checks), store.now(), claim))
         store.append_event(conn, run_id, "validation_recorded",
@@ -1041,7 +1589,7 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
         return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
                 "next_command": f"{FLOW} decide {run_id} --file FILE"}
 
-    evidence = {"checks.json": json.dumps(checks, indent=2) + "\n"}
+    evidence = {"checks.json": checks_evidence(checks)}
     specs = []
     for s in slots:  # initial phase only; later phases start when every initial result is stored
         pk, level, role, seen = _slot_packet(conn, root, run, plan, s, "initial", cand, tree, evidence, [])
@@ -1621,6 +2169,8 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
     canaries = packets.load_config(root)["canaries"]
 
     def tail(c):
+        if c.get("private_data"):  # ADR-0025: only its metrics.json may reach a model
+            return "(log withheld: the check read private data)"
         if not c.get("log") or not c.get("log_sha256"):
             return ""
         try:
@@ -1632,11 +2182,19 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
         text = data.decode("utf-8", "replace")
         return "(log withheld: it matches a secret pattern or canary)" if packets.has_secret(text, canaries) \
             else text[-1500:]
+
+    def problem(c):  # its text comes from the check's own files: screened like a log
+        why = c.get("outputs_problem") or c.get("metrics_problem") or c.get("reproduce_problem")
+        if why and c.get("private_data"):  # it may quote what the check wrote (a metric name, a file name)
+            return "(details withheld: the check read private data)"
+        return why and ("(withheld: it matches a secret pattern or canary)" if packets.has_secret(why, canaries)
+                        else why)
     return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",
             "location": ", ".join(c["check"] for c in failed),
             "condition": "the runtime ran the project's registered checks on your last candidate",
             "expected": "every check passes", "observed": "; ".join(
-                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})" for c in failed),
+                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})"
+                + (f": {problem(c)}" if problem(c) else "") for c in failed),
             "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
 
 

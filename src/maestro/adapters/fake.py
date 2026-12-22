@@ -97,6 +97,10 @@ class FakeAdapter:
     def review(self, packet_dir: Path, schema: Path, role_cfg: dict, budget: Budget, *, prompt: str,
                out_dir: Path, job_id: str, attempt_id: str | None = None) -> InvocationResult:
         res, step = self._step("review", role_cfg, job_id, budget, attempt_id, packet_dir)
+        if out_dir is not None:  # what the model boundary received, as implement() records it
+            d = Path(out_dir) / (attempt_id or job_id)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "prompt.txt").write_text(prompt, encoding="utf-8")
         if res.failure:
             return res
         payload = {"findings": step.get("findings", [])}

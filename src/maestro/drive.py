@@ -280,7 +280,9 @@ def _park(root: Path, conn, run_id: str, plan: dict, tasks: list[str], req: dict
         return None
     checks = req.get("checks") or []
     if req.get("reason") == "checks_not_passed":
-        if not reviews._fixable(checks):
+        if any(c.get("reason") == "compute_budget" for c in checks):  # approval before it runs (ADR-0026)
+            reason = "compute_budget_exceeded"
+        elif not reviews._fixable(checks):
             reason = "checks_environment_error"
         elif plan["mode"] == "parallel" and task is None:  # the merged candidate failed: who fixes is a decision
             reason = "integration_checks_failed"
@@ -395,6 +397,8 @@ def _drive(root: Path, conn, run_id: str, max_rounds: int | None, retry_failed_l
         if outcome is None and (store.get_run(conn, run_id)["state"], store.last_seq(conn, run_id)) == before:
             outcome = {"stopped": "no_progress", "state": before[0]}
     state = store.get_run(conn, run_id)["state"]
+    if state in TERMINAL:  # a detached check of an older candidate or settings must not outlive its run
+        reviews.kill_detached(root, run_id)
     if state == "needs_decision":  # one answerable question per park, so a person can answer from Slack
         try:
             if q := questions.ensure_checkpoint(root, conn, run_id):
