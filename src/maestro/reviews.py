@@ -753,14 +753,10 @@ def _phase_current(conn, root: Path, run_id: str, versions: tuple, round_: int, 
 
 
 def _data_paths(root: Path, run_id: str, plan_version: int) -> list[str]:
-    """Project-relative paths of the plan version's frozen data entries (those inside the project)."""
-    out = []
-    for e in data_registry.frozen(_run_dir(root, run_id), plan_version).values():
-        try:
-            out.append(Path(e["path"]).relative_to(root).as_posix())
-        except ValueError:
-            pass
-    return sorted(out)
+    """Project-relative paths (every spelling) of all registered data: the plan version's frozen entries and
+    today's registry, whether or not a check reads them. A diff touching one never reaches a reviewer."""
+    entries = [*data_registry.frozen(root, run_id, plan_version).values(), *data_registry.load(root).values()]
+    return sorted({r for e in entries for r in data_registry.project_rel(root, e["path"]) if r != "."})
 
 
 def _slot_packet(conn, root: Path, run, plan, slot, phase, cand, tree, evidence, prior):
@@ -1005,12 +1001,16 @@ def reproduction(recs: list[dict], tolerance: dict) -> list[dict]:
     return rows
 
 
+RESERVED_ENV = ("MAESTRO_DATA_", "MAESTRO_REPLICATE", "MAESTRO_OUTPUT_DIR")  # never inherited by a check
+
+
 def _run_once(root: Path, run_id: str, res: dict, cmd: list, entry: dict, tree: Path, log_dir: Path,
               replicate: int | None = None, extra_env: dict | None = None) -> dict:
     """One execution of a check command: its record (status, log, outputs and metrics)."""
     tag = f"{res['check']}-{uuid.uuid4().hex[:8]}"
     log = log_dir / f"{tag}.log"
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(extra_env or {})}
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(RESERVED_ENV)},  # only this check's own
+           "PYTHONDONTWRITEBYTECODE": "1", **(extra_env or {})}
     if replicate is not None:  # the command decides what it means (a seed, nothing)
         env["MAESTRO_REPLICATE"] = str(replicate)
         res = {**res, "replicate": replicate}
@@ -1052,7 +1052,7 @@ REPLICATE_KEYS = ("replicate", "status", "reason", "exit_code", "duration_s", "l
                   "outputs", "outputs_problem", "metrics", "metrics_problem")
 
 
-def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None) -> dict:
+def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None, used=()) -> dict:
     """Run the command `runs` times (MAESTRO_REPLICATE=1..N). The record is the first failed replicate's, or
     the first one's, with every replicate and the reproduction table; a metric outside its tolerance fails
     the check with reason not_reproducible (ADR-0024)."""
@@ -1063,8 +1063,8 @@ def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None) ->
         if recs[-1]["status"] != "passed":  # a replicate that failed or could not run ends the series
             break
         if k < rep["runs"] and (git(tree, "rev-parse", "HEAD").strip() != res["candidate_sha"]
-                                or workspace.uncommitted(tree)):
-            break  # the next replicate would read changed inputs; _run_checks records tree_modified
+                                or workspace.uncommitted(tree) or _data_moved(root, used)):
+            break  # the next replicate would read changed inputs; _run_checks records tree_modified/data_modified
     bad = next((r for r in recs if r["status"] != "passed"), None)
     rec = {**(bad or recs[0]), "replicates": [{k: r[k] for k in REPLICATE_KEYS if k in r and (k != "metrics" or bad)}
                                               for r in recs]}
@@ -1096,6 +1096,11 @@ def _data_ready(root: Path, entry: dict) -> tuple[list[dict], dict | None]:
         if got != d["sha256"]:
             return [], {"reason": "data_changed", "data_id": d["id"], "registered": d["sha256"], "current": got}
     return used, None
+
+
+def data_unchanged(root: Path, checks_cfg: dict) -> bool:
+    """Every check's registered data still has its frozen hash (True when no check reads data)."""
+    return all(not _data_ready(root, e)[1] for e in checks_cfg.values() if isinstance(e, dict) and "data" in e)
 
 
 def _data_moved(root: Path, used: list[dict]) -> list[str]:
@@ -1144,7 +1149,7 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
             env = {data_registry.env_name(d["id"]): d["path"] for d in used}
             res = {**res, "data": [{k: d[k] for k in ("id", "sha256", "sensitivity")} for d in used]} | (
                 {"private_data": True} if any(d["sensitivity"] == "private" for d in used) else {})
-        rec = _reproduced(root, run_id, res, cmd, entry, tree, log_dir, env) if "reproduce" in entry else \
+        rec = _reproduced(root, run_id, res, cmd, entry, tree, log_dir, env, used) if "reproduce" in entry else \
             _run_once(root, run_id, res, cmd, entry, tree, log_dir, extra_env=env)
         if used and (moved := _data_moved(root, used)) and rec["status"] in ("passed", "failed"):
             rec |= {"status": "failed", "reason": "data_modified", "data_modified": moved}
@@ -1286,6 +1291,8 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     prev = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
                         " AND passed=1 AND id<>? ORDER BY id DESC LIMIT 1",
                         (run_id, cand["candidate_id"], sha256(canonical_json(checks_cfg)), claim)).fetchone()
+    if prev and not data_unchanged(root, checks_cfg):  # the evidence was for other data: run (and refuse) again
+        prev = None
     checks = json.loads(prev[0]) if prev else \
         _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
     passed = all(c["status"] == "passed" for c in checks)
@@ -1914,6 +1921,8 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
 
     def problem(c):  # its text comes from the check's own files: screened like a log
         why = c.get("outputs_problem") or c.get("metrics_problem") or c.get("reproduce_problem")
+        if why and c.get("private_data"):  # it may quote what the check wrote (a metric name, a file name)
+            return "(details withheld: the check read private data)"
         return why and ("(withheld: it matches a secret pattern or canary)" if packets.has_secret(why, canaries)
                         else why)
     return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",

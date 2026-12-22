@@ -209,7 +209,8 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
         for rel in sorted(set(paths)):
             if path_problem(rel) == "secret_file_name":
                 b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "secret_file_in_diff"})
-            elif any(rel == d or rel.startswith(d.rstrip("/") + "/") for d in data_paths):  # ADR-0025
+            elif any(rel.casefold() == d.casefold() or rel.casefold().startswith(d.casefold().rstrip("/") + "/")
+                     for d in data_paths):  # ADR-0025; case-blind: one file on a case-insensitive volume
                 b.secrets.append({"path": rel, "ref": "candidate:diff", "reason": "registered_data_in_diff"})
         b.add("candidate/change.diff", diff, ref="candidate:diff", provenance=f"candidate:{commit}",
               trust="untrusted_candidate", reason="candidate change under review", mandatory=True,

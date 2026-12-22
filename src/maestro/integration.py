@@ -129,7 +129,7 @@ def checks_snapshot(root: Path, plan: dict) -> tuple[dict, str]:
     # a TOML date or time is no JSON: as text, so the check's own validation refuses it (not_run)
     snap = json.loads(json.dumps({c: cfg.get(c) for c in plan["integration"]["checks"]}, default=str))
     if any(isinstance(e, dict) and "data" in e for e in snap.values()):  # ADR-0025: the frozen data hashes
-        frozen = data_registry.frozen(reviews._run_dir(root, plan["run_id"]), plan["plan_version"])
+        frozen = data_registry.frozen(root, plan["run_id"], plan["plan_version"])
         snap = {c: {**e, "data_frozen": {i: frozen.get(i) for i in e["data"] if isinstance(i, str)}
                     if isinstance(e["data"], list) else {}}
                 if isinstance(e, dict) and "data" in e else e for c, e in snap.items()}
@@ -200,13 +200,15 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
             store.append_event(conn, run_id, "candidate_ready", {"task_id": task_id, "candidate_id": cand["candidate_id"],
                                                                  "candidate_sha": cand["candidate_sha"]})
     row, reused = _ready_row(conn, run_id, pv, task_id, cand["candidate_id"], ck), True
-    if row is not None and row["status"] == "not_ready" and not reviews._fixable(json.loads(row["result"])["checks"]) \
-            and _retry_decided_after(conn, run_id, task_id, cand["candidate_id"]):
-        # the check could not run (tool missing...) and a person chose `retry` since: run it again (a plain
-        # retry without that decision reuses the record). Its validation row stays as history.
+    if row is not None and (not reviews.data_unchanged(root, checks_cfg) or row["status"] == "not_ready"
+                            and not reviews._fixable(json.loads(row["result"])["checks"])
+                            and _retry_decided_after(conn, run_id, task_id, cand["candidate_id"])):
+        # the check could not run (tool missing...) and a person chose `retry` since, or its registered data
+        # moved since the record (ADR-0025): run it again (a plain retry without that decision reuses the
+        # record). Its validation row stays as history.
         with store.tx(conn):
             conn.execute("DELETE FROM ready_records WHERE run_id=? AND plan_version=? AND task_id=? AND candidate_id=?"
-                         " AND checks_sha256=? AND status='not_ready'", (run_id, pv, task_id, cand["candidate_id"], ck))
+                         " AND checks_sha256=?", (run_id, pv, task_id, cand["candidate_id"], ck))
         row = None
     if row is None:  # the task's own validation (spec 4.3 step 2), on a checkout of the frozen commit
         tree = reviews._checkout(root, run_id, cand)

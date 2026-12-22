@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from maestro import MaestroError, data as registry, packets, reviews
 
 from acceptance import drive, prompts, single
+from conftest import git
 
 CANARY = "PRIVCANARY-7c1d0e"
 
@@ -179,3 +181,159 @@ def test_flow_data_prints_hashes(repo, tmp_path):
     out = repo.flow("data")
     assert out["data"]["sample"]["matches"] is True and out["data"]["sample"]["current"] == sha(b"1\n2\n3\n")
     assert repo.flow("data", "--hash", str(f))["sha256"] == sha(b"1\n2\n3\n")
+
+
+# --- Codex review of R3: regressions -------------------------------------------------------------------------
+
+def test_an_edited_frozen_registry_is_refused(repo, tmp_path):
+    run_id, conn = _submit_with_data(repo, tmp_path, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}},
+                                     sensitivity="private")
+    f = repo.root / ".maestro" / "runs" / run_id / "data-v1.json"
+    f.write_text(f.read_text().replace('"private"', '"public"'))
+    with pytest.raises(MaestroError) as e:
+        registry.frozen(repo.root, run_id, 1)
+    assert e.value.code == "artifact_missing"
+    assert drive(repo, run_id)["outcome"]["stopped"] == "artifact_missing"
+
+
+def _plan_using(did="sample"):
+    return {"run_id": "r-x", "plan_version": 1, "integration": {"checks": ["c"]}}, {"c": {"data": [did]}}
+
+
+def test_private_data_tracked_in_the_base_commit_is_refused(repo):
+    repo.write("data/p.csv", "secret\n")
+    repo.commit("data/p.csv", msg="oops")
+    base = git(repo.root, "rev-parse", "HEAD").strip()
+    git(repo.root, "rm", "-q", "--cached", "data/p.csv")
+    git(repo.root, "commit", "-qm", "untrack")
+    repo.write("orchestration/data.toml", f'[data.sample]\npath = "data/p.csv"\nsha256 = "{sha(b"secret" + bytes([10]))}"\n'
+                                          'sensitivity = "private"\n')
+    plan, cfg = _plan_using()
+    assert registry.snapshot(repo.root, plan, cfg)                       # the index alone no longer has it
+    with pytest.raises(MaestroError) as e:
+        registry.snapshot(repo.root, plan, cfg, base)
+    assert e.value.code == "data_tracked"
+
+
+def test_tracked_private_data_under_another_spelling_is_refused(repo):
+    repo.write("data/p.csv", "secret\n")
+    repo.commit("data/p.csv", msg="oops")
+    assert registry._tracked(repo.root, repo.root / "DATA" / "P.csv")
+    assert registry._tracked(repo.root, repo.root / "Data")
+
+
+def test_git_failure_fails_closed(repo):
+    with pytest.raises(MaestroError) as e:
+        registry._tracked(repo.root, repo.root / "data" / "p.csv", "0" * 40)
+    assert e.value.code == "data_tracked"
+
+
+def test_data_changed_between_replicates_ends_the_series(repo, tmp_path):
+    flip = [sys.executable, "-c", "import os, pathlib; p = pathlib.Path(os.environ['MAESTRO_DATA_SAMPLE']); "
+            "t = p.read_text(); p.write_text(t + '9\\n' if os.environ['MAESTRO_REPLICATE'] == '1' else t[:-2]); "
+            "pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'metrics.json').write_text('{\"m\": 1}')"]
+
+    def before(run_id):
+        register(repo, tmp_path)
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}}, check=flip,
+                          extra_checks=USES + "reproduce = {runs = 2}\n", before_submit=before)
+    drive(repo, run_id)
+    c = _results(conn, run_id)[0][0]
+    assert c["reason"] == "data_modified" and len(c["replicates"]) == 1
+
+
+def test_overlapping_registrations_must_agree_on_sensitivity(tmp_path):
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "p.csv").write_text("x")
+    z = "0" * 64
+    (tmp_path / "orchestration" / "data.toml").write_text(
+        f'[data.all]\npath = "d"\nsha256 = "{z}"\nsensitivity = "public"\n'
+        f'[data.p]\npath = "d/p.csv"\nsha256 = "{z}"\nsensitivity = "private"\n')
+    with pytest.raises(MaestroError) as e:
+        registry.load(tmp_path)
+    assert "overlap" in str(e.value)
+
+
+def test_a_same_size_same_mtime_replacement_is_hashed_again(tmp_path):
+    f = tmp_path / "a.csv"
+    f.write_bytes(b"aaaa")
+    st = f.stat()
+    cache = {}
+    first = registry.digest(f, cache)
+    time.sleep(0.01)
+    f.write_bytes(b"bbbb")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert registry.digest(f, cache) == sha(b"bbbb") != first
+
+
+@pytest.mark.parametrize("cache", ["[]", '{"KEY": [1]}', '{"KEY": [0, 0, 0, 0, 0, "not-a-digest"]}'])
+def test_a_damaged_hash_cache_is_a_miss(repo, tmp_path, cache):
+    f = tmp_path / "a.csv"
+    f.write_bytes(b"abc")
+    (repo.root / ".maestro").mkdir(exist_ok=True)
+    (repo.root / ".maestro" / "data-hash-cache.json").write_text(cache.replace("KEY", os.path.realpath(f)))
+    assert registry.current(repo.root, {"path": str(f)}) == sha(b"abc")
+
+
+def test_every_registered_path_is_protected_in_every_spelling(repo, tmp_path):
+    run_id, _ = single(repo, {})
+    (repo.root / "data").mkdir()
+    os.symlink(repo.root / "data", repo.root / "alias")
+    repo.write("orchestration/data.toml",
+               f'[data.raw]\npath = "alias"\nsha256 = "{"0" * 64}"\nsensitivity = "public"\n')
+    assert reviews._data_paths(repo.root, run_id, 1) == ["alias", "data"]   # no check reads it: still protected
+    assert "data" in registry.project_rel(Path(os.path.realpath(repo.root)), str(repo.root / "data"))
+
+
+def test_evidence_is_not_reused_after_the_data_moved(repo, tmp_path, monkeypatch):
+    run_id, conn = _submit_with_data(repo, tmp_path, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}})
+    real = reviews._insert_jobs
+
+    def crash(*a, **k):
+        raise RuntimeError("drive killed after the validation was recorded")
+    monkeypatch.setattr(reviews, "_insert_jobs", crash)
+    with pytest.raises(RuntimeError):
+        drive(repo, run_id)
+    monkeypatch.setattr(reviews, "_insert_jobs", real)
+    (tmp_path / "sample.csv").write_bytes(b"7\n")
+    assert drive(repo, run_id)["state"] == "needs_decision"
+    assert _results(conn, run_id)[-1][0]["reason"] == "data_changed"
+
+
+def test_inherited_data_variables_never_reach_a_check(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("MAESTRO_DATA_OTHER", str(tmp_path))
+    check = [sys.executable, "-c", "import os, sys; sys.exit('MAESTRO_DATA_OTHER' in os.environ)"]
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}}, check=check)
+    assert drive(repo, run_id)["state"] == "done"
+
+
+def test_a_private_checks_diagnostic_is_withheld(repo, tmp_path):
+    bad = [sys.executable, "-c", "import os, pathlib; pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'metrics.json')"
+           f".write_text('{{\"{CANARY.replace('-', '_')} x\": 1}}')"]
+    scen = {"claude_lead#1": {"write": {"src/resume.py": "x = 1\n"}},
+            "claude_lead#2": {"write": {"src/resume.py": "ok = 1\n"}}}
+
+    def before(run_id):
+        register(repo, tmp_path, sensitivity="private")
+    run_id, conn = single(repo, scen, check=bad, extra_checks=USES, before_submit=before)
+    drive(repo, run_id)
+    fix = prompts(repo, run_id)[1]
+    assert "details withheld" in fix and CANARY.replace("-", "_") not in fix
+
+
+def test_a_check_entry_that_is_not_a_table_is_no_data(repo):
+    assert registry.snapshot(repo.root, {"run_id": "r", "plan_version": 1, "integration": {"checks": ["c"]}},
+                             {"c": "not a table"}) is None
+
+
+def test_an_unreadable_registry_is_an_error_not_a_traceback(tmp_path):
+    (tmp_path / "orchestration").mkdir()
+    f = tmp_path / "orchestration" / "data.toml"
+    f.write_text("[data]\n")
+    f.chmod(0)
+    try:
+        with pytest.raises(MaestroError):
+            registry.load(tmp_path)
+    finally:
+        f.chmod(0o644)

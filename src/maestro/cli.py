@@ -180,7 +180,7 @@ def submit(p: Project, run_id: str, brief_file: str, plan_file: str | None) -> d
     review_policy = review_routing.snapshot(p.root, plan)  # refuses a plan weaker than the policy
     review_policy_bytes = pretty_json(review_policy)
     # the data its checks read, by hash (ADR-0025); no file at all when no check uses data
-    data_snap = data_registry.snapshot(p.root, plan, reviews.config(p.root).get("checks", {}))
+    data_snap = data_registry.snapshot(p.root, plan, reviews.config(p.root).get("checks", {}), run["base_sha"])
     data_files = ((f"data-v{pv}.json", pretty_json(data_snap)),) if data_snap else ()
     policy = mr.policy_hash(models)
     with store.tx(p.conn):
