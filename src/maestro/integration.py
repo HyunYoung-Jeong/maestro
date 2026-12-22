@@ -178,6 +178,9 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
     out-of-scope or uncommitted changes, and `missing_evidence` (record kept) when a check did not pass.
     Refused while an open question blocks the task (a new candidate would make its answer stale), and,
     with a pinned `plan_version`, once another plan version replaced it (`plan_changed`)."""
+    if held := reviews.hold_recovery(root, conn, run_id):
+        raise MaestroError("the approved evidence recovery is for another candidate than the worktrees hold",
+                           code=reviews.EVIDENCE, moved=held["moved"], next_command=held["next_command"])
     run = store.get_run(conn, run_id)
     if plan_version is not None and run["plan_version"] != plan_version:
         raise MaestroError(f"plan v{run['plan_version']} replaced v{plan_version}", code="plan_changed")
@@ -344,6 +347,24 @@ def current_problems(root: Path, conn, run, plan, integ) -> list[dict]:
         if tid in inputs and inputs[tid]["candidate_id"] != inp["candidate_id"]:
             problems.append({"task_id": tid, "reason": "input_replaced", "reviewed": inp["candidate_id"],
                              "latest": inputs[tid]["candidate_id"]})
+    return problems + _integration_moved(root, run, integ)
+
+
+def moved(root: Path, conn, run, integ) -> list[dict]:
+    """How the worktrees no longer hold the integrated candidate `integ` and the inputs it was made of, whatever
+    the checks config and the ready records say now ([]: they do)."""
+    out = []
+    for tid, inp in _record(conn, root, run, integ, checks_sha(root, reviews.plan_of(conn, root, run)))["inputs"].items():
+        state = _wt_state(_wt(root, run["run_id"], tid))
+        if state is None or state[0] != inp["candidate_sha"] or state[1]:
+            out.append({"task_id": tid, "reason": "worktree_missing" if state is None else "input_changed",
+                        "reviewed_sha": inp["candidate_sha"], "head": state and state[0]})
+    return out + _integration_moved(root, run, integ)
+
+
+def _integration_moved(root: Path, run, integ) -> list[dict]:
+    """The integration worktree is on its own branch, whose tip is exactly `integ`, clean; else what differs."""
+    problems = []
     iwt = _wt(root, run["run_id"], INTEGRATION)
     state, branch = _wt_state(iwt), f"refs/heads/maestro/{run['run_id']}/{INTEGRATION}"
     if state is None:
@@ -492,6 +513,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
             return reviews._jobs_out(run_id, run["state"], current, existing=True)
         raise MaestroError(f"review needs an implementing run (state {run['state']})", code="invalid_state",
                            state=run["state"], next_command=reviews.next_command(conn, run_id))
+    if held := reviews.hold_recovery(root, conn, run_id):
+        return held
     slots = review_routing.required_slots(plan)
     reviews._check_roles(conn, root, run, [f"{s['reviewer']}_reviewer" for s in slots])
     checks_cfg, ck = checks_snapshot(root, plan)
@@ -521,6 +544,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     if cand["candidate_sha"] != verified:
         raise MaestroError("the integration worktree changed during verification; nothing frozen, retry",
                            code="version_conflict", verified=verified, head=cand["candidate_sha"])
+    if held := reviews.hold_recovery(root, conn, run_id, cand):
+        return held
     record = {"schema_version": 1, "run_id": run_id, "plan_version": versions[0], "candidate_id": cand["candidate_id"],
               "candidate_sha": cand["candidate_sha"], "base_sha": run["base_sha"], "checks_sha256": ck,
               "inputs": {t: {"candidate_id": r["candidate_id"], "candidate_sha": r["candidate_sha"]}

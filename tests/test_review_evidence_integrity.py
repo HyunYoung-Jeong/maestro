@@ -217,6 +217,108 @@ def test_records_of_released_runtimes_still_complete(repo, reviewer, monkeypatch
     assert out["state"] == "done", out
 
 
+# --- F-03: a recovery is for one candidate ------------------------------------------------------------------
+
+def rounds(conn, run_id):
+    return conn.execute("SELECT MAX(round) FROM review_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+
+
+def reviewed(conn, run_id):
+    return {r[0] for r in conn.execute("SELECT candidate_id FROM review_jobs WHERE run_id=?", (run_id,))}
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("by", ["question", "file"])
+def test_a_changed_worktree_stops_an_approved_recovery(repo, reviewer, when, by):
+    run_id, conn, out = parked_gap(repo, reviewer)
+    [park] = events(conn, run_id, "decision_required")
+    assert park["candidate_sha"] == final_sha(conn, run_id, "T-1") and park["candidate_id"]
+    tree = wt(repo, run_id)
+
+    def approve(out, n=0):
+        if by == "question":
+            pick(repo, conn, run_id, out, "retry")
+        else:
+            reviews.decide_run(repo.root, conn, run_id, {"decision": f"recovered {n}"})
+    if when == "before":
+        commit(tree, "src/resume.py", V2 + "# other\n")
+    approve(out)
+    if when == "after":
+        commit(tree, "src/resume.py", V2 + "# other\n")
+    out = go(repo, run_id)
+    assert out["state"] == "needs_decision" and out["decision_reason"] == "evidence_incomplete", out
+    assert rounds(conn, run_id) == 1 and calls(conn, run_id, "claude_lead") == 1     # nothing went on by itself
+    q = questions._q(conn, run_id, out["outcome"]["question_id"])
+    assert park["candidate_sha"][:12] in q["text"]                                   # which commit to restore
+    undo(tree)
+    approve(out, 1)
+    assert go(repo, run_id)["state"] == "done" and rounds(conn, run_id) == 2
+    assert reviewed(conn, run_id) == {park["candidate_id"]}
+
+
+def test_a_dismissal_does_not_carry_over_to_a_changed_worktree(repo, reviewer):
+    run_id, conn, out = parked_gap(repo, reviewer)
+    commit(wt(repo, run_id), "src/resume.py", V2 + "# other\n")
+    pick(repo, conn, run_id, out, "dismiss_findings")
+    assert state(conn, run_id) == "needs_decision" and rounds(conn, run_id) == 1
+    assert not events(conn, run_id, "findings_dismissed")
+
+
+def test_a_commit_that_lands_while_the_candidate_is_frozen_is_not_reviewed(repo, reviewer, monkeypatch):
+    run_id, conn, out = parked_gap(repo, reviewer)
+    pick(repo, conn, run_id, out, "retry")
+    real = workspace.freeze_candidate
+
+    def freeze(*a, **kw):
+        commit(wt(repo, run_id), "src/resume.py", V2 + "# late\n")
+        return real(*a, **kw)
+    monkeypatch.setattr(workspace, "freeze_candidate", freeze)
+    out = go(repo, run_id)
+    assert out["decision_reason"] == "evidence_incomplete" and out["state"] == "needs_decision", out
+    assert rounds(conn, run_id) == 1
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("task,rel", [("T-2", "src/b/b.py"), ("integration", "src/a/a.py")])
+def test_parallel_recovery_is_pinned_too(repo, reviewer, when, task, rel):
+    slots = [INDEP, {**INDEP, "slot_id": "R-2", "scope_id": "T-2", "reviewer": "claude"}]
+    run_id, conn, out = parked_gap(repo, reviewer, slots=slots, setup=setup_c, scenario={
+        "claude_lead": {"write": {"src/a/a.py": A1}}, "codex_lead": {"write": {"src/b/b.py": B1}}})
+    [park] = events(conn, run_id, "decision_required")
+    assert park["candidate_sha"] == final_sha(conn, run_id, "integration")
+    tree = wt(repo, run_id, task)
+    if when == "before":
+        commit(tree, rel, "# other\n")
+    pick(repo, conn, run_id, out, "retry")
+    if when == "after":
+        commit(tree, rel, "# other\n")
+    out = go(repo, run_id)
+    assert out["state"] == "needs_decision" and out["decision_reason"] == "evidence_incomplete", out
+    assert rounds(conn, run_id) == 1
+    undo(tree)
+    pick(repo, conn, run_id, out, "retry")
+    out = go(repo, run_id)
+    assert out["state"] == "done" and rounds(conn, run_id) == 2, out
+    assert reviewed(conn, run_id) == {park["candidate_id"]} and calls(conn, run_id, method="implement") == 2
+
+
+def test_a_recovery_whose_check_now_fails_goes_to_the_lead_as_usual(repo, reviewer, monkeypatch):
+    """The pin holds until the runtime itself has a reason for another candidate."""
+    flag = repo.root.parent / "fail-v2"
+    check = [sys.executable, "-c", f"import os,sys; sys.exit(os.path.exists({str(flag)!r}) and "
+             "'again' not in open('src/resume.py').read())"]
+
+    def damage(conn, run_id):
+        log_of(repo, conn, run_id).unlink()
+        flag.write_text("")
+    reviewer(lambda packet_dir, prompt: [])
+    run_id, conn, out = damaged(repo, reviewer, monkeypatch, damage, check=check)
+    repo.write("orchestration/scenario.json", json.dumps({"claude_lead": {"write": {"src/resume.py": V2 + "# again\n"}}}))
+    pick(repo, conn, run_id, out, "retry")
+    out = go(repo, run_id)
+    assert out["state"] == "done" and calls(conn, run_id, "claude_lead") == 2, out
+
+
 # --- F-04: the aware reviewer knows which commit the evidence must be for -------------------------------------
 
 def test_an_aware_reviewer_gets_the_runtimes_candidate_sha(repo, reviewer):

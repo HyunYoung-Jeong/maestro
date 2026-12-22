@@ -628,15 +628,18 @@ def ensure_checkpoint(root: Path, conn, run_id: str) -> dict | None:
         options = []
     else:
         templates = CHECKPOINT_OPTIONS.get(reason, ["retry"])
-        if reason == reviews.EVIDENCE:  # recovery is another review round; damaged records are not a matter of opinion
+        if reason == reviews.EVIDENCE:  # recovery is another review round; a damaged record or another commit is no matter of opinion
             templates = ["retry" if info["round"] < info["max_review_rounds"] else "extra_review_round"] + \
-                ([] if info["evidence"] else ["dismiss_findings"])
+                ([] if info["evidence"] or info.get("moved") else ["dismiss_findings"])
         options = [{"template": t} for t in templates + ["hold"]]
     detail = []
     for f in info.get("findings") or []:
         detail.append(f"- {f.get('scope_id', '')} {f.get('id')} [{f.get('severity')}] {f.get('location', '')}")
     for e in info.get("evidence") or []:
         detail.append(f"- 근거 {e.get('check') or '검증 기록'}: {e['reason']}" + (f" ({e['path']})" if e.get("path") else ""))
+    for m in info.get("moved") or []:
+        detail.append(f"- 작업 트리 {m.get('task_id')}이(가) 복구 대상 후보 {info['candidate_sha'][:12]}와 다릅니다 ({m['reason']}). "
+                      f"{(m.get('reviewed_sha') or info['candidate_sha'])[:12]} 커밋으로 되돌린 뒤 다시 시도하세요")
     for c in info.get("checks") or []:
         if c.get("status") != "passed":
             detail.append(f"- 검사 {c.get('check')}: {c.get('status')} ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})")

@@ -1652,6 +1652,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     slots = review_routing.required_slots(plan)
     _check_roles(conn, root, run, [f"{s['reviewer']}_reviewer" for s in slots])
     wt = root / ".maestro" / "worktrees" / run_id / task["task_id"]
+    if held := hold_recovery(root, conn, run_id):
+        return held
     if not wt.is_dir():
         raise MaestroError("the lead has no worktree yet", code="no_worktree",
                            next_command=f"{FLOW} context {run_id} --task {task['task_id']}")
@@ -1661,6 +1663,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     frozen = workspace.freeze_candidate(root, rd, run_id, task["task_id"], run["base_sha"], wt,
                                         task["owned_paths"], plan_version=versions[0])  # out-of-scope -> paths, no job
     cand = frozen["candidate"]
+    if held := hold_recovery(root, conn, run_id, cand):  # a commit that landed since
+        return held
     with store.tx(conn):
         cur = _pinned(conn, run_id, versions, ("implementing", "validating"))
         record_candidate(conn, run_id, versions[0], task["task_id"], run["base_sha"], frozen)
@@ -1993,14 +1997,18 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     gaps = {j["job_id"]: _open_gaps(conn, root, j) for j in jobs}
     parked = _park_reason(conn, run_id) if decided else None
     problems = [] if statuses else evidence_problems(root, conn, run_id, plan, latest["candidate_sha"], val)
-    if parked == EVIDENCE and ruling == "dismiss":  # a person: the evidence is enough as it is
+    moved = _moved(root, conn, run, plan, latest) if not statuses and (
+        problems or any(gaps.values()) or parked == EVIDENCE) else []
+    if parked == EVIDENCE and ruling == "dismiss" and not moved:  # a person: the evidence is enough as it is
         _dismiss(conn, run_id, [{"job_id": i, "finding_id": f["id"]} for i, fs in gaps.items() for f in fs])
         gaps = {}
-    if not statuses and (problems or any(gaps.values())):
-        # nothing to fix, but nothing shows it works either
-        info = {**info, "evidence": problems, "max_review_rounds": max_rounds,
+    if not statuses and (problems or moved or any(gaps.values())):
+        # nothing to fix, but nothing shows it works either. The person decides about this candidate: once a
+        # worktree holds another one, no answer goes on by itself (hold_recovery checks it again later)
+        info = {**info, "evidence": problems, "moved": moved, "max_review_rounds": max_rounds,
+                "candidate_id": latest["candidate_id"], "candidate_sha": latest["candidate_sha"],
                 "findings": [_finding_view(j, f) for j in jobs for f in gaps.get(j["job_id"], [])]}
-        if ruling == "dismiss" or parked not in (EVIDENCE, "review_budget_exhausted"):
+        if moved or ruling == "dismiss" or parked not in (EVIDENCE, "review_budget_exhausted"):
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": EVIDENCE})
             return
         # a person had it recovered: the same candidate is validated (damaged evidence is made again) and
@@ -2043,6 +2051,53 @@ def _park_reason(conn, run_id: str) -> str | None:
     row = conn.execute("SELECT payload FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq DESC LIMIT 1",
                        (run_id,)).fetchone()
     return row and json.loads(row[0]).get("reason")
+
+
+def _moved(root: Path, conn, run, plan: dict, latest) -> list[dict]:
+    """How the worktrees no longer hold the reviewed candidate `latest` ([]: they do)."""
+    if plan["mode"] == "parallel":
+        from . import integration  # late: integration imports this module
+        return integration.moved(root, conn, run, latest)
+    return [p for p in _lead_problems(root, run, plan, latest, None) if p["reason"] != "checks_changed"]
+
+
+def _recovery_pin(conn, run_id: str) -> dict | None:
+    """The approved evidence recovery the run is in (its rework_required payload, which names the candidate),
+    or None: over once its review round started, the plan changed, or the runtime itself has a reason for
+    another candidate (a lead's commit, or a check that ran and failed)."""
+    for e in conn.execute("SELECT type, payload FROM events WHERE run_id=? AND type IN ('rework_required',"
+                          " 'validation_passed','spec_or_plan_changed','lead_committed','validation_failed','task_ready')"
+                          " ORDER BY seq DESC", (run_id,)):
+        p = json.loads(e["payload"])
+        if e["type"] == "task_ready" and not _fixable(p.get("missing_evidence") or []):
+            continue
+        if e["type"] == "validation_failed" and p.get("reason") == "checks_not_passed" and not _fixable(p["checks"]):
+            continue  # the check could not run (the environment): still the same recovery
+        return p if e["type"] == "rework_required" and p.get("reason") == "evidence_recovery" else None
+    return None
+
+
+def hold_recovery(root: Path, conn, run_id: str, frozen: dict | None = None) -> dict | None:
+    """An approved evidence recovery validates and reviews one candidate (ADR-0027). If a worktree holds
+    another one, or `frozen` (the candidate just frozen) is another one, the run is parked again and nothing
+    goes on by itself. Returns the parked result, or None to go on."""
+    run, pin = store.get_run(conn, run_id), _recovery_pin(conn, run_id)
+    if pin is None or run["state"] not in ("implementing", "validating"):
+        return None
+    plan = plan_of(conn, root, run)
+    moved = _moved(root, conn, run, plan, latest_candidate(conn, run_id, run["plan_version"], review_task(plan)))
+    if frozen is not None and frozen["candidate_id"] != pin["candidate_id"]:
+        moved = moved or [{"task_id": frozen["task_id"], "reason": "candidate_changed",
+                           "reviewed_sha": pin["candidate_sha"], "head": frozen["candidate_sha"]}]
+    if not moved:
+        return None
+    info = {"reason": EVIDENCE, **{k: pin[k] for k in ("candidate_id", "candidate_sha", "round")}, "moved": moved,
+            "evidence": [], "findings": [], "max_review_rounds": _limits(conn, run_id, plan)[0]}
+    with store.tx(conn):
+        _pinned(conn, run_id, (run["plan_version"], run["brief_version"]), ("implementing", "validating"))
+        store.apply_transition(conn, run_id, "decision_required", info)
+    return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
+            "next_command": next_command(conn, run_id)}
 
 
 def finding_ruling(conn, run_id: str) -> str | None:
