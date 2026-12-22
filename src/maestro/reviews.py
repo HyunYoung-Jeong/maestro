@@ -1946,6 +1946,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
             _rebind(conn, root, run, rel, question, approve)
             return {"run_id": run_id, "state": run["state"], "path": rel, "idempotent": True}
         approve = [_bind_fallback(conn, root, run, a) for a in approve]
+        superseded = []
         digest, _ = write_once(_run_dir(root, run_id) / rel, data)
         store.record_artifact(conn, run_id, rel, digest)
         store.append_event(conn, run_id, "run_decision_recorded",
@@ -1955,9 +1956,13 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         autopilot.schedule(conn, run_id, rel, "run decision recorded")
         if run["state"] == "needs_decision":
             from . import questions  # late: questions imports this module
-            questions.supersede_checkpoint(conn, run_id)  # the park's own question is answered by this file
+            superseded = questions.supersede_checkpoint(conn, run_id, question)  # answered by this file
             store.apply_transition(conn, run_id, "decision_resolved", {"path": rel})
             _evaluate(conn, root, run_id, decided=True)
+        state = store.get_run(conn, run_id)["state"]
+    if superseded:  # resumes that waited only on that question go now, once (ADR-0007)
+        from . import questions
+        questions.consume_resumes(root, conn, run_id)
         state = store.get_run(conn, run_id)["state"]
     return {"run_id": run_id, "state": state, "path": rel, "idempotent": False,
             "next_command": next_command(conn, run_id)}

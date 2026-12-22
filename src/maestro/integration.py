@@ -154,7 +154,7 @@ def _retry_decided_after(conn, run_id: str, task_id: str, candidate_id: str) -> 
                                                           and p.get("candidate_id") == candidate_id)(json.loads(e["payload"]))]
     after = max(seqs or [0])
     if conn.execute("SELECT 1 FROM events WHERE run_id=? AND type='run_decision_recorded' AND seq>? AND"
-                    " json_extract(payload, '$.question') IS NULL", (run_id, after)).fetchone():
+                    " json_extract(payload, '$.path') LIKE 'decisions/run-%'", (run_id, after)).fetchone():
         return True  # a person resolved the park with a decision file (`flow decide --file`): retry, as above
     for q in conn.execute("SELECT q.options, d.choice, d.question_id FROM questions q JOIN question_decisions d"
                           " USING (run_id, question_id) WHERE q.run_id=?", (run_id,)):
