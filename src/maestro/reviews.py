@@ -1954,6 +1954,8 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
         from . import autopilot  # late: the follow-up is owed in the same transaction as the decision
         autopilot.schedule(conn, run_id, rel, "run decision recorded")
         if run["state"] == "needs_decision":
+            from . import questions  # late: questions imports this module
+            questions.supersede_checkpoint(conn, run_id)  # the park's own question is answered by this file
             store.apply_transition(conn, run_id, "decision_resolved", {"path": rel})
             _evaluate(conn, root, run_id, decided=True)
         state = store.get_run(conn, run_id)["state"]

@@ -148,6 +148,21 @@ def supersede_old(conn, run_id: str, brief_version: int, plan_version: int) -> i
                         (store.now(), run_id, brief_version, plan_version)).rowcount
 
 
+def supersede_checkpoint(conn, run_id: str) -> list[str]:
+    """Inside the tx of a run decision (`flow decide --file`) that resolves a park: the checkpoint question
+    asked for that park has its answer now, so it stops blocking and a later answer to it is stale."""
+    park = conn.execute("SELECT MAX(seq) FROM events WHERE run_id=? AND type='decision_required'",
+                        (run_id,)).fetchone()[0]
+    ids = [r[0] for r in conn.execute("SELECT question_id FROM questions WHERE run_id=? AND park_seq=? AND state IN"
+                                      " ('open','held') ORDER BY n", (run_id, park))] if park is not None else []
+    if ids:
+        conn.execute(f"UPDATE questions SET state='superseded', updated_at=? WHERE run_id=? AND question_id IN"
+                     f" ({','.join('?' * len(ids))})", (store.now(), run_id, *ids))
+        store.append_event(conn, run_id, "checkpoint_superseded", {"questions": ids, "park_seq": park,
+                                                                   "by": "run_decision"})
+    return ids
+
+
 # --- options ----------------------------------------------------------------------------------------
 
 def _norm(s: str) -> str:
