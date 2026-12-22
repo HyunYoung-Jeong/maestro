@@ -216,7 +216,7 @@ def _tracked(root: Path, path: Path, base_sha: str | None = None) -> bool:
 def frozen(root: Path, run_id: str, plan_version: int) -> dict:
     """The frozen registry of a plan version ({} if none was frozen), read against its recorded hash."""
     rel = f"data-v{plan_version}.json"
-    conn = store.connect(root / ".maestro")
+    conn = store.connect_readonly(root / ".maestro")
     try:
         if store.artifact_sha(conn, run_id, rel) is None:
             return {}

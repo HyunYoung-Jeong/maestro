@@ -161,6 +161,26 @@ SCHEMA_VERSION = 4  # 2: specialist_jobs.timeout_s replaces lease_s; 3: slack_ou
 # 4: Slack conversation with Neon (slack_voice, slack_turns, slack_inbox.context)
 
 
+def _check_version(conn, state_dir: Path) -> None:
+    if (v := conn.execute("PRAGMA user_version").fetchone()[0]) != SCHEMA_VERSION:
+        conn.close()
+        raise MaestroError(f"{state_dir / 'state.sqlite3'} has state schema v{v}, this maestro needs "
+                           f"v{SCHEMA_VERSION}: recreate .maestro state (move it aside and start a new run)",
+                           code="schema_outdated", found=v, expected=SCHEMA_VERSION)
+
+
+def connect_readonly(state_dir: Path) -> sqlite3.Connection:
+    """The existing state DB for a view: SQLite refuses every write, and nothing is created or upgraded (only
+    its own -shm/-wal side files may appear, as for any reader). Raises no_state if there is no DB."""
+    path = state_dir.absolute() / "state.sqlite3"
+    if not path.is_file():
+        raise MaestroError(f"{state_dir} holds no Maestro state: no run was started in this project", code="no_state")
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=10)
+    conn.row_factory = sqlite3.Row
+    _check_version(conn, state_dir)
+    return conn
+
+
 def connect(state_dir: Path) -> sqlite3.Connection:
     state_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(state_dir / "state.sqlite3", isolation_level=None, timeout=10)
@@ -170,11 +190,7 @@ def connect(state_dir: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")  # stamped first: a racing opener sees it
-    elif (v := conn.execute("PRAGMA user_version").fetchone()[0]) != SCHEMA_VERSION:
-        conn.close()
-        raise MaestroError(f"{state_dir / 'state.sqlite3'} has state schema v{v}, this maestro needs "
-                           f"v{SCHEMA_VERSION}: recreate .maestro state (move it aside and start a new run)",
-                           code="schema_outdated", found=v, expected=SCHEMA_VERSION)
+    _check_version(conn, state_dir)
     conn.executescript(SCHEMA)
     from . import (autopilot, decisions, integration, memory_bridge, neon_chat, questions, reporting,  # late:
                    slack_bridge, specialists)  # they import this module

@@ -134,3 +134,37 @@ def test_the_real_pane_refreshes_by_itself_and_reattaching_starts_nothing(repo):
         assert {r[0] for r in conn.execute("SELECT method FROM invocations")} == {"classify"}   # the question's own
     finally:
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+@pytest.mark.parametrize("cmd", [("status", "r-000000000000", "--watch", "--once"), ("status", "r-000000000000", "--watch"),
+                                 ("tail", "r-000000000000", "--adapter", "claude", "--once"),
+                                 ("watch", "r-000000000000", "--once")])
+def test_a_view_creates_nothing_in_a_project_without_state(repo, cmd):
+    """The CLI views read the state DB of a project; one that was never used has none, and still has none after."""
+    state_dir = repo.root / ".maestro"
+    shutil.rmtree(state_dir, ignore_errors=True)
+    repo._capsys.readouterr()
+    assert main(list(cmd)) != 0
+    assert "no_state" in repo._capsys.readouterr().out and not state_dir.exists()
+
+
+def test_viewing_leaves_the_state_file_byte_for_byte(repo):
+    run_id, conn = single(repo, LEAD, check=[sys.executable, "-c", "pass"])
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    db = repo.root / ".maestro" / "state.sqlite3"
+    before = (db.read_bytes(), db.stat().st_mtime_ns)
+    once(repo, run_id)
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    ro = store.connect_readonly(repo.root / ".maestro")
+    with pytest.raises(sqlite3.OperationalError):
+        ro.execute("DELETE FROM runs")
+
+
+def test_a_view_does_not_upgrade_an_older_state(repo):
+    run_id, conn = single(repo, LEAD)
+    conn.execute("PRAGMA user_version=3")
+    conn.close()
+    repo._capsys.readouterr()
+    assert main(["status", run_id, "--watch", "--once"]) != 0
+    assert "schema_outdated" in repo._capsys.readouterr().out

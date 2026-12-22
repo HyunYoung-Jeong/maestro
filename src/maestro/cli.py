@@ -35,10 +35,11 @@ FLOW = "./dev/flow"
 
 
 class Project:
-    def __init__(self, cwd: Path):
+    def __init__(self, cwd: Path, view: bool = False):
+        """`view`: only look (a read-only connection; a project without state stays without)."""
         self.root = ctx.project_root(cwd)
         self.state_dir = self.root / ".maestro"
-        self.conn = store.connect(self.state_dir)
+        self.conn = (store.connect_readonly if view else store.connect)(self.state_dir)
 
     def project_id(self) -> str:
         path = self.state_dir / "project.json"
@@ -632,18 +633,18 @@ def main(argv: list[str] | None = None) -> int:
             p = Project(Path.cwd())
             return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
         elif args.cmd == "watch":
-            return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
+            return watch(Project(Path.cwd(), view=True), args.run_id, args.once, args.from_seq)
         elif args.cmd == "status" and (args.watch or args.once):
             if not args.watch:
                 raise MaestroError("--once needs --watch", code="invalid_input")
             from .live import follow_board
-            p = Project(Path.cwd())
+            p = Project(Path.cwd(), view=True)
             p.run(args.run_id)  # unknown run -> error
             follow_board(p.root, p.conn, args.run_id, args.once)
             return 0
         elif args.cmd == "tail":
             from .live import follow
-            p = Project(Path.cwd())
+            p = Project(Path.cwd(), view=True)
             p.run(args.run_id)  # unknown run -> error
             follow(reviews._run_dir(p.root, args.run_id), args.adapter,
                    lambda: p.run(args.run_id)["state"] in TERMINAL, out=lambda s: print(s, flush=True),
