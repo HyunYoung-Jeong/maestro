@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import reviews, specialists, store
+from . import review_routing, reviews, specialists, store
 
 NR = "not reported"
 
@@ -159,13 +159,16 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
                 after = (f"round {nxt[0]['round']} on `{_short(cand_sha.get(nxt[0]['candidate_id']))}`: "
                          + ("re-reported" if again else "not re-reported (same criterion and location)"))
             fix = verified.get((j["job_id"], f["id"]))
-            rows.append([f["id"], j["job_id"], j["round"], f["severity"], f["criterion"], f["location"],
-                         ans["status"] if ans else "no response recorded", after,
+            kind = f.get("kind", "defect")
+            unanswered = "not a fix: withheld from this blind reviewer" if j["level"] == "L0" else "not a fix: evidence"
+            rows.append([f["id"], j["job_id"], j["round"], kind, f["severity"], f["criterion"], f["location"],
+                         ans["status"] if ans else unanswered if kind == review_routing.MISSING_EVIDENCE
+                         else "no response recorded", after,
                          f"verified on `{_short(fix)}`" if fix else "not verified"])
     L += ["## Findings and their handling", "",
           "The response is the status the lead recorded (accepted = will fix); a fix counts as verified only when a "
           "later candidate passed its checks and its own review completed the run (`findings_fix_verified`).", ""] + _table(
-        ["Finding", "Job", "Round", "Severity", "Criterion", "Location", "Recorded response", "Next review",
+        ["Finding", "Job", "Round", "Kind", "Severity", "Criterion", "Location", "Recorded response", "Next review",
          "Fix (findings_fix_verified)"],
         rows) + [""]
 

@@ -2,7 +2,7 @@
 
 Scenario: {(role, n): step, role: step} where n is the 1-based call number for that role
 (reviews and implements counted separately); the role-only key is the default. A step is
-    {"findings": [...]}            review result (validated against the schema)
+    {"findings": [...]}            review result (validated against the schema; `kind` defaults to defect)
     {"verdicts": [...]}             reveal/reconciliation verdicts on earlier findings
     {"failure": "<kind>"}           any of base.FAILURES
     {"delay": seconds}              sleeps; >= budget.timeout_s yields "timeout"
@@ -21,7 +21,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .base import Budget, InvocationResult, check_payload, new_result
+from .base import FINDINGS_SCHEMA, Budget, InvocationResult, check_payload, new_result
 
 
 def _inside(worktree: Path, rel: str) -> Path | None:
@@ -104,6 +104,8 @@ class FakeAdapter:
         if res.failure:
             return res
         payload = {"findings": step.get("findings", [])}
+        if Path(schema).name != FINDINGS_SCHEMA.name and isinstance(payload["findings"], list):  # v2: `kind` (ADR-0027)
+            payload["findings"] = [{"kind": "defect", **f} if isinstance(f, dict) else f for f in payload["findings"]]
         if "verdicts" in step or Path(schema).name.startswith("review-verdicts"):
             payload["verdicts"] = step.get("verdicts", [])  # reveal/reconciliation (spec 4.10)
         return check_payload(res, payload, schema)

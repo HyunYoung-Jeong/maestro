@@ -43,7 +43,7 @@ from pathlib import Path
 from . import MaestroError
 from . import data as data_registry
 from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
-from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
+from .adapters import ADAPTERS, Budget, FakeAdapter
 from .adapters import base as adapter_base
 from .adapters.base import kill_attempt_groups, new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
@@ -572,7 +572,7 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
                                                           ".json"), j["scope_id"])
              if not packets.has_secret(f, canaries)]
     prompt = prompts.reviewer(pk, focus) if initial else prompts.phase_reviewer(pk, j["phase"], focus)
-    schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
+    schema = review_routing.FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", spec["role"], name,
                                                   real_cap(conn, root, run_id))
@@ -703,7 +703,8 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT NULL"
                        " ORDER BY id DESC LIMIT 1",
                        (run_id, cand["candidate_id"])).fetchone()
-    evidence = {"checks.json": checks_evidence(json.loads(val[0]) if val else [])}
+    evidence = {"checks.json": checks_evidence(json.loads(val[0]) if val else [  # said, and it blocks completion
+        {"check": None, "candidate_sha": cand["candidate_sha"], "status": "not_run", "reason": "no recorded validation"}])}
     tree = _checkout(root, run_id, cand)
     try:
         specs = []
@@ -1148,7 +1149,7 @@ def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, lo
         fcntl.flock(lock, fcntl.LOCK_EX)
         for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
             rec = json.loads(prev.read_text())
-            if rec.get("status") == "passed":
+            if rec.get("status") == "passed" and not _record_problems(_run_dir(root, run_id), rec):
                 return rec
         return _detached_locked(root, run_id, res, cmd, entry, d, env)
 
@@ -1323,6 +1324,52 @@ def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None, us
             f"{r['metric']} " + (f"spread {r['spread_exact']} > tolerance {r['tolerance']!r}" if r["spread"] is not None
                                  else "missing or different across replicates") for r in off[:10])}
     return rec
+
+
+MAX_REHASH_BYTES = 8 * 1024 * 1024
+
+
+def _record_problems(run_dir: Path, rec: dict) -> list[dict]:
+    """What is missing or changed of the files one check record names: every log, output and metrics file of
+    it and its replicates. A record without a digest (an older run) is only looked up.
+    ponytail: an output over MAX_REHASH_BYTES is compared by size, not hashed again (completion holds the
+    write lock); hash them outside the transaction if a same-size change of a big file must be caught."""
+    out = []
+
+    def look(kind: str, rel: str, digest, size=None):
+        p, why = run_dir / rel, None
+        if p.is_symlink() or not p.is_file():
+            why = "missing"
+        elif size is not None and p.stat().st_size != size or digest and p.stat().st_size <= MAX_REHASH_BYTES \
+                and sha256(p.read_bytes()) != digest:
+            why = "changed"
+        if why:
+            out.append({"check": rec.get("check"), "reason": f"{kind}_{why}", "path": rel})
+    for r in rec.get("replicates") or [rec]:
+        if r.get("log"):
+            look("log", r["log"], r.get("log_sha256"))
+        for o in r.get("outputs") or []:
+            look("output", f"{r['outputs_dir']}/{o['path']}", o["sha256"], o["bytes"])
+    return out
+
+
+def evidence_problems(root: Path, run_id: str, plan: dict, candidate_sha: str, val) -> list[dict]:
+    """Why the recorded validation `val` (a row, or None) cannot stand as the execution evidence of
+    `candidate_sha` ([] if it can), from the records and files alone, never from what a reviewer wrote
+    (ADR-0027): no validation, a required check without a passed result, a result of another commit, or a
+    log or output that is gone or no longer the bytes that were hashed when the check ran."""
+    if val is None:
+        return [{"reason": "no_validation"}]
+    checks, out = json.loads(val["results"]), []
+    seen = {c.get("check") for c in checks}
+    out += [{"check": cid, "reason": "check_missing"} for cid in plan["integration"]["checks"] if cid not in seen]
+    for c in checks:
+        if c.get("candidate_sha", candidate_sha) != candidate_sha:
+            out.append({"check": c.get("check"), "reason": "candidate_sha_mismatch", "found": c["candidate_sha"]})
+        if c.get("status") != "passed":
+            out.append({"check": c.get("check"), "reason": "not_passed"})
+        out += _record_problems(_run_dir(root, run_id), c)
+    return out or ([] if val["passed"] else [{"reason": "not_passed"}])
 
 
 def _data_ready(root: Path, entry: dict) -> tuple[list[dict], dict | None]:
@@ -1552,10 +1599,11 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     run_id = run["run_id"]
     # a passed validation of this candidate under this check config (a drive stopped before scheduling its
     # reviews) is reused: the checks, and any experiment they run, never run twice (ADR-0022)
-    prev = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
+    prev = conn.execute("SELECT results, passed FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
                         " AND passed=1 AND id<>? ORDER BY id DESC LIMIT 1",
                         (run_id, cand["candidate_id"], sha256(canonical_json(checks_cfg)), claim)).fetchone()
-    if prev and not data_unchanged(root, checks_cfg):  # the evidence was for other data: run (and refuse) again
+    if prev and (not data_unchanged(root, checks_cfg)  # the evidence was for other data: run (and refuse) again
+                 or evidence_problems(root, run_id, plan, cand["candidate_sha"], prev)):  # damaged: made again
         prev = None
     checks = json.loads(prev[0]) if prev else \
         _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg, compute_approved(conn, run_id))
@@ -1673,11 +1721,11 @@ ACTION_SEVERITIES = ("blocking", "major")
 ARGV_PROMPT_MAX = 128 * 1024 - 1 if sys.platform.startswith("linux") else 768 * 1024  # a minor finding is reported but does not force a fix round
 
 
-def _open_findings(conn, root: Path, j) -> list[dict]:
-    """The findings of job `j` that still need action: blocking or major, and not retracted. A later
-    phase of the round (reveal of the same slot, reconciliation of any slot) judges earlier records;
-    the latest phase that judged a finding decides, and it is retracted only if every verdict of
-    that phase says so."""
+def _open(conn, root: Path, j) -> list[tuple[dict, bool]]:
+    """(finding, judged by a later phase) for the findings of job `j` that still need action: blocking or
+    major, and not retracted. A later phase of the round (reveal of the same slot, reconciliation of any
+    slot) judges earlier records; the latest phase that judged a finding decides, and it is retracted only
+    if every verdict of that phase says so."""
     from .review_routing import _ref
     rank = PHASES.index(j["phase"])
     by_phase: dict = {}  # ref -> {phase rank: [verdicts]}
@@ -1687,10 +1735,27 @@ def _open_findings(conn, root: Path, j) -> list[dict]:
             for v in _result(conn, root, x).get("verdicts", []):
                 by_phase.setdefault(v["ref"], {}).setdefault(PHASES.index(x["phase"]), []).append(v["verdict"])
 
-    def retracted(f):
+    out = []
+    for f in _findings(conn, root, j):
         phases = by_phase.get(_ref(j, f["id"]))
-        return bool(phases) and all(v == "retracted" for v in phases[max(phases)])
-    return [f for f in _findings(conn, root, j) if f["severity"] in ACTION_SEVERITIES and not retracted(f)]
+        if f["severity"] in ACTION_SEVERITIES and not (phases and all(v == "retracted" for v in phases[max(phases)])):
+            out.append((f, bool(phases)))
+    return out
+
+
+def _open_findings(conn, root: Path, j) -> list[dict]:
+    """The open defects of job `j`: the author answers each one and the lead fixes it. A record without a
+    `kind` (written before ADR-0027) is a defect."""
+    return [f for f, _ in _open(conn, root, j) if f.get("kind") != review_routing.MISSING_EVIDENCE]
+
+
+def _open_gaps(conn, root: Path, j) -> list[dict]:
+    """The open `missing_evidence` findings of job `j` (ADR-0027): review material is missing, so a person
+    has it recovered or dismisses them; never the lead's to fix. A blind (L0) reviewer was denied the
+    evidence on purpose: its gap counts only once a later phase, which has the evidence, upheld it."""
+    dismissed = _dismissed(conn, j["job_id"])
+    return [f for f, judged in _open(conn, root, j) if f.get("kind") == review_routing.MISSING_EVIDENCE
+            and (judged or j["level"] != "L0") and f["id"] not in dismissed]
 
 
 def _round_final(conn, root: Path, run_id: str, j) -> bool:
@@ -1792,7 +1857,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     info = {"round": round_, "statuses": statuses}
     latest = latest_candidate(conn, run_id, run["plan_version"], review_task(plan))
     from . import integration, questions  # late: they import this module
-    val = conn.execute("SELECT passed, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=? AND passed"
+    val = conn.execute("SELECT passed, checks_sha256, results FROM validations WHERE run_id=? AND candidate_id=? AND passed"
                        " IS NOT NULL ORDER BY id DESC LIMIT 1", (run_id, latest["candidate_id"])).fetchone()
     stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" \
         else _lead_problems(root, run, plan, latest, val)
@@ -1804,12 +1869,25 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         statuses = ["accepted" if x == "needs_user" else x for x in statuses]
     if ruling:
         info = {**info, "ruling": ruling}
-    if stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
+    gaps = {j["job_id"]: _open_gaps(conn, root, j) for j in jobs}
+    parked = _park_reason(conn, run_id) if decided else None
+    if parked == EVIDENCE and ruling == "dismiss":  # a person: the evidence is enough as it is
+        _dismiss(conn, run_id, [{"job_id": i, "finding_id": f["id"]} for i, fs in gaps.items() for f in fs])
+        gaps = {}
+    problems = [] if statuses else evidence_problems(root, run_id, plan, latest["candidate_sha"], val)
+    if not statuses and (problems or any(gaps.values())):  # nothing to fix, but nothing shows it works either
+        info = {**info, "evidence": problems, "max_review_rounds": max_rounds,
+                "findings": [_finding_view(j, f) for j in jobs for f in gaps.get(j["job_id"], [])]}
+        if ruling == "dismiss" or parked not in (EVIDENCE, "review_budget_exhausted"):
+            store.apply_transition(conn, run_id, "decision_required", {**info, "reason": EVIDENCE})
+            return
+        # a person had it recovered: the same candidate is validated (damaged evidence is made again) and
+        # reviewed once more, within the review budget; no lead call is owed
+        statuses, info = ["evidence_recovery"], {**info, "reason": "evidence_recovery"}
+    elif stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
         statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if statuses:  # what a person deciding on this park needs to see
-        info = {**info, "findings": [{"scope_id": j["scope_id"], "job_id": j["job_id"],
-                                      **{k: f[k] for k in ("id", "severity", "location", "observed")}}
-                                     for j in jobs for f in _open_findings(conn, root, j)]}
+        info = {"findings": [_finding_view(j, f) for j in jobs for f in _open_findings(conn, root, j)], **info}
     if "needs_user" in statuses and not decided:
         store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "needs_user"})
     elif statuses:
@@ -1829,6 +1907,20 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
                                     "candidate_sha": latest["candidate_sha"]})
+
+
+EVIDENCE = "evidence_incomplete"  # the park of a run whose execution evidence is missing or damaged (ADR-0027)
+
+
+def _finding_view(j, f: dict) -> dict:
+    return {"scope_id": j["scope_id"], "job_id": j["job_id"], "kind": f.get("kind", "defect"),
+            **{k: f[k] for k in ("id", "severity", "location", "observed")}}
+
+
+def _park_reason(conn, run_id: str) -> str | None:
+    row = conn.execute("SELECT payload FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq DESC LIMIT 1",
+                       (run_id,)).fetchone()
+    return row and json.loads(row[0]).get("reason")
 
 
 def finding_ruling(conn, run_id: str) -> str | None:
@@ -2357,6 +2449,12 @@ def _disputed(conn, job_id: str) -> set[str]:
     """Findings of this job that owe no fix: disputed by the author, or dismissed by a person's ruling."""
     row = conn.execute("SELECT doc FROM responses WHERE job_id=? AND stale=0", (job_id,)).fetchone()
     out = {x["finding_id"] for x in json.loads(row[0])["responses"] if x["status"] == "disputed"} if row else set()
+    return out | _dismissed(conn, job_id)
+
+
+def _dismissed(conn, job_id: str) -> set[str]:
+    """Findings of this job a person dismissed."""
+    out = set()
     for (p,) in conn.execute("SELECT e.payload FROM events e JOIN review_jobs j ON j.run_id=e.run_id WHERE j.job_id=?"
                              " AND e.type='findings_dismissed'", (job_id,)):
         out |= {f["finding_id"] for f in json.loads(p)["findings"] if f["job_id"] == job_id}
@@ -2364,9 +2462,14 @@ def _disputed(conn, job_id: str) -> set[str]:
 
 
 def _record_dismissed(conn, run_id: str, jobs, resp, open_ids) -> None:
-    """Inside tx: the needs_user findings a person dismissed, recorded once so later rounds owe no fix."""
-    found = [{"job_id": j["job_id"], "finding_id": r["finding_id"]} for j in jobs for r in resp[j["job_id"]]["responses"]
-             if r["status"] == "needs_user" and r["finding_id"] in open_ids[j["job_id"]]]
+    """Inside tx: the needs_user findings a person dismissed."""
+    _dismiss(conn, run_id, [{"job_id": j["job_id"], "finding_id": r["finding_id"]} for j in jobs
+                            for r in resp[j["job_id"]]["responses"]
+                            if r["status"] == "needs_user" and r["finding_id"] in open_ids[j["job_id"]]])
+
+
+def _dismiss(conn, run_id: str, found: list[dict]) -> None:
+    """Inside tx: findings a person dismissed, recorded once so later rounds owe nothing for them."""
     if found and not any(f in json.loads(p)["findings"] for (p,) in conn.execute(
             "SELECT payload FROM events WHERE run_id=? AND type='findings_dismissed'", (run_id,)) for f in found):
         store.append_event(conn, run_id, "findings_dismissed", {"findings": found})

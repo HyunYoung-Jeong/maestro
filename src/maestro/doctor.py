@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import MaestroError
 from . import context as ctx
-from . import install, memory_bridge, reviews, sandbox, spec, store
+from . import install, memory_bridge, review_routing, reviews, sandbox, spec, store
 from . import model_registry as mr
 from .adapters import FINDINGS_SCHEMA
 from .adapters.base import _validator
@@ -86,11 +86,13 @@ def _fts5_trigram() -> bool:
 
 
 def _schemas() -> dict:
-    _validator(str(FINDINGS_SCHEMA))
     names = ["brief-v2.schema.json", "plan-v3.schema.json"]
     for n in names:
         spec._validator(n)
-    return {"compiled": [*names, FINDINGS_SCHEMA.name]}
+    ours = [FINDINGS_SCHEMA, review_routing.FINDINGS_SCHEMA, review_routing.VERDICTS_SCHEMA]
+    for s in ours:
+        _validator(str(s))
+    return {"compiled": [*names, *(s.name for s in ours)]}
 
 
 def agy_auth() -> dict:

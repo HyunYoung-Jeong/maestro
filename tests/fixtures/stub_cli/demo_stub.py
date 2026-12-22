@@ -28,7 +28,7 @@ except PermissionError:  # sandboxed: the write outside is denied
     record["log_write_denied"] = True
     print(json.dumps({"type": "stub.log", "record": record}))
 BASE = '"""Small statistics helpers."""\n\n\ndef total(xs):\n    return sum(xs)\n\n\ndef mean(xs):\n'
-FINDING = {"id": "F-01", "criterion": "AC-2", "severity": "blocking", "location": "calc/stats.py::mean",
+FINDING = {"id": "F-01", "kind": "defect", "criterion": "AC-2", "severity": "blocking", "location": "calc/stats.py::mean",
            "condition": "mean([])", "expected": "0.0", "observed": "ZeroDivisionError", "evidence": "no guard",
            "verify": "call mean([])"}
 

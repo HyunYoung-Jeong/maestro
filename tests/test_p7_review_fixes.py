@@ -15,7 +15,7 @@ import pytest
 from maestro import MaestroError, integration, review_routing, reviews, sandbox, store, workspace
 from maestro.adapters import FakeAdapter
 from maestro.adapters import base as adapter_base
-from maestro.adapters.base import FINDINGS_SCHEMA, PGID_FILE, check_payload, new_result, run_cli
+from maestro.adapters.base import PGID_FILE, check_payload, new_result, run_cli
 
 from conftest import git
 from test_p7_parallel import A1, A2, B1, SLOTS, commit_in, conn_of, delegation, drive, implement, ready, \
@@ -555,9 +555,10 @@ def test_30_a_damaged_frozen_policy_blocks_a_review_request(repo, spawned):
 
 @pytest.mark.parametrize("fid", ["", "a\nb", " "])
 def test_31_a_finding_id_must_be_usable_in_a_verdict_ref(fid, tmp_path):
-    res = check_payload(new_result("x", {}, "j", None, tmp_path), {"findings": [{**FINDING, "id": fid}]}, FINDINGS_SCHEMA)
+    res = check_payload(new_result("x", {}, "j", None, tmp_path), {"findings": [{**FINDING, "kind": "defect", "id": fid}]},
+                        review_routing.FINDINGS_SCHEMA)
     assert res.failure == "schema_violation"
-    ok = check_payload(new_result("x", {}, "j", None, tmp_path), {"findings": [FINDING], "verdicts": [
+    ok = check_payload(new_result("x", {}, "j", None, tmp_path), {"findings": [{**FINDING, "kind": "defect"}], "verdicts": [
         {"ref": "R-1/initial/F-01", "verdict": "confirmed", "grounds": "g"}]}, review_routing.VERDICTS_SCHEMA)
     assert ok.ok
 

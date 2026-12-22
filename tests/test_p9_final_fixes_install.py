@@ -114,10 +114,10 @@ def test_fast_path_reinstalls_when_a_lazily_imported_module_or_a_file_is_missing
     p = d.bootstrap()
     assert "already installed" not in p.stderr
     assert d.flow("doctor")["runtime"]["commit"] == remote["v1"][0]
-    (site_packages(d) / "maestro" / "schemas" / "review-verdicts-v1.schema.json").unlink()  # data file
+    (site_packages(d) / "maestro" / "schemas" / "review-verdicts-v2.schema.json").unlink()  # data file
     p = d.bootstrap()
     assert "already installed" not in p.stderr
-    assert (site_packages(d) / "maestro" / "schemas" / "review-verdicts-v1.schema.json").exists()
+    assert (site_packages(d) / "maestro" / "schemas" / "review-verdicts-v2.schema.json").exists()
 
 
 # --- item 14: URL comparison ------------------------------------------------------------------------------

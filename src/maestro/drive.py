@@ -22,7 +22,8 @@ uncommitted attempt stops the drive with `lead_call_failed`; another attempt nee
 `--retry-failed-lead` (recorded as `lead_retry_selected`). Failed review jobs are left to
 `resume --restart` (a new call is the user's choice).
 
-Finding policy `answer_accepted` (the only one): every open finding is answered "accepted" (the
+Finding policy `answer_accepted` (the only one): every open finding (a defect; missing evidence is never the
+lead's to fix, ADR-0027) is answered "accepted" (the
 author will fix it) and reaches the lead's next prompt. Nothing is recorded as fixed here: a fix is
 recorded (`findings_fix_verified`) only when a later candidate passes its checks and its own review
 round completes the run. Each answer carries NOTE and a `drive_findings_answered` event, so metrics can
@@ -233,7 +234,8 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
     found, resp = [], None
     for j in jobs:
         findings = reviews._findings(conn, root, j)
-        found += [{"scope_id": j["scope_id"], **{k: f[k] for k in ("id", "severity", "location")}} for f in findings]
+        found += [{"scope_id": j["scope_id"], **{k: f[k] for k in ("id", "severity", "location")},
+                   "kind": f.get("kind", "defect")} for f in findings]
         if conn.execute("SELECT 1 FROM responses WHERE job_id=? AND stale=0", (j["job_id"],)).fetchone():
             continue  # already answered (by a person or an earlier drive): never answered twice
         resp = reviews.respond(root, conn, run_id, {
