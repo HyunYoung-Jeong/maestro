@@ -4,7 +4,8 @@
 
 - **Review roles (ADR-0027):** a blind (L0) reviewer is told that check results are withheld on purpose and judges the implementation, logic, tests and verification method; from L1 on reviewers compare the results with every criterion. What each level sees is unchanged.
 - **Missing evidence is not a defect (ADR-0027):** candidate findings carry `kind` (`defect` or `missing_evidence`; old records are defects). Only defects go to the lead. Evidence withheld by design never costs a fix round; evidence that is really missing, damaged or for another commit parks the run as `evidence_incomplete`, and recovery makes it again.
-- **Live status pane (ADR-0028):** `flow status RUN --watch` is a short, read-only summary that refreshes itself; `start --run` shows it instead of a one-time JSON dump. The JSON of `status` and `questions` is unchanged.
+- **Evidence is checked in full (ADR-0027 amendment):** replicates, exit codes, metrics, the reproduction table, logs and outputs of any size, hashed outside the write lock; damaged records park the run instead of ending it with an exception. A recovery is pinned to its candidate, its decision never reaches a reviewer, and reviewers from L1 on get the candidate SHA apart from the evidence.
+- **Live status pane (ADR-0028):** `flow status RUN --watch` is a short, read-only summary that refreshes itself; `start --run` shows it instead of a one-time JSON dump. The JSON of `status` and `questions` is unchanged. `status --watch`, `tail` and `watch` open the state read-only and create nothing (`no_state` in a project without runs).
 
 ## 0.6.1 — 2026-12-22
 
