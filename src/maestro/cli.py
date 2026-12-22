@@ -2,8 +2,8 @@
 context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
 cancel, start, data, doctor, demo, drive, metrics, slack serve, and the hidden `_run-job`.
 
-Every command prints one JSON object on stdout, except `watch` (one line per event) and
-`slack serve` (one JSON status line per pass). Failures
+Every command prints one JSON object on stdout, except `watch` (one line per event), `tail`,
+`status --watch` (text for a person) and `slack serve` (one JSON status line per pass). Failures
 print {"ok": false, "error": ...} and exit 1.
 """
 
@@ -522,7 +522,12 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--brief", required=True)
     s.add_argument("--plan")
     for name in ("status", "plan", "reviews"):
-        sub.add_parser(name).add_argument("run_id")
+        s = sub.add_parser(name)
+        s.add_argument("run_id")
+        if name == "status":
+            s.add_argument("--watch", action="store_true",
+                           help="a short summary for a person, redrawn when it changes until the run ends (read-only)")
+            s.add_argument("--once", action="store_true", help="with --watch: print the summary once")
     sub.add_parser("models").add_argument("run_id", nargs="?")
     s = sub.add_parser("context")
     s.add_argument("target", nargs="+", metavar="ID | request ID")
@@ -628,6 +633,14 @@ def main(argv: list[str] | None = None) -> int:
             return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
         elif args.cmd == "watch":
             return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
+        elif args.cmd == "status" and (args.watch or args.once):
+            if not args.watch:
+                raise MaestroError("--once needs --watch", code="invalid_input")
+            from .live import follow_board
+            p = Project(Path.cwd())
+            p.run(args.run_id)  # unknown run -> error
+            follow_board(p.root, p.conn, args.run_id, args.once)
+            return 0
         elif args.cmd == "tail":
             from .live import follow
             p = Project(Path.cwd())

@@ -1,4 +1,6 @@
-"""`maestro tail RUN --adapter NAME`: follow one provider's model calls in a run as they happen.
+"""Read-only live views of a run: `maestro tail` (model calls) and `maestro status RUN --watch` (the board).
+
+`maestro tail RUN --adapter NAME`: follow one provider's model calls in a run as they happen.
 
 Every call writes its CLI's stdout to `.maestro/runs/<run>/**/attempts/<attempt>/stdout` with an
 `adapter` file beside it. This follows the newest attempt of one adapter, switches when a newer one
@@ -8,10 +10,14 @@ starts, and prints one short line per event. Read-only: it never changes run sta
 from __future__ import annotations
 
 import json
+import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
+from . import questions, reviews, store
 from .questions import redact
+from .runs import TERMINAL
 
 WIDTH = 160
 
@@ -147,6 +153,77 @@ def follow(run_dir: Path, adapter: str, finished, out=print, poll_s: float = 0.5
                 buf[attempt] = b""
             if lines or new:  # a new attempt gets its header as soon as it starts
                 emit(attempt, lines)
+        if stop:
+            return
+        time.sleep(poll_s)
+
+
+# --- the status board (ADR-0028) ------------------------------------------------------------------------
+
+STATE_TEXT = {"draft": "작성 중", "specified": "시작 대기", "implementing": "구현 중", "validating": "검사 중",
+              "reviewing": "리뷰 중", "responding": "리뷰 처리 중", "needs_decision": "결정 필요",
+              "interrupted": "중단됨", "done": "완료", "cancelled": "취소됨"}
+JOB_TEXT = {"queued": "대기", "running": "진행 중", "done": "완료", "failed": "실패", "interrupted": "중단"}
+BOARD_QUESTIONS, BOARD_LINES = 5, 6  # open questions shown, and lines of each one's text
+
+
+def _plain(text) -> str:
+    """One line of text a model or a person wrote, safe to print: no control characters, no secrets."""
+    return redact(_short("".join(c if c.isprintable() else " " for c in str(text))))
+
+
+def board(root: Path, conn, run_id: str) -> str:
+    """The run at a glance. Reads only: unlike `flow status` it does not reconcile, so a dead review worker
+    is shown as such and the run's state stays what it is."""
+    run = store.get_run(conn, run_id)
+    state, last = run["state"], conn.execute("SELECT ts FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+                                             (run_id,)).fetchone()
+    at = f" · 마지막 변화 {datetime.fromisoformat(last[0]).astimezone():%m-%d %H:%M:%S}" if last else ""
+    out = [f"{run_id} · {STATE_TEXT[state]} ({state}){at}", *([f"주제: {_plain(run['topic'])}"] if run["topic"] else [])]
+    if state == "needs_decision" and (why := reviews._park_reason(conn, run_id)):
+        out.append(f"멈춘 이유: {questions.REASON_TEXT.get(why, why)}")
+    jobs = reviews.round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
+    if jobs:
+        max_rounds, _ = reviews._limits(conn, run_id, reviews.plan_of(conn, root, run))
+        found = {p["job_id"]: p["findings"] for p in (json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM events WHERE run_id=? AND type='review_job_done'", (run_id,)))}
+        out.append(f"리뷰: {jobs[0]['round']}/{max_rounds}회차")
+        for j in jobs:
+            text = JOB_TEXT[j["state"]]
+            if j["state"] == "done":
+                text += f", 지적 {found.get(j['job_id'], 0)}건"
+            elif j["state"] in ("queued", "running") and j["pid"] is not None and not reviews._alive(j["pid"]):
+                text = "작업 프로세스가 없음"
+            out.append(f"  {j['review_slot_id']} {j['phase']} · {j['reviewer']} · {j['scope_id']}: {text}")
+    rows = conn.execute("SELECT * FROM questions WHERE run_id=? AND state IN ('open','held') ORDER BY n",
+                        (run_id,)).fetchall()
+    out.append(f"미응답 질문: {len(rows) or '없음'}")
+    for q in rows[:BOARD_QUESTIONS]:
+        lines = [x for x in map(_plain, q["text"].splitlines()) if x]
+        who = "" if q["route"] in questions.PERSON else f", {q['route']}"
+        out.append(f"  {q['question_id']}{' (보류)' if q['state'] == 'held' else ''} · {q['task_id']}{who}")
+        out += [f"    {x}" for x in lines[:BOARD_LINES]] + (["    …"] if len(lines) > BOARD_LINES else [])
+        out += [f"    [{o['id']}] {_plain(o['label'])}" for o in json.loads(q["options"])]
+    if len(rows) > BOARD_QUESTIONS:
+        out.append(f"  … 외 {len(rows) - BOARD_QUESTIONS}개: {reviews.FLOW} questions {run_id}")
+    if waiting := questions.blocked_tasks(conn, run_id):
+        out.append("답을 기다리는 작업: " + ", ".join(f"{t} ({'/'.join(q)})" for t, q in sorted(waiting.items())))
+    if state in ("needs_decision", "interrupted"):
+        out.append(f"다음 명령: {reviews.next_command(conn, run_id)}")
+    elif state not in TERMINAL and state != "draft":  # a person starts it; the board never does
+        out.append(f"실행이 멈춰 있으면: {reviews.FLOW} drive {run_id}")
+    return "\n".join(out)
+
+
+def follow_board(root: Path, conn, run_id: str, once: bool = False, poll_s: float = 1.0) -> None:
+    """Print the board, and again whenever it changed, until the run ends. Clears the screen on a terminal."""
+    shown = None
+    while True:
+        stop = once or store.get_run(conn, run_id)["state"] in TERMINAL  # before the board: the end is shown
+        text = board(root, conn, run_id)
+        if text != shown:
+            print(("\x1b[2J\x1b[H" if sys.stdout.isatty() else "" if shown is None else "\n") + text, flush=True)
+            shown = text
         if stop:
             return
         time.sleep(poll_s)
