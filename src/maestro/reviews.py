@@ -1156,8 +1156,9 @@ def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, lo
         for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
             try:
                 rec = json.loads(prev.read_text())
-                if not _record_problems(_run_dir(root, run_id), rec, res["candidate_sha"],
-                                        {k: v for k, v in entry.items() if k != "reproduce"}):  # one replicate
+                same = (rec["check"], rec.get("replicate")) == (res["check"], res.get("replicate"))
+                if same and not _record_problems(_run_dir(root, run_id), rec, res["candidate_sha"],
+                                                 {k: v for k, v in entry.items() if k != "reproduce"}):  # one replicate
                     return rec
             except (OSError, KeyError, TypeError, ValueError, AttributeError):
                 continue  # a damaged record is no result: the check runs again
@@ -1355,7 +1356,7 @@ def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, 
     it is no longer known), every log and output it names, and its metrics and reproduction table, which are
     worked out again from the metrics.json files. Every runtime with this state schema records all of it.
     `read` False: a file whose digest is not known yet counts as changed instead of being hashed here."""
-    out, base = [], run_dir.resolve()
+    out, base = [], Path(os.path.realpath(run_dir))
 
     def bad(reason, r=rec, **kw):
         out.append({"check": rec.get("check"), "reason": reason, **kw,
@@ -1367,7 +1368,7 @@ def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, 
                 or kind == "output" and type(size) is not int:
             return bad(f"{kind}_unrecorded", r)
         try:
-            p = (run_dir / rel).resolve()
+            p = Path(os.path.realpath(run_dir / rel))  # Path.resolve() raises on a link loop before 3.13
             if p != base / rel or base not in p.parents or not p.is_file():  # no links, nothing outside the run
                 return bad(f"{kind}_missing", r, path=rel)
             if size is not None and p.stat().st_size != size:

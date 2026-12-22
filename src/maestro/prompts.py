@@ -86,11 +86,11 @@ BLIND = ("This is a blind review: execution evidence (the runtime's check result
          "without it, is not a finding of any kind. These are still defects, reported as usual: wrong "
          "verification logic, a result the candidate claims that its own files contradict or do not support, "
          "and tests too weak for a criterion.")
-AWARE = ("evidence/ holds the runtime's check results for this candidate, and candidate/commit.json names the commit "
-         "under review, recorded by the runtime apart from those results. Compare the results with every acceptance "
-         "criterion: that each one's candidate_sha is that commit, each check's status, and the metrics and "
-         "replicates if there are any. If they are for another commit or lack what a criterion needs, report that "
-         "as missing_evidence.")
+AWARE = ("evidence/ holds the runtime's check results for this candidate. Compare them with every acceptance "
+         "criterion: each check's status, and the metrics and replicates if there are any. If they lack what a "
+         "criterion needs, report that as missing_evidence.")
+COMMIT = ("candidate/commit.json names the commit under review, recorded by the runtime apart from evidence/. Each "
+          "result's candidate_sha must be that commit; report results for another one as missing_evidence.")
 
 
 def reviewer(packet: dict, focus=()) -> str:
@@ -107,6 +107,7 @@ def reviewer(packet: dict, focus=()) -> str:
         f"finding with ids F-01, F-02, ... and the fields {', '.join(FINDING_FIELDS)}; severity is blocking, "
         "major or minor.",
         BLIND if blind else AWARE,
+        *([COMMIT] if _item(packet, "candidate/commit.json") else []),  # packets frozen before ADR-0027 have none
         "`kind` is defect for a problem of the candidate, whatever it concerns: code, logic, tests, the "
         "verification method, or a claim its files do not support. It is missing_evidence only when you cannot "
         "judge a criterion because review material you should have been given is absent, incomplete or "

@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from maestro import data as data_registry, questions, reviews, store, workspace
+from maestro import data as data_registry, prompts, questions, reviews, store, workspace
 
 from acceptance import PASS, answer, ask, calls, events, final_sha, single, state
 from test_p7_parallel import A1, B1, setup_c
@@ -128,6 +128,12 @@ def lock_log(repo, conn, run_id):
     (repo.root / ".maestro/runs" / run_id / rec_of(conn, run_id)["log"]).chmod(0)
 
 
+def loop_log(repo, conn, run_id):
+    p = repo.root / ".maestro/runs" / run_id / rec_of(conn, run_id)["log"]
+    p.unlink()
+    p.symlink_to(p)
+
+
 DAMAGE = {
     "replicate_dropped": (one(lambda c: c["replicates"].pop()), "replicates_incomplete"),
     "replicates_gone": (one(lambda c: c.pop("replicates")), "replicates_incomplete"),
@@ -151,6 +157,7 @@ DAMAGE = {
     "output_entry_gone": (one(lambda c: c["replicates"][1]["outputs"].pop()), "record_changed"),
     "log_outside": (one(lambda c: c["replicates"][1].update(log="../../../orchestration/config.toml")), "log_missing"),
     "log_unreadable": (lock_log, "log_unreadable"),
+    "log_loop": (loop_log, "log_missing"),
     "wrong_types": (one(lambda c: c.update(replicates=[1, None])), "replicates_incomplete"),
     "not_json": (raw('[{"check": '), "record_invalid"),
     "not_a_list": (raw('"passed"'), "record_invalid"),
@@ -162,6 +169,8 @@ DAMAGE = {
 
 @pytest.mark.parametrize("name", DAMAGE)
 def test_evidence_that_does_not_hold_together_blocks_completion(repo, reviewer, monkeypatch, name):
+    if name == "log_unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads any file")
     damage, reason = DAMAGE[name]
     run_id, conn, out = damaged(repo, reviewer, monkeypatch, lambda c, r: damage(repo, c, r), check=OUTPUTS,
                                 extra_checks=REPRODUCE)
@@ -183,6 +192,20 @@ def test_an_unreadable_record_of_a_detached_check_is_made_again(repo, reviewer, 
     assert out["decision_reason"] == "evidence_incomplete", out
     pick(repo, conn, run_id, out, "retry")
     assert go(repo, run_id)["state"] == "done"
+
+
+@pytest.mark.parametrize("change", [{"replicate": 7}, {"replicate": None}, {"check": "other"}])
+def test_a_detached_record_of_another_replicate_or_check_is_not_reused(repo, reviewer, monkeypatch, change):
+    def damage(conn, run_id):
+        d = (repo.root / ".maestro/runs" / run_id / rec_of(conn, run_id)["replicates"][1]["log"]).parent
+        rec = {**json.loads((d / "record.json").read_text()), **change}
+        (d / "record.json").write_text(json.dumps({k: v for k, v in rec.items() if v is not None}))
+        edit_results(conn, run_id, lambda checks: [])
+    run_id, conn, out = damaged(repo, reviewer, monkeypatch, damage, check=OUTPUTS,
+                                extra_checks=REPRODUCE + "detached = true\n")
+    pick(repo, conn, run_id, out, "retry")
+    out = go(repo, run_id)
+    assert out["state"] == "done", out                       # the damaged record is made again, once
 
 
 def test_an_unreadable_record_does_not_break_a_later_phase(repo):
@@ -433,6 +456,18 @@ def test_an_aware_reviewer_gets_the_runtimes_candidate_sha(repo, reviewer):
     [told] = [p for p in seen if "evidence/checks.json" in p]
     [other] = [p for p in seen if p != told]
     assert "candidate/commit.json" in told and "commit.json" not in other
+
+
+def test_an_aware_prompt_names_only_files_its_packet_has(repo, reviewer):
+    """A packet an older runtime froze has no commit.json; its job may still be restarted by this one."""
+    reviewer(lambda packet_dir, prompt: [])
+    run_id, conn = single(repo, LEAD, slots=[INDEP], budget=BUDGET)
+    assert go(repo, run_id)["state"] == "done"
+    [packet] = packets_of(repo, conn, run_id, "R-1")
+    assert "candidate/commit.json" in prompts.reviewer(packet)
+    packet["items"] = [i for i in packet["items"] if i["path"] != "candidate/commit.json"]
+    old = prompts.reviewer(packet)
+    assert "commit.json" not in old and "evidence/ holds" in old and "every acceptance criterion" in old
 
 
 # --- F-05: big files are hashed, outside the write lock ---------------------------------------------------------
