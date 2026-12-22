@@ -49,7 +49,9 @@ POLICY_PATH = Path("orchestration/review-policy.yaml")
 ISOLATION = ("materialized_packet",)
 REVEAL = ("after_all_initial",)
 VERDICTS = ("confirmed", "retracted", "context_missing", "needs_evidence")
-VERDICTS_SCHEMA = Path(__file__).resolve().parent / "schemas" / "review-verdicts-v1.schema.json"
+FINDINGS_SCHEMA = Path(__file__).resolve().parent / "schemas" / "review-findings-v2.schema.json"  # document reviews: v1
+VERDICTS_SCHEMA = Path(__file__).resolve().parent / "schemas" / "review-verdicts-v2.schema.json"
+MISSING_EVIDENCE = "missing_evidence"  # a finding's `kind` (ADR-0027); the other is `defect`, also when a record has none
 DEFAULT_POLICY = {"schema_version": 1, "default_class": "routine",
                   "classes": {"routine": {"min_slots": [{"mode": "independent", "phases": ["initial"]}],
                                           "isolation": "materialized_packet", "reveal": "after_all_initial"}},

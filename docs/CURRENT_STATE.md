@@ -1,6 +1,6 @@
 # Current State
 
-_Derived summary. Last updated 2026-12-22._
+_Derived summary. Last updated 2026-12-23._
 
 | Phase | Status |
 |---|---|
@@ -32,8 +32,23 @@ _Derived summary. Last updated 2026-12-22._
 | Research R5: detached checks and a compute budget (ADR-0026) | **done (fake)**, released in 0.6.0: `detached = true` runs a check in its own process group and checkout; a restarted drive reattaches or reads the result; `flow cancel` stops it. `[compute] budget_seconds` parks a longer check before it runs until the checkpoint answer approves it for the run. All of R1–R5 ran together in a template-derived project (fake models, real CLI). Codex review (17 findings) fixed; `flow decide --file` leaving a checkpoint question open is a v0.5.0 issue left open |
 | Release 0.6.0 | **released** (pre-release): tag `v0.6.0` = f52a8df (merged, PR #14); `maestro-template` v0.6.0 (merged, PR #3) pins it and ships `profiles/research/`; a fresh copy installs the pin from GitHub (real). R1–R5 also ran for real once (private data, reproduce, detached, budget) |
 | Release 0.6.1 | **released** (pre-release): tag `v0.6.1` = ccf2c4e, the `flow decide --file` fix; `maestro-template` v0.6.1 pins it; a fresh copy installs the pin from GitHub (real) |
+| Release 0.6.2 | **prepared, not released**: version and changelog on `fix/review-evidence-roles` (ADR-0027, ADR-0028); wheels build, install on Python 3.11, 3.12 and 3.14 and run the fake demo; a 0.6.1 run goes on after the upgrade. No push, tag or template pin yet |
 | `flow decide --file` and checkpoint questions (ADR-0018 amendment) | **done (fake + real CLI)**, released in 0.6.1: the file supersedes the park's checkpoint question (except parks that need their own answer) |
+| Review roles and missing evidence (ADR-0027) | **done (fake)**, on branch `fix/review-evidence-roles`, not released: prompts by level, `kind` on candidate findings (schemas v2), runtime evidence check before completion, park `evidence_incomplete`. One real run (mode C, Claude and Codex each reviewing the other at L1, L0 and reveal) reached `done`: both v2 schemas accepted, no withheld evidence reported. No reviewer had a finding, so the `kind` and the verdicts real models give are **unverified**. The findings of three independent reviews (6, 8 and 6: F-07 to F-12) are fixed (ADR-0027/0028 amendments); of the 7 of a fourth one (on those fixes) 2 are fixed (one broke an approval, one stopped mode C runs with a required document after a restart), 5 are known issues below |
+| Live status pane (ADR-0028) | **done (fake models, real tmux)**, same branch, not released: `status RUN --watch`; `start --run` uses it |
 
 **Code:** `src/maestro/` (runtime core), `packages/memory-interface/` (API v1 + fake + contract suite), `packages/semantic-memory/` (FileMemoryProvider), `scripts/step0/`. Dev env: `.venv` (Python 3.12) with `pip install -e . -e packages/memory-interface -e packages/semantic-memory`. **Remote:** `origin` on GitHub (push needs approval each time; everything through P9 pushed; `maestro-template` on GitHub).
+
+**Known issues** (found with F-07 to F-12 and in the Codex review of those fixes; not fixed; none completes a run on evidence its reviewers did not get, loses data or goes beyond an approval or budget cap):
+- A replan that keeps a task's commit but changes the checks (a single-lead plan to mode C): a specialist citing `task:<T>` gets the results of the old plan's review round.
+- Two detached replicates whose identical logs were hard-linked together are rejected, but their stored records are reused, so recovery does not repair them; each attempt uses a review round within the budget.
+- A failed validation of an older runtime (or a mode C task) with malformed check records is shown to a specialist as it is, marked as not passed.
+- An output listed twice under two spellings (`t.csv`, `./t.csv`) is not noticed.
+- `flow metrics` fails if `checks` in the config is no table (`checks = []`), new since 0.6.1.
+- Outside a recovery, `flow drive` of a run whose first candidate a person made by hand still makes the first lead call of that task (as it always did). Use `flow review` for such a run, or let the lead work from the commit.
+- Mode C: a damaged `ready_records` row (not a validation) stops `flow ready`/`drive` with an exception instead of running the check again.
+- Two tests fail outside Python 3.12, also on 0.6.1, because the JSON parser's nesting limit differs: `test_new422_deeply_nested_json_evidence_never_crashes` on 3.11, `test_hostile_metrics_are_invalid_not_crashes[text0]` on 3.14 (the file is still refused, with another message).
+- State text that is not valid UTF-8 stops every command that reads it with an SQLite error.
+- The validation history in `result.md` checks only the stored record of validations other than the final candidate's; their files are not hashed again.
 
 **Still unverified:** native sub-agents inside a lead CLI (only runtime-managed workers are observed; real worker delegation not yet run), interactive runs in `parallel` mode on real apps, Agent Teams panes, Neon/Carbon/Hydrogen above effort low, network denial as a sandbox property, Slack disconnect/redelivery (the Slack round trip itself is real, ADR-0011).

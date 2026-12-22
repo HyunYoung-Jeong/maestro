@@ -1,5 +1,5 @@
 {
-  "title": "review-verdicts-v1",
+  "title": "review-verdicts-v2",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -14,6 +14,7 @@
         "additionalProperties": false,
         "required": [
           "id",
+          "kind",
           "criterion",
           "severity",
           "location",
@@ -28,6 +29,12 @@
             "type": "string",
             "minLength": 1,
             "pattern": "^\\S+$"
+          },
+          "kind": {
+            "enum": [
+              "defect",
+              "missing_evidence"
+            ]
           },
           "criterion": {
             "type": "string"

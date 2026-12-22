@@ -36,6 +36,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +44,7 @@ from pathlib import Path
 from . import MaestroError
 from . import data as data_registry
 from . import memory_bridge, packets, prompts, review_routing, sandbox, store, workspace
-from .adapters import ADAPTERS, FINDINGS_SCHEMA, Budget, FakeAdapter
+from .adapters import ADAPTERS, Budget, FakeAdapter
 from .adapters import base as adapter_base
 from .adapters.base import kill_attempt_groups, new_result
 from .artifacts import canonical_json, pretty_json, sha256, write_once
@@ -572,7 +573,7 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
                                                           ".json"), j["scope_id"])
              if not packets.has_secret(f, canaries)]
     prompt = prompts.reviewer(pk, focus) if initial else prompts.phase_reviewer(pk, j["phase"], focus)
-    schema = FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
+    schema = review_routing.FINDINGS_SCHEMA if initial else review_routing.VERDICTS_SCHEMA
     try:
         inv_id, attempt_id, n = _start_invocation(conn, run_id, job_id, "review", spec["role"], name,
                                                   real_cap(conn, root, run_id))
@@ -605,7 +606,7 @@ def _run_in_packet(root: Path, conn, run_id: str, j, spec: dict, pk: dict, packe
         if problem:
             res.fail("schema_violation", problem)
     rel = _result_rel(root, j)
-    with store.tx(conn):
+    with evaluating(root, conn, run_id):
         _finish_invocation(conn, inv_id, res)
         if not res.ok:
             conn.execute("UPDATE review_jobs SET state='failed', failure=?, failure_detail=?, updated_at=?"
@@ -700,10 +701,11 @@ def schedule_phase(root: Path, conn, run_id: str, plan_version: int, round_: int
     row = conn.execute("SELECT path FROM candidates WHERE run_id=? AND plan_version=? AND candidate_id=?",
                        (run_id, versions[0], jobs[0]["candidate_id"])).fetchone()
     cand = _frozen_json(conn, root, run_id, f"{row['path']}/candidate.json")
-    val = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed IS NOT NULL"
-                       " ORDER BY id DESC LIMIT 1",
-                       (run_id, cand["candidate_id"])).fetchone()
-    evidence = {"checks.json": checks_evidence(json.loads(val[0]) if val else [])}
+    val = _validation_of(conn, run_id, cand["candidate_id"])
+    checks, damage = evidence_shown(root, conn, run_id, plan, cand["candidate_sha"], val)
+    evidence = {"checks.json": checks_evidence([  # said, and it blocks completion
+        {"check": None, "candidate_sha": cand["candidate_sha"], "status": "not_run",
+         "reason": "no intact validation record; its values are withheld", "problems": damage}] if damage else checks)}
     tree = _checkout(root, run_id, cand)
     try:
         specs = []
@@ -896,6 +898,26 @@ def _no_constant(c):
     raise ValueError(f"{c} is not a number")
 
 
+def parse_metrics(data: bytes) -> tuple[dict | None, str | None]:
+    """(metrics, None) or (None, why the bytes are no valid metrics.json)."""
+    if len(data) > MAX_METRICS_BYTES:
+        return None, f"metrics.json is over {MAX_METRICS_BYTES} bytes"
+    try:
+        doc = json.loads(data.decode("utf-8"), parse_constant=_no_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError) as e:
+        return None, f"metrics.json is not valid JSON: {str(e)[:200] or type(e).__name__}"
+    why = metrics_problem(doc)
+    return (None, why) if why else (doc, None)
+
+
+def _output_files(out_dir: Path) -> list[str]:
+    """Every regular file under `out_dir` (relative, links left out); OSError if a directory cannot be read."""
+    def fail(e):
+        raise e
+    return [p.relative_to(out_dir).as_posix() for d, _, names in os.walk(out_dir, onerror=fail)
+            for p in (Path(d) / n for n in names) if not p.is_symlink() and p.is_file()]
+
+
 def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
     """{outputs_dir, outputs: [{path, sha256, bytes}] sorted by path, metrics | metrics_problem} of a
     finished check, or {outputs_dir, outputs_problem} if the directory cannot be read completely. Only
@@ -904,40 +926,25 @@ def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
     if out_dir.is_symlink() or not out_dir.is_dir():
         return rec | {"outputs_problem": "the output directory was replaced (a link or not a directory)"}
     files, metrics_bytes = [], None
-
-    def fail(e):
-        raise e
     try:
-        for dirpath, dirnames, names in os.walk(out_dir, onerror=fail):
-            for n in names:
-                p = Path(dirpath) / n
-                if p.is_symlink() or not p.is_file():
-                    continue
-                rel = p.relative_to(out_dir).as_posix()
-                h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
-                data = bytearray()
-                with p.open("rb") as f:
-                    while chunk := f.read(1 << 20):
-                        h.update(chunk)
-                        size += len(chunk)
-                        if keep and size <= MAX_METRICS_BYTES:
-                            data += chunk
-                files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
-                if keep:
-                    metrics_bytes = bytes(data) if size <= MAX_METRICS_BYTES else b""
-                    metrics_size = size
+        for rel in _output_files(out_dir):
+            h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
+            data = bytearray()
+            with (out_dir / rel).open("rb") as f:
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+                    size += len(chunk)
+                    if keep and len(data) <= MAX_METRICS_BYTES:
+                        data += chunk
+            files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
+            if keep:
+                metrics_bytes = bytes(data)
     except OSError as e:
         return rec | {"outputs_problem": f"output files could not be read: {type(e).__name__}"}
     rec["outputs"] = sorted(files, key=lambda f: f["path"])
     if metrics_bytes is None:
         return rec
-    if metrics_size > MAX_METRICS_BYTES:
-        return rec | {"metrics_problem": f"metrics.json is over {MAX_METRICS_BYTES} bytes"}
-    try:
-        doc = json.loads(metrics_bytes.decode("utf-8"), parse_constant=_no_constant)
-    except (ValueError, UnicodeDecodeError, RecursionError) as e:
-        return rec | {"metrics_problem": f"metrics.json is not valid JSON: {str(e)[:200] or type(e).__name__}"}
-    why = metrics_problem(doc)
+    doc, why = parse_metrics(metrics_bytes)
     return rec | ({"metrics_problem": why} if why else {"metrics": doc})
 
 
@@ -1147,9 +1154,15 @@ def _run_detached(root: Path, run_id: str, res: dict, cmd: list, entry: dict, lo
     with open(log_dir / f".{d.name}.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for prev in sorted(log_dir.glob(f"{d.name}{READ}*/record.json")):
-            rec = json.loads(prev.read_text())
-            if rec.get("status") == "passed":
-                return rec
+            try:
+                rec, at = json.loads(prev.read_text()), prev.parent.relative_to(_run_dir(root, run_id))
+                same = (rec["check"], rec.get("replicate")) == (res["check"], res.get("replicate")) \
+                    and rec["log"] == str(at / "check.log") and rec.get("outputs_dir") in (None, str(at / "out"))
+                if same and not _record_problems(_run_dir(root, run_id), rec, res["candidate_sha"],
+                                                 {k: v for k, v in entry.items() if k != "reproduce"}):  # one replicate
+                    return rec
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                continue  # a damaged record is no result: the check runs again
         return _detached_locked(root, run_id, res, cmd, entry, d, env)
 
 
@@ -1325,6 +1338,225 @@ def _reproduced(root, run_id, res, cmd, entry, tree, log_dir, extra_env=None, us
     return rec
 
 
+_DIGESTS: dict = {}  # file digests of this process, by path and unchanged metadata (data._file_sha)
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def recorded_checks(results) -> list | None:
+    """The check records of a stored validation, or None if they cannot be read."""
+    try:
+        checks = json.loads(results) if isinstance(results, str) else None
+    except (ValueError, RecursionError):
+        return None
+    return checks if isinstance(checks, list) and all(isinstance(c, dict) for c in checks) else None
+
+
+def _file_id(run_dir: Path, rel: str):
+    """What tells a file or directory apart whatever its spelling or hard links; the text if it is not there."""
+    try:
+        st = os.stat(run_dir / rel)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return rel
+
+
+def _record_problems(run_dir: Path, rec: dict, candidate_sha: str, entry: dict, read: bool = True) -> list[dict]:
+    """Why one check record is not intact evidence that the check passed for `candidate_sha` ([] if it is):
+    its status, exit code and commit, the configured number of replicates (`entry`: the check's config, {} if
+    it is no longer known), each with files of its own; every log and output it names, with no output left out;
+    and its metrics and reproduction table, which are worked out again from the metrics.json files. Every runtime
+    with this state schema records all of it.
+    `read` False: a file whose digest is not known yet counts as changed instead of being hashed here."""
+    out, base = [], Path(os.path.realpath(run_dir))
+
+    def bad(reason, r=rec, **kw):
+        out.append({"check": rec.get("check"), "reason": reason, **kw,
+                    **({"replicate": r["replicate"]} if r is not rec and "replicate" in r else {})})
+
+    def look(r, kind, rel, digest, size=None):
+        """The file at `rel` if it holds the recorded bytes."""
+        if not isinstance(rel, str) or not isinstance(digest, str) or not HEX64.fullmatch(digest) \
+                or kind == "output" and type(size) is not int:
+            return bad(f"{kind}_unrecorded", r)
+        try:
+            p = Path(os.path.realpath(run_dir / rel))  # Path.resolve() raises on a link loop before 3.13
+            if p != base / rel or base not in p.parents or not p.is_file():  # no links, nothing outside the run
+                return bad(f"{kind}_missing", r, path=rel)
+            if size is not None and p.stat().st_size != size:
+                return bad(f"{kind}_changed", r, path=rel)
+            got = data_registry._file_sha(p, _DIGESTS, read)
+            if got is None and not os.access(p, os.R_OK):
+                return bad(f"{kind}_unreadable", r, path=rel)
+        except (OSError, ValueError):
+            return bad(f"{kind}_unreadable", r, path=rel)
+        return p if got == digest else bad(f"{kind}_changed", r, path=rel)
+
+    if rec.get("candidate_sha") != candidate_sha:
+        bad("candidate_sha_mismatch", found=rec.get("candidate_sha"))
+    want, reps = (entry.get("reproduce") or {}).get("runs"), rec.get("replicates")
+    if want or reps is not None:
+        if not isinstance(reps, list) or not reps or len(reps) != (want or len(reps)) \
+                or any(not isinstance(r, dict) or r.get("replicate") != k for k, r in enumerate(reps, 1)):
+            bad("replicates_incomplete", expected=want, found=len(reps) if isinstance(reps, list) else 0)
+            return out
+    for r in [rec, *(reps or [])]:
+        if r.get("status") != "passed":
+            bad("not_passed", r)
+        elif type(r.get("exit_code")) is not int or r["exit_code"] != 0:
+            bad("exit_code", r, found=r.get("exit_code"))
+    if out:
+        return out
+    if reps and any(rec.get(k) != reps[0].get(k) for k in REPLICATE_KEYS if k != "metrics"):
+        bad("replicates_inconsistent")  # the record is its first replicate's
+    for k in ("log", "outputs_dir"):  # each replicate is a run of its own: another number on the same files is none
+        at = [_file_id(run_dir, r[k]) for r in reps or [] if isinstance(r.get(k), str)]
+        if len(set(at)) < len(at):
+            bad("replicates_not_independent", shared=k)
+    measured = []
+    for r in reps or [rec]:
+        look(r, "log", r.get("log"), r.get("log_sha256"))
+        found = {}
+        if entry.get("outputs") or "outputs_dir" in r or "outputs" in r:
+            if not isinstance(r.get("outputs_dir"), str) or not isinstance(r.get("outputs"), list) \
+                    or not all(isinstance(o, dict) and isinstance(o.get("path"), str) for o in r["outputs"]):
+                bad("output_unrecorded", r)
+                continue
+            listed = {o["path"] for o in r["outputs"]}
+            try:
+                d = Path(os.path.realpath(run_dir / r["outputs_dir"]))
+                if d != base / r["outputs_dir"] or base not in d.parents or not d.is_dir():
+                    bad("output_missing", r, path=r["outputs_dir"])
+                elif len(listed) < len(r["outputs"]) or any(  # Finder's own file is no output
+                        f not in listed and Path(f).name != ".DS_Store" for f in _output_files(d)):
+                    bad("outputs_incomplete", r)
+            except (OSError, ValueError):
+                bad("output_unreadable", r, path=r["outputs_dir"])
+            for o in r["outputs"]:
+                p = look(r, "output", f"{r['outputs_dir']}/{o['path']}", o.get("sha256"), o.get("bytes"))
+                if p is not None and o["path"] == METRICS_FILE:
+                    try:
+                        with p.open("rb") as f:  # a passed check's metrics.json is at most this long
+                            doc, why = parse_metrics(f.read(MAX_METRICS_BYTES + 1))
+                    except OSError:
+                        doc, why = None, "unreadable"
+                    if why:
+                        bad("metrics_invalid", r)
+                    found = {"metrics": doc}
+        measured.append(found)
+    if out:
+        return out
+    same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # noqa: E731  1 is not 1.0
+    if not same(rec.get("metrics"), measured[0].get("metrics")):
+        bad("metrics_mismatch")
+    elif reps:
+        rows = rec.get("reproduction")
+        tolerance = entry["reproduce"].get("tolerance", {}) if want else \
+            {x["metric"]: x["tolerance"] for x in rows or [] if x["tolerance"] is not None}
+        again = reproduction(measured, tolerance)
+        if not same(rows, again):
+            bad("reproduction_mismatch")
+        elif any(x["ok"] is False for x in again):
+            bad("not_reproducible")
+    return out
+
+
+def _stored_problems(conn, run_id: str, val) -> list[dict]:
+    """Why the stored results of a validation row are not what was recorded ([] if nothing says so)."""
+    if recorded_checks(val["results"]) is None:
+        return [{"reason": "record_invalid"}]
+    said = conn.execute("SELECT json_extract(payload, '$.results_sha256') FROM events WHERE run_id=? AND"
+                        " type='validation_recorded' AND json_extract(payload, '$.validation_id')=?",
+                        (run_id, val["id"])).fetchone()  # none for a validation an older runtime recorded
+    return [{"reason": "record_changed"}] if said and said[0] != sha256(val["results"].encode("utf-8")) else []
+
+
+def evidence_shown(root: Path, conn, run_id: str, plan: dict, candidate_sha: str, val, read=None) -> tuple[list, list]:
+    """(check records, []) of validation `val` for a reviewer, a specialist or a report, or ([], why not) if it
+    is damaged: its values are then shown to nobody. The reasons carry no text of the damaged record. A failed
+    validation is evidence of nothing: its stored record is checked, and that it does say something failed."""
+    try:
+        problems = [{"reason": "no_validation"}] if val is None else _stored_problems(conn, run_id, val)
+        if not problems and (val["passed"] or all(c.get("status") == "passed" for c in recorded_checks(val["results"]))):
+            problems = evidence_problems(root, conn, run_id, plan, candidate_sha, val, read=read)
+    except MaestroError as e:  # e.g. the check settings cannot be read now
+        problems = [{"reason": "not_checked", "detail": e.code}]
+    if not problems:
+        return recorded_checks(val["results"]), []
+    known = plan["integration"]["checks"]
+    keys = ("check", "reason", "replicate", "detail")
+    return [], [{k: p[k] for k in keys if k in p and (k != "check" or p[k] in known)} for p in problems]
+
+
+def evidence_problems(root: Path, conn, run_id: str, plan: dict, candidate_sha: str, val, checks_cfg=None,
+                      read=None) -> list[dict]:
+    """Why the recorded validation `val` (a row, or None) cannot stand as the execution evidence of
+    `candidate_sha` ([] if it can), from the records and files alone, never from what a reviewer wrote
+    (ADR-0027). Damage of any kind is a problem in this list, never an exception. Inside a transaction no
+    file is hashed (the write lock is held) unless `read`: `evaluating` hashed them just before, and a file that
+    has other metadata since then counts as changed."""
+    if val is None:
+        return [{"reason": "no_validation"}]
+    from . import integration  # late: integration imports this module
+    checks, out = recorded_checks(val["results"]), _stored_problems(conn, run_id, val)
+    if checks is None:
+        return out
+    cfg = integration.checks_snapshot(root, plan)[0] if checks_cfg is None else checks_cfg
+    if val["checks_sha256"] != sha256(canonical_json(cfg)):
+        cfg = {}  # it ran under another config: judged by what the record itself says
+    seen = {c.get("check") for c in checks if isinstance(c.get("check"), str)}
+    out += [{"check": cid, "reason": "check_missing"} for cid in plan["integration"]["checks"] if cid not in seen]
+    for c in checks:
+        try:
+            entry = cfg.get(c.get("check"))
+            out += _record_problems(_run_dir(root, run_id), c, candidate_sha, entry if isinstance(entry, dict) else {},
+                                    read=not conn.in_transaction if read is None else read)
+        except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as e:  # a shape nobody wrote
+            out.append({"check": str(c.get("check")), "reason": "record_invalid", "detail": type(e).__name__})
+    return out or ([] if val["passed"] else [{"reason": "not_passed"}])
+
+
+def _validation_of(conn, run_id: str, candidate_id: str):
+    """The validation the candidate's newest review round started with: its later phases, the completion and the
+    reports use that one, never a newer record made under other check settings. Without a round (or if the
+    validation after it failed) the newest one. A round an older runtime started names none: the newest passed
+    one, or None if the candidate passed under more than one setting (nobody can say which one it was)."""
+    rows = conn.execute("SELECT id, passed, checks_sha256, results FROM validations WHERE run_id=? AND candidate_id=?"
+                        " AND passed IS NOT NULL ORDER BY id DESC", (run_id, candidate_id)).fetchall()
+    ev = conn.execute("SELECT type, json_extract(payload, '$.validation_id') FROM events WHERE run_id=? AND type IN"
+                      " ('validation_passed','validation_failed') AND json_extract(payload, '$.candidate_id')=?"
+                      " ORDER BY seq DESC LIMIT 1", (run_id, candidate_id)).fetchone()
+    if ev and ev[1] is not None:
+        return next((r for r in rows if r["id"] == ev[1]), None)
+    if ev and ev[0] == "validation_passed":
+        rows = [r for r in rows if r["passed"]] or rows
+        if len({r["checks_sha256"] for r in rows}) > 1:
+            return None
+    return rows[0] if rows else None
+
+
+@contextmanager
+def evaluating(root: Path, conn, run_id: str):
+    """store.tx for a transaction that may end in `_evaluate`: the evidence it will judge is hashed first, so
+    the write lock is never held while a big file is read."""
+    run = store.get_run(conn, run_id)
+    if run["plan_version"] and run["state"] not in TERMINAL and (
+            "responding" in (run["state"], run["resume_state"]) or conn.execute(  # else nothing is judged yet
+                "SELECT 1 FROM responses JOIN review_jobs j USING (job_id) WHERE j.run_id=? AND stale=0 AND j.round="
+                "(SELECT MAX(round) FROM review_jobs WHERE run_id=? AND plan_version=j.plan_version) AND"
+                " j.plan_version=?", (run_id, run_id, run["plan_version"])).fetchone()):
+        try:
+            plan = plan_of(conn, root, run)
+            if cand := latest_candidate(conn, run_id, run["plan_version"], review_task(plan)):
+                evidence_problems(root, conn, run_id, plan, cand["candidate_sha"],
+                                  _validation_of(conn, run_id, cand["candidate_id"]))
+        except MaestroError:
+            pass  # the transaction meets the same problem and reports it
+        from . import specialists  # late: it imports this module
+        specialists.hash_gates(root, conn, run)  # required documents may cite other candidates' evidence
+    with store.tx(conn):
+        yield
+
+
 def _data_ready(root: Path, entry: dict) -> tuple[list[dict], dict | None]:
     """([{id, path, sha256, sensitivity}] the check reads, None) or ([], why it cannot run)."""
     try:
@@ -1455,8 +1687,12 @@ def _pinned(conn, run_id: str, versions: tuple, states=("validating",), cand: di
     return run
 
 
-def _validation_failed(conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None, record=None) -> dict:
+def _validation_failed(root: Path, conn, run_id: str, versions: tuple, payload: dict, cand: dict, guard=None,
+                       record=None) -> dict:
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
+        if held := hold_recovery(root, conn, run_id):  # nobody is called for a failure beside a moved worktree
+            return held
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
         if record:  # the failed result lands with the transition, or not at all (it owes the lead a fix call)
             record()
@@ -1485,6 +1721,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     slots = review_routing.required_slots(plan)
     _check_roles(conn, root, run, [f"{s['reviewer']}_reviewer" for s in slots])
     wt = root / ".maestro" / "worktrees" / run_id / task["task_id"]
+    if held := hold_recovery(root, conn, run_id):
+        return held
     if not wt.is_dir():
         raise MaestroError("the lead has no worktree yet", code="no_worktree",
                            next_command=f"{FLOW} context {run_id} --task {task['task_id']}")
@@ -1494,6 +1732,8 @@ def request_review(root: Path, conn, run_id: str) -> dict:
     frozen = workspace.freeze_candidate(root, rd, run_id, task["task_id"], run["base_sha"], wt,
                                         task["owned_paths"], plan_version=versions[0])  # out-of-scope -> paths, no job
     cand = frozen["candidate"]
+    if held := hold_recovery(root, conn, run_id, cand):  # a commit that landed since
+        return held
     with store.tx(conn):
         cur = _pinned(conn, run_id, versions, ("implementing", "validating"))
         record_candidate(conn, run_id, versions[0], task["task_id"], run["base_sha"], frozen)
@@ -1552,27 +1792,31 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     run_id = run["run_id"]
     # a passed validation of this candidate under this check config (a drive stopped before scheduling its
     # reviews) is reused: the checks, and any experiment they run, never run twice (ADR-0022)
-    prev = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
+    prev = conn.execute("SELECT id, results, passed, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
                         " AND passed=1 AND id<>? ORDER BY id DESC LIMIT 1",
                         (run_id, cand["candidate_id"], sha256(canonical_json(checks_cfg)), claim)).fetchone()
-    if prev and not data_unchanged(root, checks_cfg):  # the evidence was for other data: run (and refuse) again
+    if prev and (not data_unchanged(root, checks_cfg)  # the evidence was for other data: run (and refuse) again
+                 or evidence_problems(root, conn, run_id, plan, cand["candidate_sha"], prev, checks_cfg)):  # damaged: made again
         prev = None
-    checks = json.loads(prev[0]) if prev else \
+    checks = json.loads(prev["results"]) if prev else \
         _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg, compute_approved(conn, run_id))
     passed = all(c["status"] == "passed" for c in checks)
 
     def record():
         if prev:  # recorded when it ran; this claim row goes when it is released
             return
+        results = json.dumps(checks)
         conn.execute("UPDATE validations SET passed=?, results=?, created_at=? WHERE id=?",
-                     (int(passed), json.dumps(checks), store.now(), claim))
+                     (int(passed), results, store.now(), claim))
         store.append_event(conn, run_id, "validation_recorded",
-                           {"candidate_id": cand["candidate_id"], "passed": passed,
+                           {"candidate_id": cand["candidate_id"], "passed": passed, "validation_id": claim,
+                            "results_sha256": sha256(results.encode("utf-8")),  # events are append-only
                             "checks": [{k: c.get(k) for k in ("check", "status", "exit_code", "reason")}
                                        for c in checks]})
-    base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks}
+    base = {"candidate_id": cand["candidate_id"], "candidate_sha": cand["candidate_sha"], "checks": checks,
+            "validation_id": prev["id"] if prev else claim}  # the round's one validation from here on (_validation_of)
     if not passed:
-        return _validation_failed(conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
+        return _validation_failed(root, conn, run_id, versions, {**base, "reason": "checks_not_passed"}, cand, guard,
                                   record=record)
     with store.tx(conn):
         _pinned(conn, run_id, versions)
@@ -1594,12 +1838,15 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
     for s in slots:  # initial phase only; later phases start when every initial result is stored
         pk, level, role, seen = _slot_packet(conn, root, run, plan, s, "initial", cand, tree, evidence, [])
         if pk["status"] != "ready":
-            return _validation_failed(conn, run_id, versions,
+            return _validation_failed(root, conn, run_id, versions,
                                       {**base, "reason": "packet_blocked", "slot_id": s["slot_id"],
                                        "packet": {k: pk.get(k) for k in ("code", "missing", "secrets")}}, cand, guard)
         specs.append((s, "initial", level, role, pk["packet_id"], seen))
 
     with store.tx(conn):
+        _pinned(conn, run_id, versions)
+        if held := hold_recovery(root, conn, run_id):  # a commit during the checks: the jobs would end the recovery
+            return held
         _pinned(conn, run_id, versions, cand=cand, guard=guard)
         if _used(conn, run_id, versions[0]) != (rounds_used, calls_used):  # the round and budget, now
             raise MaestroError("another review round ran meanwhile; this request is superseded, retry",
@@ -1607,7 +1854,7 @@ def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks
         inserted = _insert_jobs(conn, root, run_id, plan, versions, cand["candidate_id"], rounds_used + 1, specs)
         jobs = round_jobs(conn, run_id, versions[0], rounds_used + 1)
         store.apply_transition(conn, run_id, "validation_passed",
-                               {**{k: base[k] for k in ("candidate_id", "candidate_sha")},
+                               {**{k: base[k] for k in ("candidate_id", "candidate_sha", "validation_id")},
                                 "round": rounds_used + 1, "jobs": [j["job_id"] for j in jobs],
                                 "isolation": inserted,
                                 "isolation_level": isolation_label(conn, root, run_id, versions[0])})
@@ -1673,11 +1920,11 @@ ACTION_SEVERITIES = ("blocking", "major")
 ARGV_PROMPT_MAX = 128 * 1024 - 1 if sys.platform.startswith("linux") else 768 * 1024  # a minor finding is reported but does not force a fix round
 
 
-def _open_findings(conn, root: Path, j) -> list[dict]:
-    """The findings of job `j` that still need action: blocking or major, and not retracted. A later
-    phase of the round (reveal of the same slot, reconciliation of any slot) judges earlier records;
-    the latest phase that judged a finding decides, and it is retracted only if every verdict of
-    that phase says so."""
+def _open(conn, root: Path, j) -> list[tuple[dict, bool]]:
+    """(finding, judged by a later phase) for the findings of job `j` that still need action: blocking or
+    major, and not retracted. A later phase of the round (reveal of the same slot, reconciliation of any
+    slot) judges earlier records; the latest phase that judged a finding decides, and it is retracted only
+    if every verdict of that phase says so."""
     from .review_routing import _ref
     rank = PHASES.index(j["phase"])
     by_phase: dict = {}  # ref -> {phase rank: [verdicts]}
@@ -1687,10 +1934,27 @@ def _open_findings(conn, root: Path, j) -> list[dict]:
             for v in _result(conn, root, x).get("verdicts", []):
                 by_phase.setdefault(v["ref"], {}).setdefault(PHASES.index(x["phase"]), []).append(v["verdict"])
 
-    def retracted(f):
+    out = []
+    for f in _findings(conn, root, j):
         phases = by_phase.get(_ref(j, f["id"]))
-        return bool(phases) and all(v == "retracted" for v in phases[max(phases)])
-    return [f for f in _findings(conn, root, j) if f["severity"] in ACTION_SEVERITIES and not retracted(f)]
+        if f["severity"] in ACTION_SEVERITIES and not (phases and all(v == "retracted" for v in phases[max(phases)])):
+            out.append((f, bool(phases)))
+    return out
+
+
+def _open_findings(conn, root: Path, j) -> list[dict]:
+    """The open defects of job `j`: the author answers each one and the lead fixes it. A record without a
+    `kind` (written before ADR-0027) is a defect."""
+    return [f for f, _ in _open(conn, root, j) if f.get("kind") != review_routing.MISSING_EVIDENCE]
+
+
+def _open_gaps(conn, root: Path, j) -> list[dict]:
+    """The open `missing_evidence` findings of job `j` (ADR-0027): review material is missing, so a person
+    has it recovered or dismisses them; never the lead's to fix. A blind (L0) reviewer was denied the
+    evidence on purpose: its gap counts only once a later phase, which has the evidence, upheld it."""
+    dismissed = _dismissed(conn, j["job_id"])
+    return [f for f, judged in _open(conn, root, j) if f.get("kind") == review_routing.MISSING_EVIDENCE
+            and (judged or j["level"] != "L0") and f["id"] not in dismissed]
 
 
 def _round_final(conn, root: Path, run_id: str, j) -> bool:
@@ -1745,7 +2009,7 @@ def respond(root: Path, conn, run_id: str, doc) -> dict:
     stale = (j["plan_version"] != run["plan_version"] or latest is None
              or latest["candidate_id"] != j["candidate_id"] or not cur or j["round"] != cur[0]["round"])
     data = canonical_json(doc)
-    with store.tx(conn):
+    with evaluating(root, conn, run_id):
         prior = conn.execute("SELECT * FROM responses WHERE job_id=? AND author=?", (j["job_id"], author)).fetchone()
         if prior is not None:
             if prior["doc_sha256"] != sha256(data):
@@ -1782,7 +2046,9 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     have = {(j["review_slot_id"], j["phase"]) for j in jobs if j["state"] == "done"}
     if not jobs or not planned <= have or any(j["job_id"] not in resp for j in jobs):
         return  # a required result or response is missing
-    open_ids = {j["job_id"]: {f["id"] for f in _open_findings(conn, root, j)} for j in jobs}
+    still = {j["job_id"]: [f for f in _open_findings(conn, root, j) if f["id"] not in _dismissed(conn, j["job_id"])]
+             for j in jobs}  # what a person dismissed stays dismissed, whatever the run parks for next
+    open_ids = {i: {f["id"] for f in fs} for i, fs in still.items()}
     if any(i not in {r["finding_id"] for r in resp[j["job_id"]]["responses"]} for j in jobs for i in open_ids[j["job_id"]]):
         return  # an open finding without an answer (answered before its verdicts were final): never done
     statuses = [r["status"] for j in jobs for r in resp[j["job_id"]]["responses"]
@@ -1792,10 +2058,11 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
     info = {"round": round_, "statuses": statuses}
     latest = latest_candidate(conn, run_id, run["plan_version"], review_task(plan))
     from . import integration, questions  # late: they import this module
-    val = conn.execute("SELECT passed, checks_sha256 FROM validations WHERE run_id=? AND candidate_id=? AND passed"
-                       " IS NOT NULL ORDER BY id DESC LIMIT 1", (run_id, latest["candidate_id"])).fetchone()
+    val = _validation_of(conn, run_id, latest["candidate_id"])
     stale = integration.current_problems(root, conn, run, plan, latest) if plan["mode"] == "parallel" \
         else _lead_problems(root, run, plan, latest, val)
+    if plan["mode"] == "parallel" and val and val["checks_sha256"] != (ck := integration.checks_sha(root, plan)):
+        stale.append({"reason": "checks_changed", "validated_under": val["checks_sha256"], "current": ck})
     ruling = finding_ruling(conn, run_id) if decided else None  # a person's answer to a needs_user park
     if ruling == "dismiss":
         statuses = [x for x in statuses if x != "needs_user"]
@@ -1804,12 +2071,30 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
         statuses = ["accepted" if x == "needs_user" else x for x in statuses]
     if ruling:
         info = {**info, "ruling": ruling}
-    if stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
+    gaps = {j["job_id"]: _open_gaps(conn, root, j) for j in jobs}
+    parked = _park_reason(conn, run_id) if decided else None
+    problems = [] if statuses else evidence_problems(root, conn, run_id, plan, latest["candidate_sha"], val)
+    moved = _moved(root, conn, run, plan, latest) if not statuses and (
+        problems or any(gaps.values()) or parked == EVIDENCE) else []
+    if parked == EVIDENCE and ruling == "dismiss" and not moved:  # a person: the evidence is enough as it is
+        _dismiss(conn, run_id, [{"job_id": i, "finding_id": f["id"]} for i, fs in gaps.items() for f in fs])
+        gaps = {}
+    if not statuses and (problems or moved or any(gaps.values())):
+        # nothing to fix, but nothing shows it works either. The person decides about this candidate: once a
+        # worktree holds another one, no answer goes on by itself (hold_recovery checks it again later)
+        info = {**info, "evidence": problems, "moved": moved, "max_review_rounds": max_rounds,
+                "candidate_id": latest["candidate_id"], "candidate_sha": latest["candidate_sha"],
+                "findings": [_finding_view(j, f) for j in jobs for f in gaps.get(j["job_id"], [])]}
+        if moved or ruling == "dismiss" or parked not in (EVIDENCE, "review_budget_exhausted"):
+            store.apply_transition(conn, run_id, "decision_required", {**info, "reason": EVIDENCE})
+            return
+        # a person had it recovered: the same candidate is validated (damaged evidence is made again) and
+        # reviewed once more, within the review budget; no lead call is owed
+        statuses, info = ["evidence_recovery"], {**info, "reason": "evidence_recovery"}
+    elif stale and not statuses:  # the reviewed candidate is no longer what the worktrees/checks hold
         statuses, info = ["inputs_changed"], {**info, "reason": "inputs_changed", "problems": stale}
     if statuses:  # what a person deciding on this park needs to see
-        info = {**info, "findings": [{"scope_id": j["scope_id"], "job_id": j["job_id"],
-                                      **{k: f[k] for k in ("id", "severity", "location", "observed")}}
-                                     for j in jobs for f in _open_findings(conn, root, j)]}
+        info = {"findings": [_finding_view(j, f) for j in jobs for f in still[j["job_id"]]], **info}
     if "needs_user" in statuses and not decided:
         store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "needs_user"})
     elif statuses:
@@ -1819,7 +2104,7 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
             store.apply_transition(conn, run_id, "decision_required", {**info, "reason": "review_budget_exhausted"})
     else:
         from . import specialists  # late: it imports this module
-        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val[0] \
+        if all(j["candidate_id"] == latest["candidate_id"] for j in jobs) and val and val["passed"] \
                 and not questions.open_blockers(conn, run_id) \
                 and not specialists.required_pending(root, conn, run):  # every open question and required document
             if fixed := _fixes_verified(conn, run_id, run["plan_version"], latest, round_):
@@ -1828,7 +2113,86 @@ def _evaluate(conn, root: Path, run_id: str, decided: bool = False) -> None:
                                     "round": round_, "findings": fixed})
             store.apply_transition(conn, run_id, "completion_verified",
                                    {**info, "candidate_id": latest["candidate_id"],
-                                    "candidate_sha": latest["candidate_sha"]})
+                                    "candidate_sha": latest["candidate_sha"], "validation_id": val["id"]})
+
+
+EVIDENCE = "evidence_incomplete"  # the park of a run whose execution evidence is missing or damaged (ADR-0027)
+
+
+def _finding_view(j, f: dict) -> dict:
+    return {"scope_id": j["scope_id"], "job_id": j["job_id"], "kind": f.get("kind", "defect"),
+            **{k: f[k] for k in ("id", "severity", "location", "observed")}}
+
+
+def _park_reason(conn, run_id: str) -> str | None:
+    row = conn.execute("SELECT payload FROM events WHERE run_id=? AND type='decision_required' ORDER BY seq DESC LIMIT 1",
+                       (run_id,)).fetchone()
+    return row and json.loads(row[0]).get("reason")
+
+
+def _moved(root: Path, conn, run, plan: dict, latest) -> list[dict]:
+    """How the worktrees no longer hold the reviewed candidate `latest` ([]: they do)."""
+    if plan["mode"] == "parallel":
+        from . import integration  # late: integration imports this module
+        return integration.moved(root, conn, run, latest)
+    return [p for p in _lead_problems(root, run, plan, latest, None) if p["reason"] != "checks_changed"]
+
+
+def _recovery_pin(conn, run_id: str) -> dict | None:
+    """The approved evidence recovery the run is in (its rework_required payload, which names the candidate),
+    or None: over once its review round started, the plan changed, or the runtime itself has a reason for
+    another candidate (a lead's commit, or a check that ran and failed)."""
+    for e in conn.execute("SELECT type, payload FROM events WHERE run_id=? AND type IN ('rework_required',"
+                          " 'validation_passed','spec_or_plan_changed','lead_committed','validation_failed','task_ready')"
+                          " ORDER BY seq DESC", (run_id,)):
+        p = json.loads(e["payload"])
+        if e["type"] == "task_ready" and not _fixable(p.get("missing_evidence") or []):
+            continue
+        if e["type"] == "validation_failed" and not (p.get("reason") == "checks_not_passed" and _fixable(p["checks"])):
+            continue  # a check could not run, or a packet was blocked: still the same recovery
+        return p if e["type"] == "rework_required" and p.get("reason") == "evidence_recovery" else None
+    return None
+
+
+def hold_recovery(root: Path, conn, run_id: str, frozen: dict | None = None) -> dict | None:
+    """An approved evidence recovery validates and reviews one candidate (ADR-0027). If a worktree holds
+    another one, or `frozen` (a candidate just frozen: the reviewed one, or in mode C a task's input of it) is
+    another one, the run is parked again and nothing goes on by itself. Compared with the approved candidate,
+    never the latest one. Inside a transaction it parks in that transaction. Returns the parked result, or
+    None to go on."""
+    run, pin = store.get_run(conn, run_id), _recovery_pin(conn, run_id)
+    if pin is None or run["state"] not in ("implementing", "validating"):
+        return None
+    from . import integration  # late: integration imports this module
+    plan = plan_of(conn, root, run)
+    moved = _moved(root, conn, run, plan, pin)
+    if frozen is not None and not moved:
+        want = pin if frozen["task_id"] == review_task(plan) else \
+            integration.inputs_of(root, conn, run, pin)[frozen["task_id"]]
+        if frozen["candidate_id"] != want["candidate_id"]:
+            moved = [{"task_id": frozen["task_id"], "reason": "candidate_changed",
+                      "reviewed_sha": want["candidate_sha"], "head": frozen["candidate_sha"]}]
+    if not moved:
+        return None
+    info = {"reason": EVIDENCE, **{k: pin[k] for k in ("candidate_id", "candidate_sha", "round")}, "moved": moved,
+            "evidence": [], "findings": [], "max_review_rounds": _limits(conn, run_id, plan)[0]}
+    with nullcontext() if conn.in_transaction else store.tx(conn):
+        _pinned(conn, run_id, (run["plan_version"], run["brief_version"]), ("implementing", "validating"))
+        store.apply_transition(conn, run_id, "decision_required", info)
+    return {"run_id": run_id, "state": "needs_decision", "job_id": None, **info,
+            "next_command": next_command(conn, run_id)}
+
+
+def refuse_other_candidate(root: Path, conn, run_id: str, frozen: dict | None = None) -> None:
+    """hold_recovery for `flow ready`: the run is parked and the command refused."""
+    refuse_held(hold_recovery(root, conn, run_id, frozen))
+
+
+def refuse_held(held: dict | None) -> None:
+    """Raise for a parked result of hold_recovery, after the transaction that parked the run."""
+    if held:
+        raise MaestroError("the approved evidence recovery is for another candidate than the worktrees hold",
+                           code=EVIDENCE, moved=held["moved"], next_command=held["next_command"])
 
 
 def finding_ruling(conn, run_id: str) -> str | None:
@@ -1940,7 +2304,7 @@ def decide_run(root: Path, conn, run_id: str, doc, question: str | None = None) 
     extra = doc.get("extra_review_rounds", 0)
     data = pretty_json({"schema_version": 1, "question": question, **doc})
     rel = f"decisions/run-{sha256(data)[:16]}.json"
-    with store.tx(conn):
+    with evaluating(root, conn, run_id):
         run = store.get_run(conn, run_id)
         if store.artifact_sha(conn, run_id, rel):  # a retry; an approval re-binds if its model was remapped
             _rebind(conn, root, run, rel, question, approve)
@@ -1979,13 +2343,13 @@ def resume(root: Path, conn, run_id: str, restart: bool = False, check: bool = F
     if run["state"] == "reviewing":  # a worker that died between a phase's last result and the next phase
         cur = round_jobs(conn, run_id, run["plan_version"])
         if cur:
-            with store.tx(conn):
+            with evaluating(root, conn, run_id):
                 _maybe_stored(conn, root, run_id, cur[0])
             advance(root, conn, run_id, run["plan_version"], cur[0]["round"])
     requeued = []
     if restart:  # packets a killed worker left, of every finished job (done and superseded ones too);
         _sweep_packets(conn, run_id, live=("queued", "running", "interrupted"))  # interrupted: once its CLI is gone
-    with store.tx(conn):
+    with evaluating(root, conn, run_id):
         run = store.get_run(conn, run_id)
         jobs = round_jobs(conn, run_id, run["plan_version"]) if run["plan_version"] else []
         stuck = [j for j in jobs if j["state"] in ("interrupted", "failed")]
@@ -2169,7 +2533,7 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
         return None
     row = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND passed=0"
                        " ORDER BY id DESC LIMIT 1", (run["run_id"], latest["candidate_id"])).fetchone()
-    failed = [c for c in json.loads(row[0]) if c.get("status") == "failed" and c.get("check")] if row else []
+    failed = [c for c in recorded_checks(row and row[0]) or [] if c.get("status") == "failed" and c.get("check")]
     if not failed:
         return None
     rd = _run_dir(root, run["run_id"])
@@ -2357,6 +2721,12 @@ def _disputed(conn, job_id: str) -> set[str]:
     """Findings of this job that owe no fix: disputed by the author, or dismissed by a person's ruling."""
     row = conn.execute("SELECT doc FROM responses WHERE job_id=? AND stale=0", (job_id,)).fetchone()
     out = {x["finding_id"] for x in json.loads(row[0])["responses"] if x["status"] == "disputed"} if row else set()
+    return out | _dismissed(conn, job_id)
+
+
+def _dismissed(conn, job_id: str) -> set[str]:
+    """Findings of this job a person dismissed."""
+    out = set()
     for (p,) in conn.execute("SELECT e.payload FROM events e JOIN review_jobs j ON j.run_id=e.run_id WHERE j.job_id=?"
                              " AND e.type='findings_dismissed'", (job_id,)):
         out |= {f["finding_id"] for f in json.loads(p)["findings"] if f["job_id"] == job_id}
@@ -2364,9 +2734,14 @@ def _disputed(conn, job_id: str) -> set[str]:
 
 
 def _record_dismissed(conn, run_id: str, jobs, resp, open_ids) -> None:
-    """Inside tx: the needs_user findings a person dismissed, recorded once so later rounds owe no fix."""
-    found = [{"job_id": j["job_id"], "finding_id": r["finding_id"]} for j in jobs for r in resp[j["job_id"]]["responses"]
-             if r["status"] == "needs_user" and r["finding_id"] in open_ids[j["job_id"]]]
+    """Inside tx: the needs_user findings a person dismissed."""
+    _dismiss(conn, run_id, [{"job_id": j["job_id"], "finding_id": r["finding_id"]} for j in jobs
+                            for r in resp[j["job_id"]]["responses"]
+                            if r["status"] == "needs_user" and r["finding_id"] in open_ids[j["job_id"]]])
+
+
+def _dismiss(conn, run_id: str, found: list[dict]) -> None:
+    """Inside tx: findings a person dismissed, recorded once so later rounds owe nothing for them."""
     if found and not any(f in json.loads(p)["findings"] for (p,) in conn.execute(
             "SELECT payload FROM events WHERE run_id=? AND type='findings_dismissed'", (run_id,)) for f in found):
         store.append_event(conn, run_id, "findings_dismissed", {"findings": found})
@@ -2383,8 +2758,8 @@ def _owes_fix(conn, root: Path, j) -> bool:
 
 def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     """The task's current slot under the run's plan (1 + review rounds with findings in its scope) and
-    its state: owed (with the next attempt), done (committed), in_flight, uncommitted (a call succeeded
-    but its changes were never committed), or failed (every attempt failed)."""
+    its state: owed (with the next attempt), done (committed, or in an approved recovery), in_flight, uncommitted
+    (a call succeeded but its changes were never committed), or failed (every attempt failed)."""
     pv = run["plan_version"]
     jobs = conn.execute("SELECT * FROM review_jobs WHERE run_id=? AND plan_version=? AND scope_id=? AND state='done'",
                         (run["run_id"], pv, task_id)).fetchall()
@@ -2395,6 +2770,8 @@ def lead_slot_status(root: Path, conn, run, task_id: str) -> dict:
     atts = [a for a in _lead_attempts(conn, run["run_id"], task_id) if a["pv"] in (pv, None) and a["slot"] == slot]
     nxt = 1 + max([a["attempt"] or 0 for a in atts] + [len(atts)])
     base = {"slot": slot, "attempt": nxt, "plan_version": pv}
+    if _recovery_pin(conn, run["run_id"]):  # the reviewed commit, whoever made it, is what is validated again
+        return {**base, "status": "done"}
     if any(a["outcome"] == "committed" for a in atts):
         return {**base, "status": "done"}
     if live := [a for a in atts if a["outcome"] == "in_flight"]:
@@ -2439,7 +2816,7 @@ def _reserve_lead(root: Path, run_id: str, task_id: str, plan_version: int, retr
                                "(scope violation or an interrupted commit); no new call is made: fix or discard the "
                                "worktree changes", code="lead_not_committed", job_id=st["job_id"])
         elif st["status"] == "done":
-            raise MaestroError(f"{task_id} owes no lead call (slot {st['slot']} is committed)", code="lead_not_owed")
+            raise MaestroError(f"{task_id} owes no lead call (slot {st['slot']} is done)", code="lead_not_owed")
         c.execute("INSERT INTO lead_calls VALUES (?,?,?,?,?,?,?)",
                   (run_id, plan_version, task_id, st["slot"], st["attempt"], job_id, store.now()))
     return guard

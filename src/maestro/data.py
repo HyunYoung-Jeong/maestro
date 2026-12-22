@@ -89,13 +89,17 @@ def env_name(did: str) -> str:
     return f"MAESTRO_DATA_{did.upper()}"
 
 
-def _file_sha(p: Path, cache: dict) -> str:
+def _file_sha(p: Path, cache: dict, read: bool = True) -> str | None:
+    """The file's sha256, streamed, or the cached one if its metadata is unchanged; with `read` False a miss
+    is None (the caller holds a lock it must not hold while reading)."""
     st = p.stat()
     key = os.path.realpath(p)
     meta = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
     hit = cache.get(key)
     if isinstance(hit, list) and len(hit) == 6 and hit[:5] == meta and isinstance(hit[5], str) and HEX.fullmatch(hit[5]):
         return hit[5]  # anything else (an old or damaged entry) is a miss: it only costs time
+    if not read:
+        return None
     h = hashlib.sha256()
     with p.open("rb") as f:
         while chunk := f.read(1 << 20):
@@ -216,7 +220,7 @@ def _tracked(root: Path, path: Path, base_sha: str | None = None) -> bool:
 def frozen(root: Path, run_id: str, plan_version: int) -> dict:
     """The frozen registry of a plan version ({} if none was frozen), read against its recorded hash."""
     rel = f"data-v{plan_version}.json"
-    conn = store.connect(root / ".maestro")
+    conn = store.connect_readonly(root / ".maestro")
     try:
         if store.artifact_sha(conn, run_id, rel) is None:
             return {}

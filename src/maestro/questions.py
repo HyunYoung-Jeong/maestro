@@ -598,6 +598,8 @@ REASON_TEXT = {
     "needs_user": "리뷰 지적 중 사람의 판단이 필요한 항목이 있습니다",
     "lead_no_changes": "리드 호출이 아무 파일도 바꾸지 않았습니다",
     "packet_blocked": "컨텍스트 패킷이 막혔습니다(필수 자료 누락 또는 비밀 정보)",
+    "evidence_incomplete": "수정할 결함은 없지만 완료에 필요한 실행 근거가 없거나 손상됐습니다. 근거 복구가 필요합니다. "
+                           "다시 시도하면 같은 후보를 다시 리뷰하고, 손상된 근거는 검사를 다시 실행해 새로 만듭니다",
     "integration_checks_failed": "각 작업의 검사는 통과했지만 통합 검사가 실패했습니다. 어느 작업이 고칠지 정해 주세요",
 }
 
@@ -625,10 +627,19 @@ def ensure_checkpoint(root: Path, conn, run_id: str) -> dict | None:
         runtime.append({"id": chr(ord("A") + len(runtime)), **OPTION_TEMPLATES["hold"], "template": "hold"})
         options = []
     else:
-        options = [{"template": t} for t in CHECKPOINT_OPTIONS.get(reason, ["retry"]) + ["hold"]]
+        templates = CHECKPOINT_OPTIONS.get(reason, ["retry"])
+        if reason == reviews.EVIDENCE:  # recovery is another review round; a damaged record or another commit is no matter of opinion
+            templates = ["retry" if info["round"] < info["max_review_rounds"] else "extra_review_round"] + \
+                ([] if info["evidence"] or info.get("moved") else ["dismiss_findings"])
+        options = [{"template": t} for t in templates + ["hold"]]
     detail = []
     for f in info.get("findings") or []:
         detail.append(f"- {f.get('scope_id', '')} {f.get('id')} [{f.get('severity')}] {f.get('location', '')}")
+    for e in info.get("evidence") or []:
+        detail.append(f"- 근거 {e.get('check') or '검증 기록'}: {e['reason']}" + (f" ({e['path']})" if e.get("path") else ""))
+    for m in info.get("moved") or []:
+        detail.append(f"- 작업 트리 {m.get('task_id')}이(가) 복구 대상 후보 {info['candidate_sha'][:12]}와 다릅니다 ({m['reason']}). "
+                      f"{(m.get('reviewed_sha') or info['candidate_sha'])[:12]} 커밋으로 되돌린 뒤 다시 시도하세요")
     for c in info.get("checks") or []:
         if c.get("status") != "passed":
             detail.append(f"- 검사 {c.get('check')}: {c.get('status')} ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})")
@@ -844,7 +855,7 @@ def consume_resumes(root: Path, conn, run_id: str) -> list[dict]:
     """Resume ready tasks once per resume key; a task still blocked by another question waits.
     Then re-evaluate the run: unpark when allowed, and let a waiting `responding` run complete."""
     out = []
-    with store.tx(conn):
+    with reviews.evaluating(root, conn, run_id):
         run = store.get_run(conn, run_id)
         if run["state"] in TERMINAL:
             return []

@@ -241,6 +241,10 @@ def _candidate(cand: dict, rank: int, b: _Builder, as_data: bool):
         b.add(dest, text, ref=f"candidate:{rel}", provenance=f"candidate:{commit}",
               trust="untrusted_candidate", reason="changed file of the candidate", mandatory=True,
               min_level="L0", source_sha=sha256(data))
+    if commit and rank >= 1:  # what the evidence is compared with; a blind review has no evidence to compare
+        b.add("candidate/commit.json", json.dumps({"candidate_sha": commit}) + "\n", ref="candidate:commit",
+              provenance="runtime_frozen", trust="runtime_evidence", reason="the commit under review, as the runtime "
+              "froze it", mandatory=True, min_level="L1")
     claims = cand.get("claims")
     if claims:
         if rank < 1:
@@ -382,11 +386,13 @@ def _select(bundle: list[tuple[dict, dict]], memory: list[dict], text: str, abou
 
 def run_decisions(conn, run_id: str, run_dir: Path, brief_version: int, b: "_Builder | None" = None) -> list[dict]:
     """Answers applied to this run's questions under `brief_version` that carry content (a chosen
-    option or free text), oldest first. Runtime controls (budget effects, hold, fix assignment)
-    are not requirements and are left out. Each decision record is read by its recorded hash."""
+    option or free text), oldest first. Runtime controls (budget effects, hold, fix assignment, and any
+    option of a checkpoint the runtime itself asked, such as a retry) are not requirements and are left out:
+    they never reach a packet. Such a question quotes reviewers' findings, so a person's free text on it is
+    kept without the question (a blind reviewer reads this item). Each record is read by its recorded hash."""
     out = []
-    for q in conn.execute("SELECT q.question_id, q.text, q.issue, q.blocks, d.path, d.resolution_source FROM questions q"
-                          " JOIN question_decisions d USING (run_id, question_id) WHERE q.run_id=? AND"
+    for q in conn.execute("SELECT q.question_id, q.text, q.askers, q.park_seq, q.blocks, d.path,"
+                          " d.resolution_source FROM questions q JOIN question_decisions d USING (run_id, question_id) WHERE q.run_id=? AND"
                           " q.brief_version=? ORDER BY d.created_at, q.n", (run_id, brief_version)).fetchall():
         raw = _frozen(conn, run_id, run_dir, q["path"], b) if b is not None else store.read_frozen(
             conn, run_id, run_dir, q["path"])
@@ -396,13 +402,16 @@ def run_decisions(conn, run_id: str, run_dir: Path, brief_version: int, b: "_Bui
         opt = doc.get("option") or {}
         if opt.get("effect") or opt.get("hold"):
             continue
-        answer = " / ".join(x for x in (opt.get("label"), doc.get("answer")) if x)
+        checkpoint = q["park_seq"] is not None and json.loads(q["askers"])[0] == "runtime"
+        answer = " / ".join(x for x in (None if checkpoint else opt.get("label"), doc.get("answer")) if x)
         if not answer:
             continue
         via = conn.execute("SELECT source FROM question_answers WHERE run_id=? AND question_id=? AND outcome='applied'"
                            " ORDER BY id LIMIT 1", (run_id, q["question_id"])).fetchone()
-        out.append({"question_id": q["question_id"], "question": q["text"], "answer": answer,
-                    "choice": opt.get("id"), "source": f"{q['resolution_source']}:{via[0] if via else 'runtime'}",
+        out.append({"question_id": q["question_id"], "answer": answer,
+                    "question": "(said while the run was parked)" if checkpoint else q["text"],
+                    "choice": None if checkpoint else opt.get("id"),
+                    "source": f"{q['resolution_source']}:{via[0] if via else 'runtime'}",
                     "tasks": [x["task_id"] for x in json.loads(q["blocks"])], "decision_ref": q["path"]})
     return out
 

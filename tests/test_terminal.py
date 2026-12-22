@@ -37,9 +37,9 @@ def test_dry_run_plans_four_areas_with_verified_commands_only(repo):
     assert all(isinstance(c, list) and c[0] == "tmux" for c in out["commands"])
     sends = [c[-2] for c in out["commands"] if c[1] == "send-keys"]
     assert "./dev/flow watch r-000000000000" in sends
-    assert any(c.startswith("./dev/flow status r-000000000000 && ./dev/flow questions r-000000000000") for c in sends)
+    assert "./dev/flow status r-000000000000 --watch" in sends  # refreshes itself (ADR-0028)
     assert {"./dev/flow tail r-000000000000 --adapter claude", "./dev/flow tail r-000000000000 --adapter codex"} <= set(sends)
-    assert not any(" drive " in c and not c.split("&& ")[-1].startswith("echo") for c in sends)  # never starts a run
+    assert not any(" drive " in c for c in sends)  # never starts a run
     assert out["iterm2_hint"] == f"tmux -CC attach -t {out['session']}" and not out["created"]
 
 

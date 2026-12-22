@@ -2,8 +2,8 @@
 context, memory, ready, review, reviews, respond, decide, resume, ask, questions, report, watch,
 cancel, start, data, doctor, demo, drive, metrics, slack serve, and the hidden `_run-job`.
 
-Every command prints one JSON object on stdout, except `watch` (one line per event) and
-`slack serve` (one JSON status line per pass). Failures
+Every command prints one JSON object on stdout, except `watch` (one line per event), `tail`,
+`status --watch` (text for a person) and `slack serve` (one JSON status line per pass). Failures
 print {"ok": false, "error": ...} and exit 1.
 """
 
@@ -35,10 +35,11 @@ FLOW = "./dev/flow"
 
 
 class Project:
-    def __init__(self, cwd: Path):
+    def __init__(self, cwd: Path, view: bool = False):
+        """`view`: only look (a read-only connection; a project without state stays without)."""
         self.root = ctx.project_root(cwd)
         self.state_dir = self.root / ".maestro"
-        self.conn = store.connect(self.state_dir)
+        self.conn = (store.connect_readonly if view else store.connect)(self.state_dir)
 
     def project_id(self) -> str:
         path = self.state_dir / "project.json"
@@ -351,6 +352,7 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
     if run["state"] != "implementing":
         raise MaestroError(f"ready needs an implementing run (state {run['state']})", code="invalid_state",
                            state=run["state"], next_command=reviews.next_command(p.conn, run_id))
+    reviews.refuse_other_candidate(p.root, p.conn, run_id)
     plan = reviews.plan_of(p.conn, p.root, run)
     task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
     if task is None:
@@ -362,6 +364,7 @@ def ready(p: Project, run_id: str, task_id: str) -> dict:
     frozen = workspace.freeze_candidate(p.root, p.run_dir(run_id), run_id, task_id, run["base_sha"], wt,
                                         task["owned_paths"], plan_version=run["plan_version"])
     cand = frozen["candidate"]
+    reviews.refuse_other_candidate(p.root, p.conn, run_id, cand)
     with store.tx(p.conn):
         cur = p.run(run_id)
         if (cur["state"], cur["plan_version"]) != ("implementing", run["plan_version"]):
@@ -522,7 +525,12 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--brief", required=True)
     s.add_argument("--plan")
     for name in ("status", "plan", "reviews"):
-        sub.add_parser(name).add_argument("run_id")
+        s = sub.add_parser(name)
+        s.add_argument("run_id")
+        if name == "status":
+            s.add_argument("--watch", action="store_true",
+                           help="a short summary for a person, redrawn when it changes until the run ends (read-only)")
+            s.add_argument("--once", action="store_true", help="with --watch: print the summary once")
     sub.add_parser("models").add_argument("run_id", nargs="?")
     s = sub.add_parser("context")
     s.add_argument("target", nargs="+", metavar="ID | request ID")
@@ -627,10 +635,18 @@ def main(argv: list[str] | None = None) -> int:
             p = Project(Path.cwd())
             return slack_bridge.serve_cli(p.root, p.conn, args.seconds, args.once)
         elif args.cmd == "watch":
-            return watch(Project(Path.cwd()), args.run_id, args.once, args.from_seq)
+            return watch(Project(Path.cwd(), view=True), args.run_id, args.once, args.from_seq)
+        elif args.cmd == "status" and (args.watch or args.once):
+            if not args.watch:
+                raise MaestroError("--once needs --watch", code="invalid_input")
+            from .live import follow_board
+            p = Project(Path.cwd(), view=True)
+            p.run(args.run_id)  # unknown run -> error
+            follow_board(p.root, p.conn, args.run_id, args.once)
+            return 0
         elif args.cmd == "tail":
             from .live import follow
-            p = Project(Path.cwd())
+            p = Project(Path.cwd(), view=True)
             p.run(args.run_id)  # unknown run -> error
             follow(reviews._run_dir(p.root, args.run_id), args.adapter,
                    lambda: p.run(args.run_id)["state"] in TERMINAL, out=lambda s: print(s, flush=True),

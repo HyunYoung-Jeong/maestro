@@ -174,7 +174,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
     for j in jobs:
         rows.setdefault((j["plan_version"], j["scope_id"], j["round"]), []).append(j)
     by_scope: dict[tuple, dict] = {}
-    total, sev, answered, policy = 0, Counter(), Counter(), 0
+    total, sev, kinds, answered, policy = 0, Counter(), Counter(), Counter(), 0
     fixed: list[tuple] = []
     for j in jobs:
         fs = _findings(conn, root, j)
@@ -184,6 +184,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
         rnd["complete"] = _complete(need, rows[(j["plan_version"], j["scope_id"], j["round"])])
         total += len(fs)
         sev.update(f["severity"] for f in fs)
+        kinds.update(f.get("kind", "defect") for f in fs)
         for r in (responses.get(j["job_id"]) or {}).get("responses", []):
             answered[r["status"]] += 1
             policy += r.get("note") == drive.NOTE
@@ -201,7 +202,7 @@ def _review(conn, root: Path, run_id: str, jobs: list, responses: dict) -> tuple
         elif not any((g["criterion"], g["location"]) == (f["criterion"], f["location"]) for g in later[0][1]["findings"]):
             confirmed += 1
     effect = {
-        "findings": _m(total, by_severity=dict(sev)),
+        "findings": _m(total, by_severity=dict(sev), by_kind=dict(kinds)),
         "answers": _m(sum(answered.values()), by_status=dict(answered), by_drive_policy=policy),
         "findings_confirmed_by_fix": _m(
             confirmed, fixed_answers=len(fixed), not_rereviewed=unverifiable, rereview_incomplete=incomplete,
@@ -418,9 +419,10 @@ def result_path(root: Path, run_id: str) -> Path:
 def _snapshot(root: Path, conn, run_id: str) -> tuple[dict, bytes | None, Exception | None]:
     """metrics doc and result.md bytes from one read transaction; a result.md render error is returned,
     so metrics.json is still written."""
-    from . import result_report  # late: it imports specialists, which imports this package's modules
+    from . import result_report, specialists  # late: specialists imports this package's modules
     own = not conn.in_transaction
     if own:
+        specialists.hash_gates(root, conn, store.get_run(conn, run_id))
         conn.execute("BEGIN")
     try:
         doc = _compute(root, conn, run_id)

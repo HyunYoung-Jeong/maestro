@@ -1,6 +1,6 @@
 """`maestro start` (spec 5): one tmux session per repository; one window per run (named by the run id,
-`main` without one) with four areas: claude and codex calls followed live with `tail`, watch,
-status/questions. `start --run` for another run adds its window and switches to it; earlier windows,
+`main` without one) with four areas: claude and codex calls followed live with `tail`, watch, and the
+status board (`status --watch`: state and open questions, redrawn when they change). `start --run` for another run adds its window and switches to it; earlier windows,
 and any `drive` running in them, are left alone. Re-running for the same run only switches and
 attaches. Opening or re-attaching never starts a model or worker. iTerm2 enters it with `tmux -CC attach -t <name>`.
 
@@ -44,14 +44,12 @@ def _panes(run_id: str | None) -> list[str]:
     """Text typed into interactive shells: run ids are validated AND every value is shell-quoted."""
     r, f = shlex.quote(run_id or ""), shlex.quote(FLOW)
     watch = f"{f} watch {r}" if run_id else "echo " + shlex.quote(f"watch: {FLOW} watch RUN_ID")
-    status = f"{f} status {r} && {f} questions {r}" if run_id else \
-        "echo " + shlex.quote(f"status: {FLOW} status RUN_ID; {FLOW} questions RUN_ID")
+    status = f"{f} status {r} --watch" if run_id else "echo " + shlex.quote(f"status: {FLOW} status RUN_ID --watch")
     if not run_id:
         return ["echo " + shlex.quote(f"claude: {FLOW} tail RUN_ID --adapter claude"),
                 "echo " + shlex.quote(f"codex: {FLOW} tail RUN_ID --adapter codex"), watch, status]
-    # opening the session never starts a call: the run is driven by `drive`, these panes only follow it
-    return [f"{f} tail {r} --adapter claude", f"{f} tail {r} --adapter codex", watch,
-            f"{status} && echo " + shlex.quote(f"drive it: {FLOW} drive {run_id}")]
+    # opening the session never starts a call: the run is driven by `drive`, these panes only follow it (the board names the command)
+    return [f"{f} tail {r} --adapter claude", f"{f} tail {r} --adapter codex", watch, status]
 
 
 def start(root: Path, run_id: str | None = None, socket: str | None = None, dry_run: bool = False,

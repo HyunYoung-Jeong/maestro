@@ -7,7 +7,7 @@ import json
 
 DECISIONS_ITEM = "run-decisions.json"  # packets.py writes it: answers applied during the run
 MAX_LEFT_OUT = 40  # names of left-out documents shown to a lead
-FINDING_FIELDS = ("id", "criterion", "severity", "location", "condition", "expected", "observed",
+FINDING_FIELDS = ("id", "kind", "criterion", "severity", "location", "condition", "expected", "observed",
                   "evidence", "verify")
 
 
@@ -76,19 +76,45 @@ def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+# What a reviewer's level gives it to judge. The blind text never says whether the checks passed.
+BLIND = ("This is a blind review: execution evidence (the runtime's check results and logs), the author's own "
+         "claims and the project's decisions and handoffs were withheld from you on purpose. The runtime runs the "
+         "registered checks itself, and another reviewer compares their results with the criteria. Judge what you "
+         "have, independently: the implementation, its logic, counterexamples, the design of the tests, and "
+         "whether the way each criterion is verified could show that it holds. You cannot see whether the checks "
+         "passed; assume neither. That withheld material is absent, or that you could not confirm a result "
+         "without it, is not a finding of any kind. These are still defects, reported as usual: wrong "
+         "verification logic, a result the candidate claims that its own files contradict or do not support, "
+         "and tests too weak for a criterion.")
+AWARE = ("evidence/ holds the runtime's check results for this candidate. Compare them with every acceptance "
+         "criterion: each check's status, and the metrics and replicates if there are any. If they lack what a "
+         "criterion needs, report that as missing_evidence.")
+COMMIT = ("candidate/commit.json names the commit under review, recorded by the runtime apart from evidence/. Each "
+          "result's candidate_sha must be that commit; report results for another one as missing_evidence.")
+
+
 def reviewer(packet: dict, focus=()) -> str:
-    """The packet's own instructions, a manifest summary, the review policy's focus (if any) and the
-    output contract."""
+    """The packet's own instructions, a manifest summary, what this reviewer's level has to judge (ADR-0027),
+    the review policy's focus (if any) and the output contract."""
+    blind = packet.get("level") == "L0"
     manifest = "\n".join(f"- {i['path']} ({_trust(i)}): {i['reason']}" for i in packet["items"])
     return "\n\n".join([
         "You are an independent, read-only reviewer. The current directory is a context packet with "
         "exactly these files:\n" + manifest,
         packet["instructions"],
         "Review candidate/change.diff and candidate/files/ against requirements.json (acceptance "
-        "criteria and constraints); evidence/ holds the runtime's check results. Report each way the "
-        "candidate fails a criterion or constraint as one finding with ids F-01, F-02, ... and the "
-        f"fields {', '.join(FINDING_FIELDS)}; severity is blocking, major or minor.",
-        *(["The project's review policy also asks you to check these points; report a problem with one "
+        "criteria and constraints). Report each way the candidate fails a criterion or constraint as one "
+        f"finding with ids F-01, F-02, ... and the fields {', '.join(FINDING_FIELDS)}; severity is blocking, "
+        "major or minor.",
+        BLIND if blind else AWARE,
+        *([COMMIT] if _item(packet, "candidate/commit.json") else []),  # packets frozen before ADR-0027 have none
+        "`kind` is defect for a problem of the candidate, whatever it concerns: code, logic, tests, the "
+        "verification method, or a claim its files do not support. It is missing_evidence only when you cannot "
+        "judge a criterion because review material you should have been given is absent, incomplete or "
+        "unreadable; it asks for the material, not for a change of the candidate.",
+        *(["The project's review policy also asks you to check these points"
+           + (" (here: in the code and the method, not in the withheld results)" if blind else "")
+           + "; report a problem with one "
            "as a finding like any other, with `criterion` naming the point:\n" + "\n".join(f"- {f}" for f in focus)]
           if focus else []),
         'Return only the findings JSON object {"findings": [...]}. Return {"findings": []} only if you '
@@ -106,7 +132,9 @@ def phase_reviewer(packet: dict, phase: str, focus=()) -> str:
         f"This is the {phase} phase. {scope}; those records are fixed and cannot be changed. Classify "
         "every earlier finding once by its `ref` as confirmed, retracted, context_missing or needs_evidence, "
         "with the grounds (code, test, decision or reasoning) in `grounds`. Do not agree just because "
-        "another reviewer did. Report anything new as new findings with ids not used before.",
+        "another reviewer did. A missing_evidence finding asked for material its reviewer did not have: retract "
+        "it if this packet holds that material, confirm it if it is missing here too. "
+        "Report anything new as new findings with ids not used before.",
         'Return only {"findings": [...new findings...], "verdicts": [{"ref": ..., "verdict": ..., '
         '"grounds": ...}]}.',
     ]) + "\n"

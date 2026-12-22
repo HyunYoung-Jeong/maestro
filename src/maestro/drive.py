@@ -22,7 +22,8 @@ uncommitted attempt stops the drive with `lead_call_failed`; another attempt nee
 `--retry-failed-lead` (recorded as `lead_retry_selected`). Failed review jobs are left to
 `resume --restart` (a new call is the user's choice).
 
-Finding policy `answer_accepted` (the only one): every open finding is answered "accepted" (the
+Finding policy `answer_accepted` (the only one): every open finding (a defect; missing evidence is never the
+lead's to fix, ADR-0027) is answered "accepted" (the
 author will fix it) and reaches the lead's next prompt. Nothing is recorded as fixed here: a fix is
 recorded (`findings_fix_verified`) only when a later candidate passes its checks and its own review
 round completes the run. Each answer carries NOTE and a `drive_findings_answered` event, so metrics can
@@ -233,7 +234,8 @@ def _respond(root: Path, conn, run_id: str, ready_reused: dict) -> dict:
     found, resp = [], None
     for j in jobs:
         findings = reviews._findings(conn, root, j)
-        found += [{"scope_id": j["scope_id"], **{k: f[k] for k in ("id", "severity", "location")}} for f in findings]
+        found += [{"scope_id": j["scope_id"], **{k: f[k] for k in ("id", "severity", "location")},
+                   "kind": f.get("kind", "defect")} for f in findings]
         if conn.execute("SELECT 1 FROM responses WHERE job_id=? AND stale=0", (j["job_id"],)).fetchone():
             continue  # already answered (by a person or an earlier drive): never answered twice
         resp = reviews.respond(root, conn, run_id, {
@@ -268,7 +270,7 @@ def _last_checks(conn, run_id: str, task_id: str | None) -> list[dict]:
     row = conn.execute("SELECT v.results FROM validations v JOIN candidates c ON c.run_id=v.run_id AND"
                        " c.candidate_id=v.candidate_id WHERE v.run_id=? AND (c.task_id=? OR ? IS NULL) AND"
                        " v.passed IS NOT NULL ORDER BY v.id DESC LIMIT 1", (run_id, task_id, task_id)).fetchone()
-    return json.loads(row[0]) if row else []
+    return reviews.recorded_checks(row[0]) or [] if row else []
 
 
 def _park(root: Path, conn, run_id: str, plan: dict, tasks: list[str], req: dict, task: str | None = None) -> str | None:
