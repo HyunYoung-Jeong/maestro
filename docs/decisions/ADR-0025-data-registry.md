@@ -21,3 +21,16 @@ Leads do not need the data: they write code and never run it (Claude leads have 
 - Private data must stay out of git and out of any file a lead writes; the runtime refuses tracked private data at submit and blocks review packets that touch registered paths, but it cannot read a model's mind: a lead could still hard-code a value it was told.
 - A check's metrics are the deliberate channel out of private data. Choosing metrics that do not leak individual records is the project's job.
 - Hashing large data costs time once per change; the cache makes unchanged data cheap.
+
+## Independent review
+Codex reviewed the change (15 findings: 6 P1, 7 P2, 2 P3); all were reproduced and fixed, with 14 regression tests that fail on the reviewed version. Changes to the decision above:
+- `data-vN.json` is read against its recorded artifact hash, like the other frozen inputs; an edited or missing file stops the run (`artifact_missing`). Before, editing it could turn private data public.
+- Private data is refused when git tracks it in the index **or in the run's base commit** (the lead worktrees start there), compared case-blind (one file on a case-insensitive volume), without pathspecs, and failing closed when git fails.
+- Registrations that overlap (same file, or one inside the other) must have the same sensitivity, so a public entry cannot read private data.
+- A check's registered data is checked between replicates too; data changed by one replicate ends the series and fails the check `data_modified`.
+- The hash cache key adds device, inode and ctime, so a same-size replacement with a restored mtime is hashed again; a damaged cache is a miss.
+- Every registered path in the project, from today's registry and the frozen one, whether a check reads it or not, and in every spelling (as declared, links resolved), blocks a review packet whose diff touches it.
+- A passed validation (or a mode C ready record) is reused only while the data still has its frozen hashes; otherwise the check runs again and stops with `data_changed`. The mode C half has no test of its own (it shares the check with the tested single-lead path).
+- Checks never inherit `MAESTRO_DATA_*`, `MAESTRO_REPLICATE` or `MAESTRO_OUTPUT_DIR` from the parent environment.
+- The diagnostic of a private check (an invalid metric name, for example) is withheld like its log.
+- A non-table check entry, an unreadable `data.toml`: errors, not tracebacks.
