@@ -49,4 +49,6 @@ Codex review of `fix/interactive-submit`: 9 findings, 7 fixed and verified in a 
 
 - 0.5.0 preparation (2026-12-22, branch `worktree-context-priority`, not pushed): context selection (ADR-0021), conditional state/handoff duties in `AGENTS.md`, version 0.5.0 and changelog for everything since 0.4.5. `maestro-template` branch `docs/progressive-agents` (not pushed): guides per situation, and a pin to this branch's head. The pin holds only if this branch reaches `main` with a merge commit (not squash or rebase); otherwise rerun `scripts/p9/set_pin.py`. The template must not be merged before the runtime is pushed: its guides use the structured `open_questions` form, which 0.4.5 refuses. After the release, still open from before: a real canary task with `integration.delegate` on, and N81/N82 of ADR-0020.
 
-**Next action:** Get the human's approval for an independent Codex review of `8eaf61d..worktree-context-priority` (one real call), fix what it finds, then ask for approval to push, merge and release 0.5.0.
+- Codex review of that work (1 call): 18 findings, all fixed or answered (TEST_RESULTS); the template pin was moved to the fixed head.
+
+**Next action:** Ask the human for approval to push both branches, merge maestro with a merge commit, then the template, and release 0.5.0.
