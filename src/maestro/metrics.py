@@ -419,9 +419,10 @@ def result_path(root: Path, run_id: str) -> Path:
 def _snapshot(root: Path, conn, run_id: str) -> tuple[dict, bytes | None, Exception | None]:
     """metrics doc and result.md bytes from one read transaction; a result.md render error is returned,
     so metrics.json is still written."""
-    from . import result_report  # late: it imports specialists, which imports this package's modules
+    from . import result_report, specialists  # late: specialists imports this package's modules
     own = not conn.in_transaction
     if own:
+        specialists.hash_gates(root, conn, store.get_run(conn, run_id))
         conn.execute("BEGIN")
     try:
         doc = _compute(root, conn, run_id)

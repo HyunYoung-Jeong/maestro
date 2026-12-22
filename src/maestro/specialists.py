@@ -989,6 +989,17 @@ def gate_status(root: Path, conn, run, row) -> dict:
     return {"status": "passed", **key}
 
 
+def hash_gates(root: Path, conn, run) -> None:
+    """Outside a transaction: judge every written document once, so that the files behind its evidence are hashed
+    before a transaction judges it again (there no file is read: reviews.evidence_problems)."""
+    for row in conn.execute("SELECT * FROM specialist_jobs WHERE run_id=? AND kind='document' AND state='done'",
+                            (run["run_id"],)).fetchall():
+        try:
+            gate_status(root, conn, run, row)
+        except Exception:  # noqa: BLE001 - only a preparation: the transaction meets the same problem and reports it
+            pass
+
+
 def gate(root: Path, conn, run_id: str, job_id: str) -> dict:
     """Reviews of the current document by each missing reviewer, each from an adapter other than the
     writer's and the other reviewer's; a review is recorded only if the document, claims and evidence

@@ -12,6 +12,8 @@ from maestro import MaestroError, integration, metrics, reviews, specialists, st
 
 from acceptance import PASS, calls, events, final_sha, single
 from test_p7_parallel import A1, B1, setup_c
+from test_p8_specialists import claim, doc_out, sha
+from test_plan_specialist_jobs import job
 from test_review_evidence_integrity import (C_SLOTS, FOUR, LEAD, OUTPUTS, REPRODUCE, commit, held_then_done, item,
                                             packets_of, raw, rec_of, recovering, reviewed, rounds, wt)
 from test_review_evidence_roles import (BLIND, DEFECT, INDEP, damaged, edit_results, gap, go, in_process,  # noqa: F401
@@ -373,6 +375,38 @@ def test_specialists_and_the_report_never_show_damaged_results(repo, reviewer, r
     report = path.read_text("utf-8")
     assert "987654" not in report and "damaged" in report.split("## Acceptance criteria")[1].split("##")[0]
     assert "damaged" in report.split("## Validation history")[1].split("##")[0]
+
+
+@pytest.mark.parametrize("damage", [False, True])
+def test_a_required_document_on_task_evidence_survives_a_restart(repo, reviewer, monkeypatch, damage):
+    """Mode C: a new process (no digest known yet) judges the gate, inside the completing transaction and for the
+    report. Intact files keep the document current; a changed one still makes it stale."""
+    reviewer(lambda packet_dir, prompt: [])
+    code, orig = "task:T-1:src/a/a.py", repo.json_file
+    docs = [job("S-1", "document", depends_on=["T-1"], inputs=["task:T-1", code], required=True, when="after_tasks",
+                budget=3)]
+    monkeypatch.setattr(repo, "json_file", lambda name, **kw: {
+        **orig(name, **kw), **({"specialist_jobs": docs} if name.startswith("plan") else {})})
+    run_id, conn = setup_c(repo, {"claude_lead": {"write": {"src/a/a.py": A1}}, "codex_lead": {"write": {"src/b/b.py": B1}},
+                                  "academic_writer": doc_out([claim(code, sha(A1))])}, slots=C_SLOTS, budget=FOUR)
+    real, hit = reviews.respond, []
+
+    def restarted(*a):
+        if damage and not hit:
+            hit.append(1)
+            row = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=(SELECT candidate_id FROM"
+                               " candidates WHERE run_id=? AND task_id='T-1')", (run_id, run_id)).fetchone()
+            (repo.root / ".maestro/runs" / run_id / json.loads(row[0])[0]["log"]).write_text("changed")
+        reviews._DIGESTS.clear()
+        return real(*a)
+    monkeypatch.setattr(reviews, "respond", restarted)
+    out = go(repo, run_id)
+    assert out["state"] == ("responding" if damage else "done"), out
+    reviews._DIGESTS.clear()
+    metrics.write(repo.root, conn, run_id)
+    row = next(line for line in (repo.root / ".maestro/runs" / run_id / "result.md").read_text("utf-8").splitlines()
+               if line.startswith("| S-1 "))
+    assert ("stale" in row) is damage and ("passed" in row) is not damage, row
 
 
 def test_finders_own_file_among_the_outputs_is_no_damage(repo, reviewer, monkeypatch):

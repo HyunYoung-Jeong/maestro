@@ -1551,6 +1551,8 @@ def evaluating(root: Path, conn, run_id: str):
                                   _validation_of(conn, run_id, cand["candidate_id"]))
         except MaestroError:
             pass  # the transaction meets the same problem and reports it
+        from . import specialists  # late: it imports this module
+        specialists.hash_gates(root, conn, run)  # required documents may cite other candidates' evidence
     with store.tx(conn):
         yield
 
