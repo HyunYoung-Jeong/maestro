@@ -8,6 +8,8 @@ Mode C (parallel) builds its integrated candidate in integration.py and schedule
 Config (`orchestration/config.toml`):
     [checks.<id>]  command = ["argv", ...]   # absent command -> recorded as "not_run" (never "passed")
                    timeout_seconds = 600
+                   outputs = true          # optional (ADR-0022): MAESTRO_OUTPUT_DIR outside the tree;
+                                           # its files are hashed, its metrics.json recorded
     [adapters]     mode = "fake" | "real"     # env MAESTRO_ADAPTERS overrides; default "real".
                                               # Read once, at the run's first submit, and pinned in
                                               # its routing snapshot (run_mode); never re-read mid-run.
@@ -20,9 +22,11 @@ numbers come from the invocations table, so they survive the detached worker and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -844,6 +848,60 @@ def _discard(root: Path, tree: Path) -> None:
     git(root, "worktree", "remove", "--force", "--", str(tree))
 
 
+METRICS_FILE = "metrics.json"
+METRIC_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")  # no dots: a document cites metrics.<name>
+MAX_METRICS, MAX_METRIC_STR, MAX_METRICS_BYTES = 200, 200, 64 * 1024
+
+
+def metrics_problem(doc) -> str | None:
+    """`metrics.json` is a flat object {name: number | string}: names are identifiers, numbers finite."""
+    if not isinstance(doc, dict):
+        return "metrics.json must be a JSON object"
+    if len(doc) > MAX_METRICS:
+        return f"metrics.json has {len(doc)} entries, over {MAX_METRICS}"
+    for k, v in doc.items():
+        if not METRIC_NAME.match(k):
+            return f"metric name {k!r} must match {METRIC_NAME.pattern}"
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return f"metric {k}: value must be a number or a string"
+        if isinstance(v, float) and not math.isfinite(v):
+            return f"metric {k}: value must be finite"
+        if isinstance(v, str) and len(v) > MAX_METRIC_STR:
+            return f"metric {k}: string over {MAX_METRIC_STR} characters"
+    return None
+
+
+def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
+    """{outputs_dir, outputs: [{path, sha256, bytes}], metrics | metrics_problem} of a finished check.
+    Only regular files count; links are never followed (a link named metrics.json is not read)."""
+    files = []
+    for dirpath, dirnames, names in os.walk(out_dir):
+        dirnames.sort()
+        for n in sorted(names):
+            p = Path(dirpath) / n
+            if p.is_symlink() or not p.is_file():
+                continue
+            h, size = hashlib.sha256(), 0
+            with p.open("rb") as f:
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+                    size += len(chunk)
+            files.append({"path": p.relative_to(out_dir).as_posix(), "sha256": h.hexdigest(), "bytes": size})
+    rec = {"outputs_dir": str(out_dir.relative_to(run_dir)), "outputs": files}
+    m = out_dir / METRICS_FILE
+    if m.is_symlink() or not m.is_file():
+        return rec
+    if m.stat().st_size > MAX_METRICS_BYTES:
+        return rec | {"metrics_problem": f"metrics.json is over {MAX_METRICS_BYTES} bytes"}
+    try:
+        doc = json.loads(m.read_bytes().decode("utf-8"),
+                         parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"{c} is not a number")))
+    except (ValueError, UnicodeDecodeError) as e:
+        return rec | {"metrics_problem": f"metrics.json is not valid JSON: {e}"}
+    why = metrics_problem(doc)
+    return rec | ({"metrics_problem": why} if why else {"metrics": doc})
+
+
 def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, checks_cfg: dict | None = None) -> list[dict]:
     """Run registered checks in `tree` (the frozen checkout), then verify the tree is unchanged.
     `checks_cfg` is a snapshot of `[checks]` (whose hash the caller records); default: read now."""
@@ -863,12 +921,21 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
             out.append({**res, "status": "not_run", "reason": "command must be a list of strings"})
             continue
-        log = log_dir / f"{cid}-{uuid.uuid4().hex[:8]}.log"
+        if entry.get("outputs", False) not in (True, False):
+            out.append({**res, "status": "not_run", "reason": "outputs must be true or false"})
+            continue
+        tag = f"{cid}-{uuid.uuid4().hex[:8]}"
+        log = log_dir / f"{tag}.log"
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        out_dir = None
+        if entry.get("outputs"):  # outside the checkout: the tree stays unchanged (ADR-0022)
+            out_dir = log_dir / f"{tag}-out"
+            out_dir.mkdir(parents=True)
+            env["MAESTRO_OUTPUT_DIR"] = str(out_dir)
         t0 = time.monotonic()
         try:
             proc = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=entry.get("timeout_seconds", 600),
-                                  env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                                  timeout=entry.get("timeout_seconds", 600), env=env)
         except FileNotFoundError:
             out.append({**res, "status": "not_run", "reason": f"executable not found: {cmd[0]}"})
             continue
@@ -877,9 +944,14 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
             continue
         data = proc.stdout + b"\n--- stderr ---\n" + proc.stderr
         log.write_bytes(data)
-        out.append({**res, "status": "passed" if proc.returncode == 0 else "failed",
-                    "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
-                    "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)})
+        rec = {**res, "status": "passed" if proc.returncode == 0 else "failed",
+               "exit_code": proc.returncode, "duration_s": round(time.monotonic() - t0, 3),
+               "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
+        if out_dir is not None:
+            rec |= collect_outputs(out_dir, _run_dir(root, run_id))
+            if rec.get("metrics_problem") and rec["status"] == "passed":
+                rec |= {"status": "failed", "reason": "invalid_metrics"}
+        out.append(rec)
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
     if head != cand["candidate_sha"] or changed:
@@ -1636,7 +1708,8 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
             "location": ", ".join(c["check"] for c in failed),
             "condition": "the runtime ran the project's registered checks on your last candidate",
             "expected": "every check passes", "observed": "; ".join(
-                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})" for c in failed),
+                f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})"
+                + (f": {c['metrics_problem']}" if c.get("metrics_problem") else "") for c in failed),
             "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
 
 
