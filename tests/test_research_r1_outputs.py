@@ -129,3 +129,111 @@ def test_a_document_can_cite_a_metric_by_key_path():
     assert specialists.section_text(evidence, "validation.results.0.metrics.rmse") == "0.125"
     assert specialists.section_text(evidence, "validation.results.0.metrics.platform") == "canary"
     assert specialists.section_text(evidence, "validation.results.0.metrics.missing") is None
+
+
+# --- Codex review of R1 (ADR-0022): regressions --------------------------------------------------------------
+
+def _tree(repo, tmp_path):
+    from maestro.context import git
+    tree = tmp_path / "t"
+    tree.mkdir()
+    git(tree, "init", "-q")
+    git(tree, "commit", "-q", "--allow-empty", "-m", "x")
+    (repo.root / ".maestro" / "runs" / "r-x" / "validations" / "c1").mkdir(parents=True, exist_ok=True)
+    return tree, {"candidate_id": "c1", "candidate_sha": git(tree, "rev-parse", "HEAD").strip()}
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("value", [1, 0, 1.0, "true"])
+def test_outputs_must_be_a_real_boolean(repo, tmp_path, value):
+    tree, cand = _tree(repo, tmp_path)
+    res = reviews._run_checks(repo.root, "r-x", cand, ["k"], tree,
+                              {"k": {"command": [sys.executable, "-c", "pass"], "outputs": value}})
+    assert res[0]["status"] == "not_run"
+
+
+def test_a_replaced_output_dir_fails_the_check(repo, tmp_path):
+    tree, cand = _tree(repo, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "metrics.json").write_text('{"x": 1}')
+    swap = [sys.executable, "-c", f"import os, shutil; d = os.environ['MAESTRO_OUTPUT_DIR']; os.rmdir(d); "
+                                  f"os.symlink({str(elsewhere)!r}, d)"]
+    (res,) = reviews._run_checks(repo.root, "r-x", cand, ["k"], tree, {"k": {"command": swap, "outputs": True}})
+    assert res["status"] == "failed" and res["reason"] == "invalid_outputs" and "metrics" not in res
+
+
+def test_an_unreadable_output_is_recorded_not_raised(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root reads everything")
+    out = tmp_path / "run" / "o"
+    out.mkdir(parents=True)
+    (out / "a.bin").write_bytes(b"x")
+    (out / "a.bin").chmod(0)
+    try:
+        rec = reviews.collect_outputs(out, tmp_path / "run")
+    finally:
+        (out / "a.bin").chmod(0o600)
+    assert "could not be read" in rec["outputs_problem"] and "outputs" not in rec
+
+
+@pytest.mark.parametrize("text,why", [("[" * 100000 + "]" * 100000, "not valid JSON"),
+                                      ('{"label": "\\ud800"}', "UTF-8"), ('{"rmse\\n": 1}', "must match")])
+def test_hostile_metrics_are_invalid_not_crashes(tmp_path, text, why):
+    out = tmp_path / "run" / "o"
+    out.mkdir(parents=True)
+    (out / "metrics.json").write_text(text)
+    reviews.MAX_METRICS_BYTES, old = 10 ** 6, reviews.MAX_METRICS_BYTES
+    try:
+        assert why in reviews.collect_outputs(out, tmp_path / "run")["metrics_problem"]
+    finally:
+        reviews.MAX_METRICS_BYTES = old
+
+
+def test_manifest_is_sorted_by_path(tmp_path):
+    out = tmp_path / "run" / "o"
+    (out / "b").mkdir(parents=True)
+    for rel in ("z.txt", "b/a.txt", "a.txt", "metrics.json"):
+        (out / rel).write_text("{}" if rel == "metrics.json" else rel)
+    rec = reviews.collect_outputs(out, tmp_path / "run")
+    assert [o["path"] for o in rec["outputs"]] == ["a.txt", "b/a.txt", "metrics.json", "z.txt"]
+    assert rec["metrics"] == {}
+
+
+def test_a_canary_in_a_metric_diagnostic_never_reaches_the_lead(repo):
+    bad = [sys.executable, "-c", "import json, os, pathlib, sys; src = pathlib.Path('src/resume.py').read_text(); "
+                                 "pathlib.Path(os.environ['MAESTRO_OUTPUT_DIR'], 'metrics.json').write_text("
+                                 "json.dumps({'canary' + 'Zq9.x': 1} if 'ok' not in src else {'v': 1}))"]  # not literal here
+    scen = {"claude_lead#1": {"write": {"src/resume.py": "x = 1\n"}},
+            "claude_lead#2": {"write": {"src/resume.py": "ok = 1\n"}}}
+    run_id, conn = single(repo, scen, check=bad, extra_checks=OUTPUTS + '\n[packets]\ncanaries = ["canaryZq9"]\n')
+    out = drive(repo, run_id)
+    assert out["state"] == "done", out
+    fix = prompts(repo, run_id)[1]
+    assert "invalid_metrics" in fix and "canaryZq9" not in fix and "withheld" in fix
+
+
+def test_an_interrupted_validation_is_reused_not_rerun(repo, monkeypatch):
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}}, check=WRITE,
+                          extra_checks=OUTPUTS)
+    real = reviews._insert_jobs
+
+    def crash(*a, **k):
+        raise RuntimeError("drive killed after the validation was recorded")
+    monkeypatch.setattr(reviews, "_insert_jobs", crash)
+    with pytest.raises(RuntimeError):
+        drive(repo, run_id)
+    monkeypatch.setattr(reviews, "_insert_jobs", real)
+    assert drive(repo, run_id)["state"] == "done"
+    run_dir = repo.root / ".maestro" / "runs" / run_id
+    assert len(list((run_dir / "validations").glob("*/*-out"))) == 1          # the experiment ran once
+    assert len(_validations(conn, run_id)) == 1
+
+
+def test_empty_outputs_are_reported(repo):
+    run_id, conn = single(repo, {"claude_lead": {"write": {"src/resume.py": "ok = 1\n"}}}, extra_checks=OUTPUTS)
+    assert drive(repo, run_id)["state"] == "done"
+    text = (repo.root / ".maestro" / "runs" / run_id / "result.md").read_text("utf-8")
+    assert "0 output files" in text and "metrics" not in _validations(conn, run_id)[0][0]

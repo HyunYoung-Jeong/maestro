@@ -849,55 +849,79 @@ def _discard(root: Path, tree: Path) -> None:
 
 
 METRICS_FILE = "metrics.json"
-METRIC_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")  # no dots: a document cites metrics.<name>
+METRIC_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # fullmatch; no dots: a document cites metrics.<name>
 MAX_METRICS, MAX_METRIC_STR, MAX_METRICS_BYTES = 200, 200, 64 * 1024
 
 
 def metrics_problem(doc) -> str | None:
-    """`metrics.json` is a flat object {name: number | string}: names are identifiers, numbers finite."""
+    """`metrics.json` is a flat object {name: number | string}: names are identifiers, numbers finite,
+    strings valid UTF-8."""
     if not isinstance(doc, dict):
         return "metrics.json must be a JSON object"
     if len(doc) > MAX_METRICS:
         return f"metrics.json has {len(doc)} entries, over {MAX_METRICS}"
     for k, v in doc.items():
-        if not METRIC_NAME.match(k):
+        if not METRIC_NAME.fullmatch(k):
             return f"metric name {k!r} must match {METRIC_NAME.pattern}"
         if isinstance(v, bool) or not isinstance(v, (int, float, str)):
             return f"metric {k}: value must be a number or a string"
         if isinstance(v, float) and not math.isfinite(v):
             return f"metric {k}: value must be finite"
-        if isinstance(v, str) and len(v) > MAX_METRIC_STR:
-            return f"metric {k}: string over {MAX_METRIC_STR} characters"
+        if isinstance(v, str):
+            if len(v) > MAX_METRIC_STR:
+                return f"metric {k}: string over {MAX_METRIC_STR} characters"
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return f"metric {k}: string is not valid UTF-8"
     return None
 
 
+def _no_constant(c):
+    raise ValueError(f"{c} is not a number")
+
+
 def collect_outputs(out_dir: Path, run_dir: Path) -> dict:
-    """{outputs_dir, outputs: [{path, sha256, bytes}], metrics | metrics_problem} of a finished check.
-    Only regular files count; links are never followed (a link named metrics.json is not read)."""
-    files = []
-    for dirpath, dirnames, names in os.walk(out_dir):
-        dirnames.sort()
-        for n in sorted(names):
-            p = Path(dirpath) / n
-            if p.is_symlink() or not p.is_file():
-                continue
-            h, size = hashlib.sha256(), 0
-            with p.open("rb") as f:
-                while chunk := f.read(1 << 20):
-                    h.update(chunk)
-                    size += len(chunk)
-            files.append({"path": p.relative_to(out_dir).as_posix(), "sha256": h.hexdigest(), "bytes": size})
-    rec = {"outputs_dir": str(out_dir.relative_to(run_dir)), "outputs": files}
-    m = out_dir / METRICS_FILE
-    if m.is_symlink() or not m.is_file():
+    """{outputs_dir, outputs: [{path, sha256, bytes}] sorted by path, metrics | metrics_problem} of a
+    finished check, or {outputs_dir, outputs_problem} if the directory cannot be read completely. Only
+    regular files count; links are never followed. metrics.json is validated from the bytes hashed."""
+    rec = {"outputs_dir": str(out_dir.relative_to(run_dir))}
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        return rec | {"outputs_problem": "the output directory was replaced (a link or not a directory)"}
+    files, metrics_bytes = [], None
+
+    def fail(e):
+        raise e
+    try:
+        for dirpath, dirnames, names in os.walk(out_dir, onerror=fail):
+            for n in names:
+                p = Path(dirpath) / n
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(out_dir).as_posix()
+                h, size, keep = hashlib.sha256(), 0, rel == METRICS_FILE
+                data = bytearray()
+                with p.open("rb") as f:
+                    while chunk := f.read(1 << 20):
+                        h.update(chunk)
+                        size += len(chunk)
+                        if keep and size <= MAX_METRICS_BYTES:
+                            data += chunk
+                files.append({"path": rel, "sha256": h.hexdigest(), "bytes": size})
+                if keep:
+                    metrics_bytes = bytes(data) if size <= MAX_METRICS_BYTES else b""
+                    metrics_size = size
+    except OSError as e:
+        return rec | {"outputs_problem": f"output files could not be read: {type(e).__name__}"}
+    rec["outputs"] = sorted(files, key=lambda f: f["path"])
+    if metrics_bytes is None:
         return rec
-    if m.stat().st_size > MAX_METRICS_BYTES:
+    if metrics_size > MAX_METRICS_BYTES:
         return rec | {"metrics_problem": f"metrics.json is over {MAX_METRICS_BYTES} bytes"}
     try:
-        doc = json.loads(m.read_bytes().decode("utf-8"),
-                         parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"{c} is not a number")))
-    except (ValueError, UnicodeDecodeError) as e:
-        return rec | {"metrics_problem": f"metrics.json is not valid JSON: {e}"}
+        doc = json.loads(metrics_bytes.decode("utf-8"), parse_constant=_no_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError) as e:
+        return rec | {"metrics_problem": f"metrics.json is not valid JSON: {str(e)[:200] or type(e).__name__}"}
     why = metrics_problem(doc)
     return rec | ({"metrics_problem": why} if why else {"metrics": doc})
 
@@ -921,7 +945,7 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
         if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
             out.append({**res, "status": "not_run", "reason": "command must be a list of strings"})
             continue
-        if entry.get("outputs", False) not in (True, False):
+        if type(entry.get("outputs", False)) is not bool:
             out.append({**res, "status": "not_run", "reason": "outputs must be true or false"})
             continue
         tag = f"{cid}-{uuid.uuid4().hex[:8]}"
@@ -949,8 +973,9 @@ def _run_checks(root: Path, run_id: str, cand: dict, check_ids, tree: Path, chec
                "log": str(log.relative_to(_run_dir(root, run_id))), "log_sha256": sha256(data)}
         if out_dir is not None:
             rec |= collect_outputs(out_dir, _run_dir(root, run_id))
-            if rec.get("metrics_problem") and rec["status"] == "passed":
-                rec |= {"status": "failed", "reason": "invalid_metrics"}
+            if rec["status"] == "passed" and (rec.get("outputs_problem") or rec.get("metrics_problem")):
+                rec |= {"status": "failed", "reason": "invalid_outputs" if rec.get("outputs_problem")
+                        else "invalid_metrics"}
         out.append(rec)
     head = git(tree, "rev-parse", "HEAD").strip()
     changed = workspace.uncommitted(tree)
@@ -1084,10 +1109,18 @@ def _release(conn, run_id: str, candidate_id: str, claim: int | None = None) -> 
 
 def _validated(root, conn, run, versions, plan, slots, cand, tree, guard, checks_cfg, claim) -> dict:
     run_id = run["run_id"]
-    checks = _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
+    # a passed validation of this candidate under this check config (a drive stopped before scheduling its
+    # reviews) is reused: the checks, and any experiment they run, never run twice (ADR-0022)
+    prev = conn.execute("SELECT results FROM validations WHERE run_id=? AND candidate_id=? AND checks_sha256=?"
+                        " AND passed=1 AND id<>? ORDER BY id DESC LIMIT 1",
+                        (run_id, cand["candidate_id"], sha256(canonical_json(checks_cfg)), claim)).fetchone()
+    checks = json.loads(prev[0]) if prev else \
+        _run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
     passed = all(c["status"] == "passed" for c in checks)
 
     def record():
+        if prev:  # recorded when it ran; this claim row goes when it is released
+            return
         conn.execute("UPDATE validations SET passed=?, results=?, created_at=? WHERE id=?",
                      (int(passed), json.dumps(checks), store.now(), claim))
         store.append_event(conn, run_id, "validation_recorded",
@@ -1704,12 +1737,17 @@ def _check_finding(root: Path, conn, run, task_id: str) -> dict | None:
         text = data.decode("utf-8", "replace")
         return "(log withheld: it matches a secret pattern or canary)" if packets.has_secret(text, canaries) \
             else text[-1500:]
+
+    def problem(c):  # its text comes from the check's own files: screened like a log
+        why = c.get("outputs_problem") or c.get("metrics_problem")
+        return why and ("(withheld: it matches a secret pattern or canary)" if packets.has_secret(why, canaries)
+                        else why)
     return {"id": "CHECKS", "severity": "blocking", "criterion": "registered checks",
             "location": ", ".join(c["check"] for c in failed),
             "condition": "the runtime ran the project's registered checks on your last candidate",
             "expected": "every check passes", "observed": "; ".join(
                 f"{c['check']} failed ({c.get('reason') or 'exit ' + str(c.get('exit_code'))})"
-                + (f": {c['metrics_problem']}" if c.get("metrics_problem") else "") for c in failed),
+                + (f": {problem(c)}" if problem(c) else "") for c in failed),
             "evidence": " | ".join(tail(c) for c in failed) or "no log", "verify": "run the failed checks"}
 
 
