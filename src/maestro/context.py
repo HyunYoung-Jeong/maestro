@@ -57,14 +57,32 @@ def _entries(root: Path, sha: str, directory: str) -> list[dict]:
     return sorted(items, key=lambda i: i["path"])
 
 
+def _commit_times(root: Path, sha: str) -> dict[str, int]:
+    """{path: committer time of the newest first-parent commit up to `sha` that changed it}: a document that
+    came in through a merge counts from the merge."""
+    out, when = {}, 0
+    for token in git(root, "log", "-z", "--first-parent", "--diff-merges=first-parent", "--format=%x01%ct",
+                     "--name-only", "--no-renames", sha, "--",
+                     *CONTEXT_DIRS).split("\0"):
+        token = token.lstrip("\n")
+        if token.startswith("\x01"):
+            when = int(token[1:])
+        elif token:
+            out[token] = max(when, out.get(token, 0))
+    return out
+
+
 def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: str | None) -> dict:
-    # every decision/handoff at base_sha; packets.off_topic leaves out other topics and runs per packet
+    # every decision/handoff at base_sha; packets.py chooses per packet which of them the task needs
+    times = _commit_times(root, base_sha)
+    decisions, handoffs = ([{**e, "committed_at": times.get(e["path"], 0)} for e in _entries(root, base_sha, d)]
+                           for d in CONTEXT_DIRS)
     return {
         "schema_version": 1,
         "run_id": run_id,
         "context_version": version,
         "base_sha": base_sha,
         "topic": topic,
-        "decisions": _entries(root, base_sha, CONTEXT_DIRS[0]),
-        "handoffs": _entries(root, base_sha, CONTEXT_DIRS[1]),
+        "decisions": decisions,
+        "handoffs": handoffs,
     }

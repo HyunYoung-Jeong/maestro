@@ -64,6 +64,7 @@ DEFAULT_POLICY = {
 }
 KINDS_L2 = ("decision", "handoff", "architectural", "knowledge", "episodic")
 KINDS_L3 = KINDS_L2 + ("strategic",)
+BUNDLED_KINDS = ("decision", "handoff")  # every one at base_sha is in the run's context bundle (ADR-0021)
 MAX_RESULTS = {"L2": 8, "L3": 20}
 RUNTIME = "maestro-runtime"
 
@@ -287,6 +288,8 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
              run_id: str, task_id: str, job_id: str, purpose: str, query: str = "",
              required_refs=(), max_tokens: int = 8000, policy: dict | None = None) -> dict:
     """Memory items for a packet. L0/L1: only `required_refs` (no ranked retrieval).
+    A ranked query without required refs leaves out decisions and handoffs (the grant is narrowed): the
+    context bundle already carries them, so they would only take the provider's slots from knowledge.
     Returned item content is read from Git at the snapshot's base_sha and hash-checked."""
     policy = policy or load_policy(root)
     lvl = ContextLevel(level)
@@ -308,8 +311,11 @@ def retrieve(root: Path, provider, snapshot: dict, *, role: str, level: str, des
             or destination not in destinations(policy, provider.provider_id)):
         return {**out, "status": "denied", "required_missing": list(required_refs),
                 "fallback_reason": f"destination {destination!r} not allowed for this provider"}
+    kinds = None
+    if query and not required_refs:  # ponytail: a decision-kind source outside docs/decisions is not ranked
+        kinds = tuple(k for k in (KINDS_L3 if lvl.rank >= 3 else KINDS_L2) if k not in BUNDLED_KINDS)
     grant = issue_grant(snapshot["project_id"], role, level, destination, policy, job_id=job_id,
-                        actions=("retrieve",))
+                        actions=("retrieve",), kinds=kinds)
     out["retrieval_scope"] = {"level": level, "scopes": list(grant.allowed_scopes),
                               "kinds": list(grant.allowed_source_kinds),
                               "max_results": MAX_RESULTS.get(level, len(required_refs))}
