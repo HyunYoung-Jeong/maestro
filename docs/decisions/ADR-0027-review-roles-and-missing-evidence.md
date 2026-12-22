@@ -21,7 +21,7 @@ In a real research run every registered check passed, twice reproduced. The blin
 
 ## Consequences and limits
 - A blind reviewer that labels a real defect `missing_evidence` is not acted on. The policy floor's independent L1 review always runs beside it, and the finding is shown in the reports.
-- A blind reviewer that ignores the prompt and labels withheld evidence as a `defect` still causes a fix round. Real-model behaviour with the new prompts and schemas is **unverified**.
+- A blind reviewer that ignores the prompt and labels withheld evidence as a `defect` still causes a fix round. One real run (2026-12-23) had both CLIs accept both schemas, and neither blind reviewer reported withheld evidence; no reviewer had a finding, so how real models choose `kind` and judge a finding in a reveal is still **unverified**.
 - Mode C checks the merged candidate's evidence, which is what completes the run, not each task's own `ready` logs.
 - A run already parked under 0.6.1 keeps its old findings as defects; an extra round sends them to the lead once more.
 - Document reviews (`doc_review`) keep `review-findings-v1`.
