@@ -5,6 +5,7 @@ The bundle is read from the git object database at `base_sha`, never from the wo
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,27 @@ from . import MaestroError
 from .artifacts import sha256
 
 CONTEXT_DIRS = ("docs/decisions", "docs/handoffs")
+MAX_EXTRA_DIRS = 8
+_DIR = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
+
+
+def extra_dirs(cfg: dict) -> list[str]:
+    """`[context] extra_dirs` (ADR-0023): more repository directories whose `.md` files join the bundle as
+    project documents, e.g. ["docs/experiments"]. Relative, no `.`/`..` part, not inside or around the
+    fixed directories."""
+    v = (cfg.get("context") or {}).get("extra_dirs", [])
+    if not isinstance(v, list) or len(v) > MAX_EXTRA_DIRS or not all(isinstance(d, str) for d in v):
+        raise MaestroError(f"[context] extra_dirs must be a list of at most {MAX_EXTRA_DIRS} directory paths",
+                           code="invalid_config")
+    out = []
+    for d in v:
+        d = d.rstrip("/")
+        if not _DIR.match(d) or any(part in (".", "..") for part in d.split("/")):
+            raise MaestroError(f"[context] extra_dirs: {d!r} is not a plain relative directory", code="invalid_config")
+        if any(d == f or d.startswith(f + "/") or f.startswith(d + "/") for f in (*CONTEXT_DIRS, *out)):
+            raise MaestroError(f"[context] extra_dirs: {d!r} overlaps another context directory", code="invalid_config")
+        out.append(d)
+    return out
 
 
 def git(root: Path, *args: str, text: bool = True):
@@ -57,13 +79,13 @@ def _entries(root: Path, sha: str, directory: str) -> list[dict]:
     return sorted(items, key=lambda i: i["path"])
 
 
-def _commit_times(root: Path, sha: str) -> dict[str, int]:
+def _commit_times(root: Path, sha: str, dirs=CONTEXT_DIRS) -> dict[str, int]:
     """{path: committer time of the newest first-parent commit up to `sha` that changed it}: a document that
     came in through a merge counts from the merge."""
     out, when = {}, 0
     for token in git(root, "log", "-z", "--first-parent", "--diff-merges=first-parent", "--format=%x01%ct",
                      "--name-only", "--no-renames", sha, "--",
-                     *CONTEXT_DIRS).split("\0"):
+                     *dirs).split("\0"):
         token = token.lstrip("\n")
         if token.startswith("\x01"):
             when = int(token[1:])
@@ -72,11 +94,12 @@ def _commit_times(root: Path, sha: str) -> dict[str, int]:
     return out
 
 
-def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: str | None) -> dict:
-    # every decision/handoff at base_sha; packets.py chooses per packet which of them the task needs
-    times = _commit_times(root, base_sha)
-    decisions, handoffs = ([{**e, "committed_at": times.get(e["path"], 0)} for e in _entries(root, base_sha, d)]
-                           for d in CONTEXT_DIRS)
+def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: str | None, extra=()) -> dict:
+    # every decision/handoff (and document of `extra` dirs) at base_sha; packets.py chooses per packet which
+    # of them the task needs. Without `extra` there is no "documents" key: the bundle is as before.
+    times = _commit_times(root, base_sha, (*CONTEXT_DIRS, *extra))
+    decisions, handoffs, *documents = ([{**e, "committed_at": times.get(e["path"], 0)}
+                                        for e in _entries(root, base_sha, d)] for d in (*CONTEXT_DIRS, *extra))
     return {
         "schema_version": 1,
         "run_id": run_id,
@@ -85,4 +108,5 @@ def build_context(root: Path, base_sha: str, run_id: str, version: int, topic: s
         "topic": topic,
         "decisions": decisions,
         "handoffs": handoffs,
+        **({"documents": [e for d in documents for e in d]} if extra else {}),
     }

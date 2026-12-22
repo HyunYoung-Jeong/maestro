@@ -76,8 +76,9 @@ def lead(packet: dict, task: dict, previous_findings: list[dict]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def reviewer(packet: dict) -> str:
-    """The packet's own instructions, a manifest summary, and the output contract."""
+def reviewer(packet: dict, focus=()) -> str:
+    """The packet's own instructions, a manifest summary, the review policy's focus (if any) and the
+    output contract."""
     manifest = "\n".join(f"- {i['path']} ({_trust(i)}): {i['reason']}" for i in packet["items"])
     return "\n\n".join([
         "You are an independent, read-only reviewer. The current directory is a context packet with "
@@ -87,14 +88,17 @@ def reviewer(packet: dict) -> str:
         "criteria and constraints); evidence/ holds the runtime's check results. Report each way the "
         "candidate fails a criterion or constraint as one finding with ids F-01, F-02, ... and the "
         f"fields {', '.join(FINDING_FIELDS)}; severity is blocking, major or minor.",
+        *(["The project's review policy also asks you to check these points; report a problem with one "
+           "as a finding like any other, with `criterion` naming the point:\n" + "\n".join(f"- {f}" for f in focus)]
+          if focus else []),
         'Return only the findings JSON object {"findings": [...]}. Return {"findings": []} only if you '
         "found nothing.",
     ]) + "\n"
 
 
-def phase_reviewer(packet: dict, phase: str) -> str:
+def phase_reviewer(packet: dict, phase: str, focus=()) -> str:
     """Reveal/reconciliation (spec 4.10): classify every earlier finding, then add new ones."""
-    head = reviewer(packet).rsplit("\n\n", 1)[0]
+    head = reviewer(packet, focus).rsplit("\n\n", 1)[0]
     scope = ("prior-reviews/ holds your own initial review of this candidate" if phase == "reveal" else
              "prior-reviews/ holds every initial and reveal review of this scope")
     return "\n\n".join([

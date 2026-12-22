@@ -95,7 +95,8 @@ def new(p: Project, topic: str | None, request: bytes | None) -> dict:
     base_sha = ctx.resolve_base(p.root)
     run_id = "r-" + uuid.uuid4().hex[:12]
     run_dir = p.run_dir(run_id)
-    files = {"context-v1.json": pretty_json(ctx.build_context(p.root, base_sha, run_id, 1, topic))}
+    extra = ctx.extra_dirs(reviews.config(p.root))
+    files = {"context-v1.json": pretty_json(ctx.build_context(p.root, base_sha, run_id, 1, topic, extra))}
     # Initial policy snapshot at draft time (spec §2.3); submit fixes routing-vN.json.
     try:
         files["routing-draft.json"] = pretty_json(mr.snapshot(mr.load_models(p.root), run_id))

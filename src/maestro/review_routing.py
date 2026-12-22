@@ -12,6 +12,8 @@ Policy file (strict: an unknown key or a wrong type is refused):
           - {mode: independent, phases: [initial]}   # at least these phases
         isolation: materialized_packet  # the only isolation the runtime implements
         reveal: after_all_initial       # the only reveal condition the runtime implements
+        focus:                          # optional (ADR-0023): what the reviewer checks in addition,
+          - "data leakage between train and test"   # at most 12 lines of at most 300 characters
     rules:                              # optional: a task whose owned paths overlap `paths`
       - {paths: [src/auth/], class: security}   # also gets that class's minimum
 
@@ -53,6 +55,7 @@ DEFAULT_POLICY = {"schema_version": 1, "default_class": "routine",
                   "rules": []}
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 MAX_SLOTS = 64  # per class minimum and per task's plan slots
+MAX_FOCUS, MAX_FOCUS_LEN = 12, 300  # a class's focus lines (ADR-0023)
 
 
 # --- policy ------------------------------------------------------------------------------------
@@ -93,7 +96,11 @@ def validate_policy(doc) -> dict:
         if not isinstance(name, str) or not _NAME.match(name):
             _bad(f"class name {name!r} must match {_NAME.pattern}")
         where = f"classes.{name}"
-        _keys(c, where, ("min_slots", "isolation", "reveal"))
+        _keys(c, where, ("min_slots", "isolation", "reveal"), ("focus",))
+        if "focus" in c:
+            focus = _strs(c["focus"], f"{where}.focus")
+            if len(focus) > MAX_FOCUS or any(not f.strip() or len(f) > MAX_FOCUS_LEN or "\n" in f for f in focus):
+                _bad(f"{where}.focus: at most {MAX_FOCUS} non-empty single lines of at most {MAX_FOCUS_LEN} characters")
         if not isinstance(c["min_slots"], list) or not c["min_slots"]:
             _bad(f"{where}.min_slots must be a non-empty list")
         if len(c["min_slots"]) > MAX_SLOTS:
@@ -221,6 +228,16 @@ def snapshot(root: Path, plan: dict) -> dict:
     return {"schema_version": 1, "run_id": plan["run_id"], "plan_version": plan["plan_version"],
             "source": source, "source_sha256": source_sha, "policy": policy,
             "policy_hash": sha256(canonical_json(policy)), "task_classes": classes}
+
+
+def focus(frozen: dict, scope_id: str) -> list[str]:
+    """The focus lines of a scope's risk classes in the frozen policy, in class order, without repeats.
+    A scope that is not a task (mode C `integration`) gets the focus of every task's classes."""
+    classes = frozen["task_classes"].get(scope_id) or [c for cs in frozen["task_classes"].values() for c in cs]
+    out = []
+    for c in classes:
+        out += [f for f in frozen["policy"]["classes"][c].get("focus", []) if f not in out]
+    return out
 
 
 # --- phases ------------------------------------------------------------------------------------

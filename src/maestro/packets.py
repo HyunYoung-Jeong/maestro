@@ -520,8 +520,8 @@ def build_packet(conn, root: Path, run_id: str, *, task_id: str, role: str, leve
             bundle = raw and json.loads(raw)
             if bundle:
                 refs = set(brief["decision_refs"])
-                for kind in ("decisions", "handoffs"):
-                    for e in bundle[kind]:
+                for kind in ("decisions", "handoffs", "documents"):  # documents: [context] extra_dirs
+                    for e in bundle.get(kind, []):
                         mandatory = kind == "decisions" and e["id"] in refs
                         problem = path_problem(e["path"]) or (None if mandatory else
                                                               off_topic(e["content"], bundle.get("topic"), run_id))
