@@ -17,3 +17,11 @@ Reviewers are read-only and cannot run an experiment again. Whether a result rep
 - A reproduce check costs N times its run time; `timeout_seconds` applies to each replicate.
 - The tolerance is absolute. A relative tolerance is the command's business (report a normalised metric).
 - Replicates run in one process tree, one checkout and one machine: this shows determinism and seed robustness, not independence from the environment. Independent replication (plan mode D) stays out of scope.
+
+## Independent review
+Codex reviewed the change (9 findings: 1 P1, 4 P2, 4 P3); all were reproduced and fixed, 8 with a regression test that fails on the reviewed version (the ninth was a test that inherited `MAESTRO_REPLICATE`). Changes to the decision above:
+- The checkout is checked after every replicate, not only after the series: a replicate that changes it ends the series and the check records `tree_modified` (P1: replicate 1 could change an input and replicate 2 restore it).
+- Spreads are computed exactly on the metrics as written (a float's shortest form, integers exact), so `0.53 - 0.51` is within a tolerance of `0.02` and `2^53` and `2^53 + 1` differ. A spread no float can hold is recorded as its decimal string; a failed row carries `spread_exact`, which the diagnostic quotes. Tolerances may be integers of any size.
+- A timed-out run keeps what it printed as its log (with a hash); its outputs are not hashed.
+- Replicates omit their metrics (the reproduction table holds them), and `checks.json` is compact when a check has replicates; without replicates it is unchanged.
+- A TOML date or time in any check's settings is passed on as text, so the check's validation refuses it (`not_run`) instead of the snapshot hash failing.
