@@ -847,7 +847,7 @@ def _rollback(conn, run_id: str, req: dict, revision: int, prev, why: str) -> No
 
 
 def _complete(root: Path, conn, run_id: str) -> None:
-    with store.tx(conn):
+    with reviews.evaluating(root, conn, run_id):
         if store.get_run(conn, run_id)["state"] not in TERMINAL:
             reviews._evaluate(conn, root, run_id)
 

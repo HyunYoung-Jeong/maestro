@@ -852,7 +852,7 @@ def consume_resumes(root: Path, conn, run_id: str) -> list[dict]:
     """Resume ready tasks once per resume key; a task still blocked by another question waits.
     Then re-evaluate the run: unpark when allowed, and let a waiting `responding` run complete."""
     out = []
-    with store.tx(conn):
+    with reviews.evaluating(root, conn, run_id):
         run = store.get_run(conn, run_id)
         if run["state"] in TERMINAL:
             return []

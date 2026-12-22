@@ -270,7 +270,7 @@ def _last_checks(conn, run_id: str, task_id: str | None) -> list[dict]:
     row = conn.execute("SELECT v.results FROM validations v JOIN candidates c ON c.run_id=v.run_id AND"
                        " c.candidate_id=v.candidate_id WHERE v.run_id=? AND (c.task_id=? OR ? IS NULL) AND"
                        " v.passed IS NOT NULL ORDER BY v.id DESC LIMIT 1", (run_id, task_id, task_id)).fetchone()
-    return json.loads(row[0]) if row else []
+    return reviews.recorded_checks(row[0]) or [] if row else []
 
 
 def _park(root: Path, conn, run_id: str, plan: dict, tasks: list[str], req: dict, task: str | None = None) -> str | None:

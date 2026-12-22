@@ -91,6 +91,132 @@ def test_free_text_on_a_runtime_checkpoint_is_kept_without_the_runtimes_question
     assert "F-02" not in decision["question"] and "evidence/" not in decision["question"]
 
 
+# --- F-02: incomplete, contradictory or unreadable evidence -----------------------------------------------
+
+def one(change):
+    """Edit the first check's record in place."""
+    def edit(checks):
+        change(checks[0])
+        return checks
+    return lambda repo, conn, run_id: edit_results(conn, run_id, edit)
+
+
+def raw(text):
+    return lambda repo, conn, run_id: conn.execute("UPDATE validations SET results=? WHERE id=?",
+                                                   (text, last_validation(conn, run_id)["id"]))
+
+
+def rec_of(conn, run_id):
+    return json.loads(last_validation(conn, run_id)["results"])[0]
+
+
+def swap_metrics(repo, conn, run_id):
+    """metrics.json replaced together with its recorded digest: only the values recorded elsewhere tell."""
+    from maestro.artifacts import sha256
+    data = b'{"score": 0.51}'
+    r = rec_of(conn, run_id)["replicates"][1]
+    (repo.root / ".maestro/runs" / run_id / r["outputs_dir"] / "metrics.json").write_bytes(data)
+
+    def change(c):
+        for o in c["replicates"][1]["outputs"]:
+            if o["path"] == "metrics.json":
+                o.update(sha256=sha256(data), bytes=len(data))
+    one(change)(repo, conn, run_id)
+
+
+def lock_log(repo, conn, run_id):
+    (repo.root / ".maestro/runs" / run_id / rec_of(conn, run_id)["log"]).chmod(0)
+
+
+DAMAGE = {
+    "replicate_dropped": (one(lambda c: c["replicates"].pop()), "replicates_incomplete"),
+    "replicates_gone": (one(lambda c: c.pop("replicates")), "replicates_incomplete"),
+    "replicate_twice": (one(lambda c: c["replicates"].__setitem__(1, c["replicates"][0])), "replicates_incomplete"),
+    "replicate_failed": (one(lambda c: c["replicates"][1].update(status="failed")), "not_passed"),
+    "replicate_exit_code": (one(lambda c: c["replicates"][1].update(exit_code=3)), "exit_code"),
+    "replicate_no_exit_code": (one(lambda c: c["replicates"][1].pop("exit_code")), "exit_code"),
+    "exit_code": (one(lambda c: c.update(exit_code=1)), "exit_code"),
+    "no_status": (one(lambda c: c.pop("status")), "not_passed"),
+    "no_sha": (one(lambda c: c.pop("candidate_sha")), "candidate_sha_mismatch"),
+    "metrics_value": (one(lambda c: c["metrics"].update(score=0.9)), "metrics_mismatch"),
+    "metrics_gone": (one(lambda c: c.pop("metrics")), "metrics_mismatch"),
+    "metrics_file": (swap_metrics, "reproduction_mismatch"),
+    "reproduction_gone": (one(lambda c: c.pop("reproduction")), "reproduction_mismatch"),
+    "reproduction_not_ok": (one(lambda c: c["reproduction"][0].update(ok=False)), "reproduction_mismatch"),
+    "log_name_gone": (one(lambda c: c["replicates"][1].pop("log")), "log_unrecorded"),
+    "log_digest_gone": (one(lambda c: c["replicates"][1].pop("log_sha256")), "log_unrecorded"),
+    "outputs_gone": (one(lambda c: c["replicates"][1].pop("outputs")), "output_unrecorded"),
+    "outputs_dir_gone": (one(lambda c: c["replicates"][1].pop("outputs_dir")), "output_unrecorded"),
+    "output_digest_gone": (one(lambda c: c["replicates"][1]["outputs"][1].pop("sha256")), "output_unrecorded"),
+    "output_entry_gone": (one(lambda c: c["replicates"][1]["outputs"].pop()), "record_changed"),
+    "log_outside": (one(lambda c: c["replicates"][1].update(log="../../../orchestration/config.toml")), "log_missing"),
+    "log_unreadable": (lock_log, "log_unreadable"),
+    "wrong_types": (one(lambda c: c.update(replicates=[1, None])), "replicates_incomplete"),
+    "not_json": (raw('[{"check": '), "record_invalid"),
+    "not_a_list": (raw('"passed"'), "record_invalid"),
+    "null_check": (raw("[null]"), "record_invalid"),
+    "blob": (raw(b"\xff\x00"), "record_invalid"),
+    "check_id_type": (one(lambda c: c.update(check=["resume_same_job"])), "record_invalid"),
+}
+
+
+@pytest.mark.parametrize("name", DAMAGE)
+def test_evidence_that_does_not_hold_together_blocks_completion(repo, reviewer, monkeypatch, name):
+    damage, reason = DAMAGE[name]
+    run_id, conn, out = damaged(repo, reviewer, monkeypatch, lambda c, r: damage(repo, c, r), check=OUTPUTS,
+                                extra_checks=REPRODUCE)
+    assert out["state"] == "needs_decision" and out["decision_reason"] == "evidence_incomplete", out
+    [park] = events(conn, run_id, "decision_required")
+    assert reason in [p["reason"] for p in park["evidence"]], park["evidence"]
+    assert (repo.root / ".maestro/runs" / run_id / "result.md").is_file()       # the reports survive the damage too
+    pick(repo, conn, run_id, out, "retry")
+    assert go(repo, run_id)["state"] == "done" and calls(conn, run_id, "claude_lead") == 1
+
+
+def test_an_unreadable_record_of_a_detached_check_is_made_again(repo, reviewer, monkeypatch):
+    def damage(conn, run_id):
+        d = (repo.root / ".maestro/runs" / run_id / rec_of(conn, run_id)["log"]).parent
+        (d / "record.json").write_text('{"status": "pas')
+        (d / "check.log").unlink()
+    run_id, conn, out = damaged(repo, reviewer, monkeypatch, damage, check=OUTPUTS,
+                                extra_checks="outputs = true\ndetached = true\n")
+    assert out["decision_reason"] == "evidence_incomplete", out
+    pick(repo, conn, run_id, out, "retry")
+    assert go(repo, run_id)["state"] == "done"
+
+
+def test_an_unreadable_record_does_not_break_a_later_phase(repo):
+    """The reveal packet is built from the recorded checks: it says there are none, and completion blocks."""
+    run_id, conn = single(repo, {**LEAD, "codex_reviewer": {"findings": []}, "codex_reviewer#3": {"verdicts": []}},
+                          slots=[INDEP, {**BLIND, "phases": ["initial", "reveal"]}],
+                          budget={"max_review_rounds": 1, "max_review_calls": 3})
+    real = reviews.schedule_phase
+
+    def schedule(root, c, *a):
+        raw("{")(repo, conn, run_id)
+        return real(root, c, *a)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(reviews, "schedule_phase", schedule)
+        out = go(repo, run_id)
+    assert out["decision_reason"] == "evidence_incomplete", out
+
+
+@pytest.mark.parametrize("extra", ["", REPRODUCE])
+def test_records_of_released_runtimes_still_complete(repo, reviewer, monkeypatch, extra):
+    """What v0.5.0 to v0.6.1 recorded: every field this check needs, and no digest of the results."""
+    real = store.append_event
+    monkeypatch.setattr(store, "append_event", lambda conn, run_id, type_, payload, *a: real(
+        conn, run_id, type_, {k: payload[k] for k in ("candidate_id", "passed", "checks")}
+        if type_ == "validation_recorded" else payload, *a))
+
+    def as_released(conn, run_id):
+        c = rec_of(conn, run_id)
+        assert set(c) <= {"check", "candidate_sha", "command", "status", "exit_code", "duration_s", "log", "log_sha256",
+                          "outputs_dir", "outputs", "metrics", "replicate", "replicates", "reproduction"}
+    _, _, out = damaged(repo, reviewer, monkeypatch, as_released, check=OUTPUTS if extra else PASS, extra_checks=extra)
+    assert out["state"] == "done", out
+
+
 # --- F-04: the aware reviewer knows which commit the evidence must be for -------------------------------------
 
 def test_an_aware_reviewer_gets_the_runtimes_candidate_sha(repo, reviewer):
@@ -104,3 +230,77 @@ def test_an_aware_reviewer_gets_the_runtimes_candidate_sha(repo, reviewer):
     [told] = [p for p in seen if "evidence/checks.json" in p]
     [other] = [p for p in seen if p != told]
     assert "candidate/commit.json" in told and "commit.json" not in other
+
+
+# --- F-05: big files are hashed, outside the write lock ---------------------------------------------------------
+
+BIG = 9 * 1024 * 1024
+BIG_OUTPUT = [sys.executable, "-c", f"import os; p=os.path.join(os.environ['MAESTRO_OUTPUT_DIR'],'big.bin'); "
+              f"open(p,'wb').write(bytes({BIG}))"]
+BIG_LOG = [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {BIG})"]
+
+
+def flip(path):
+    """One byte changed: same size, and the modification time put back."""
+    st = path.stat()
+    with path.open("r+b") as f:
+        f.seek(BIG // 2)
+        f.write(b"!")
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+@pytest.mark.parametrize("check,extra,kind", [(BIG_OUTPUT, "outputs = true\n", "output"), (BIG_LOG, "", "log")])
+def test_a_same_size_change_of_a_big_file_is_found(repo, reviewer, monkeypatch, check, extra, kind):
+    def damage(conn, run_id):
+        c = rec_of(conn, run_id)
+        flip(repo.root / ".maestro/runs" / run_id / (f"{c['outputs_dir']}/big.bin" if kind == "output" else c["log"]))
+    _, conn, out = damaged(repo, reviewer, monkeypatch, damage, check=check, extra_checks=extra)
+    assert out["decision_reason"] == "evidence_incomplete", out
+    [park] = events(conn, out["run_id"], "decision_required")
+    assert f"{kind}_changed" in [p["reason"] for p in park["evidence"]]
+
+
+@pytest.mark.parametrize("finish", ["respond", "decide", "answer"])
+def test_evidence_is_hashed_without_the_write_lock(repo, reviewer, monkeypatch, finish):
+    """While a file is read, another connection can write; and the bytes are read before the deciding tx."""
+    read, real = [], data_registry._file_sha
+
+    def file_sha(p, cache, *a, **kw):
+        n = len(cache)
+        out = real(p, cache, *a, **kw)
+        if len(cache) > n and "validations" in str(p):       # a miss: its bytes were read
+            read.append(p.name)
+            other = sqlite3.connect(repo.root / ".maestro/state.sqlite3", timeout=0, isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            other.close()
+        return out
+    monkeypatch.setattr(data_registry, "_file_sha", file_sha)
+    if finish == "respond":
+        reviewer(lambda packet_dir, prompt: [])
+        run_id, conn = single(repo, LEAD, slots=[INDEP], budget=BUDGET, check=BIG_OUTPUT, extra_checks="outputs = true\n")
+        assert go(repo, run_id)["state"] == "done"
+    else:
+        run_id, conn, out = parked_gap(repo, reviewer, check=BIG_OUTPUT, extra_checks="outputs = true\n")
+        reviews._DIGESTS.clear()                             # as another process would answer
+        read.clear()
+        if finish == "answer":
+            pick(repo, conn, run_id, out, "dismiss_findings")
+            assert state(conn, run_id) == "done"
+        else:
+            reviews.decide_run(repo.root, conn, run_id, {"decision": "recovered"})
+            assert state(conn, run_id) == "implementing"
+    assert "big.bin" in read
+
+
+def test_a_file_that_changes_after_it_was_hashed_is_not_trusted(repo, reviewer, monkeypatch):
+    reviewer(lambda packet_dir, prompt: [])
+    run_id, conn = single(repo, LEAD, slots=[INDEP], budget=BUDGET, check=BIG_OUTPUT, extra_checks="outputs = true\n")
+    real = reviews._evaluate
+
+    def late(c, root, rid, **kw):                            # inside the tx, after the evidence was hashed
+        if store.get_run(c, rid)["state"] == "responding":
+            flip(next((root / ".maestro/runs" / rid / "validations").rglob("big.bin")))
+        return real(c, root, rid, **kw)
+    monkeypatch.setattr(reviews, "_evaluate", late)
+    assert go(repo, run_id)["decision_reason"] == "evidence_incomplete"

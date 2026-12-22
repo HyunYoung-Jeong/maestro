@@ -268,13 +268,6 @@ def test_damaged_outputs_block_completion_too(repo, reviewer, monkeypatch, extra
     assert go(repo, run_id)["state"] == "done"              # a detached check's damaged record is not reused either
 
 
-def test_records_without_digests_from_older_runs_still_complete(repo, reviewer, monkeypatch):
-    def damage(conn, run_id):
-        edit_results(conn, run_id, lambda cs: [{k: c[k] for k in ("check", "status", "exit_code", "log")} for c in cs])
-    _, _, out = damaged(repo, reviewer, monkeypatch, damage)
-    assert out["state"] == "done"
-
-
 # --- compatibility, later phases, parallel mode ---------------------------------------------------------
 
 def test_a_stored_finding_without_a_kind_is_a_defect(repo, reviewer, monkeypatch):

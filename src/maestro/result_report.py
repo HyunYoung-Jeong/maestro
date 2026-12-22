@@ -103,12 +103,12 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
     if final is not None:
         final_val = conn.execute("SELECT * FROM validations WHERE run_id=? AND candidate_id=? AND passed=1"
                                  " ORDER BY id DESC LIMIT 1", (run_id, final["candidate_id"])).fetchone()
-    checks = json.loads(final_val["results"]) if final_val else []
-    evidence = "; ".join(f"validation #{final_val['id']} {c.get('check')}: {c['status']}"
+    checks = (reviews.recorded_checks(final_val["results"]) or []) if final_val else []
+    evidence = "; ".join(f"validation #{final_val['id']} {c.get('check')}: {c.get('status')}"
                          f" (exit {_v(c.get('exit_code'))}, candidate `{_short(c.get('candidate_sha'))}`,"
                          f" log sha256 `{_short(c.get('log_sha256'))}`)"
                          + (f", metrics {json.dumps(c['metrics'], sort_keys=True)}" if "metrics" in c else "")
-                         + (f", {len(c['outputs'])} output files" if "outputs" in c else "")
+                         + (f", {len(c['outputs'])} output files" if isinstance(c.get("outputs"), list) else "")
                          for c in checks) if final_val \
         else "no passed validation of the final candidate"
     tasks_of: dict[str, list[str]] = {}
@@ -131,7 +131,8 @@ def render(root: Path, conn, run_id: str, doc: dict, inv: list[dict]) -> str:
     L += ["## Validation history", ""] + _table(
         ["#", "Candidate SHA", "Passed", "Checks"],
         [[v["id"], _short(cand_sha.get(v["candidate_id"])), {1: "yes", 0: "no"}.get(v["passed"], "in progress"),
-          ", ".join(f"{c.get('check')}={c['status']}" for c in json.loads(v["results"]))]
+          ", ".join(f"{c.get('check')}={c.get('status')}" for c in reviews.recorded_checks(v["results"]) or [])
+          if reviews.recorded_checks(v["results"]) is not None else "unreadable record"]
          for v in conn.execute("SELECT * FROM validations WHERE run_id=? ORDER BY id", (run_id,))]) + [""]
     L += ["## Review history", ""] + _table(
         ["Job", "Plan", "Round", "Scope", "Slot/phase", "Reviewer (role)", "Candidate SHA", "State", "Findings"],
