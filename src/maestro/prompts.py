@@ -86,9 +86,11 @@ BLIND = ("This is a blind review: execution evidence (the runtime's check result
          "without it, is not a finding of any kind. These are still defects, reported as usual: wrong "
          "verification logic, a result the candidate claims that its own files contradict or do not support, "
          "and tests too weak for a criterion.")
-AWARE = ("evidence/ holds the runtime's check results for this candidate. Compare them with every acceptance "
-         "criterion: the candidate SHA they are for, each check's status, and the metrics and replicates if there "
-         "are any. If they lack what a criterion needs, report that as missing_evidence.")
+AWARE = ("evidence/ holds the runtime's check results for this candidate, and candidate/commit.json names the commit "
+         "under review, recorded by the runtime apart from those results. Compare the results with every acceptance "
+         "criterion: that each one's candidate_sha is that commit, each check's status, and the metrics and "
+         "replicates if there are any. If they are for another commit or lack what a criterion needs, report that "
+         "as missing_evidence.")
 
 
 def reviewer(packet: dict, focus=()) -> str:
