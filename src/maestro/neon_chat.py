@@ -364,7 +364,7 @@ def effect_word(option: dict) -> str:
     if option.get("hold"):
         return "보류"
     names = {"extra_review_rounds": "리뷰 한 번 더", "extra_real_calls": "실제 호출 추가", "findings": "리뷰 지적 처리",
-             "fix_task": "작업 수정"}
+             "fix_task": "작업 수정", "approve_compute": "장시간 검사 승인"}
     if option.get("effect"):
         return "진행: " + ", ".join(names.get(k, "작업 계속") for k in option["effect"])
     return "진행: 실패한 검사 다시 실행" if option.get("template") == "retry" else "답변으로 기록하고 진행"

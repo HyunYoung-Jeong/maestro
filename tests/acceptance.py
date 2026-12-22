@@ -22,13 +22,13 @@ def configure(repo, scenario, *, check=PASS, extra_checks="", extra_config=""):
 
 def single(repo, scenario, *, mode="claude_lead", check=PASS, topic="resume", request=b"Resume the run after a crash.\n",
            brief_changes=None, plan_changes=None, before_submit=None, slots=None, budget=None, docs=None,
-           deliverable=None, extra_checks=""):
+           deliverable=None, extra_checks="", extra_config=""):
     """A submitted single-lead run (fixtures brief-v2 / plan-v3-claude-lead). Returns (run_id, conn)."""
     if docs:
         for rel, text in docs.items():
             repo.write(rel, text)
         repo.commit(*docs, msg="docs")
-    configure(repo, scenario, check=check, extra_checks=extra_checks)
+    configure(repo, scenario, check=check, extra_checks=extra_checks, extra_config=extra_config)
     lead, rev = LEADS[mode]
     run_id = repo.flow("new", "--topic", topic)["run_id"]
     repo.flow("attach-request", run_id, "--file", "-", stdin=request)

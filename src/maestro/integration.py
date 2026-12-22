@@ -149,7 +149,7 @@ def _retry_decided_after(conn, run_id: str, task_id: str, candidate_id: str) -> 
     for q in conn.execute("SELECT q.options, d.choice, d.question_id FROM questions q JOIN question_decisions d"
                           " USING (run_id, question_id) WHERE q.run_id=?", (run_id,)):
         opt = next((o for o in json.loads(q["options"]) if o["id"] == q["choice"]), None) or {}
-        if opt.get("template") == "retry" and any(
+        if opt.get("template") in ("retry", "approve_compute") and any(
                 json.loads(e["payload"]).get("question_id") == q["question_id"] for e in conn.execute(
                     "SELECT payload FROM events WHERE run_id=? AND type='question_answered' AND seq>?", (run_id, after))):
             return True
@@ -213,7 +213,8 @@ def ready(root: Path, conn, run_id: str, task_id: str, plan_version: int | None 
     if row is None:  # the task's own validation (spec 4.3 step 2), on a checkout of the frozen commit
         tree = reviews._checkout(root, run_id, cand)
         try:
-            checks = reviews._run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg)
+            checks = reviews._run_checks(root, run_id, cand, plan["integration"]["checks"], tree, checks_cfg,
+                                         reviews.compute_approved(conn, run_id))
         finally:
             reviews._discard(root, tree)
         missing = [{k: c.get(k) for k in ("check", "status", "reason")} for c in checks if c["status"] != "passed"]

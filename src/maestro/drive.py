@@ -280,7 +280,9 @@ def _park(root: Path, conn, run_id: str, plan: dict, tasks: list[str], req: dict
         return None
     checks = req.get("checks") or []
     if req.get("reason") == "checks_not_passed":
-        if not reviews._fixable(checks):
+        if any(c.get("reason") == "compute_budget" for c in checks):  # approval before it runs (ADR-0026)
+            reason = "compute_budget_exceeded"
+        elif not reviews._fixable(checks):
             reason = "checks_environment_error"
         elif plan["mode"] == "parallel" and task is None:  # the merged candidate failed: who fixes is a decision
             reason = "integration_checks_failed"
