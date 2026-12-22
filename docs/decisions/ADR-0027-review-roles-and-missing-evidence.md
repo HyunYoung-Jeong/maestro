@@ -11,7 +11,7 @@ In a real research run every registered check passed, twice reproduced. The blin
 2. **A finding has a `kind`:** `defect` (the candidate is wrong) or `missing_evidence` (review material is missing). It is required in the schema. The runtime acts on this field, the slot's level and later verdicts, never on the words of a finding. A stored finding without a `kind` is a `defect`, as it was.
 3. **Only defects go to the lead** (answers, fix calls, the next prompt). ADR-0015 applies to them unchanged.
 4. **An open `missing_evidence` finding (blocking or major) blocks completion**, except one from an L0 job that no later phase judged: that reviewer was denied the material on purpose. If a reveal or reconciliation, which has the evidence, does not retract it, it counts. An uncounted gap stays in the record, `result.md` (Kind column) and metrics (`by_kind`).
-5. **The runtime checks the evidence itself before completion:** a validation exists, every planned check has a passed result for exactly the candidate's SHA, and every recorded log and output is still there with its recorded digest. Damaged evidence is not reused by a later validation or by a detached check; the check runs again.
+5. **The runtime checks the evidence itself before completion** (see the amendment for what it checks). Damaged evidence is not reused by a later validation or by a detached check; the check runs again.
 6. **New park `evidence_incomplete`** when nothing is left to fix but 4 or 5 fails. The checkpoint question lists what is missing and offers recovery (`retry`, or `extra_review_round` when the rounds are used up) and hold; `dismiss_findings` only when a reviewer's opinion is the sole reason. Recovery validates the same candidate again and reviews it in one more round within the review budget, with no lead call. Until now a run whose validation was not passed stayed in `responding` without saying why.
 
 ## Why not
@@ -22,7 +22,15 @@ In a real research run every registered check passed, twice reproduced. The blin
 ## Consequences and limits
 - A blind reviewer that labels a real defect `missing_evidence` is not acted on. The policy floor's independent L1 review always runs beside it, and the finding is shown in the reports.
 - A blind reviewer that ignores the prompt and labels withheld evidence as a `defect` still causes a fix round. Real-model behaviour with the new prompts and schemas is **unverified**.
-- An output over 8 MiB is compared by size only at completion (its digest was recorded when the check ran).
 - Mode C checks the merged candidate's evidence, which is what completes the run, not each task's own `ready` logs.
 - A run already parked under 0.6.1 keeps its old findings as defects; an extra round sends them to the lead once more.
 - Document reviews (`doc_review`) keep `review-findings-v1`.
+
+## Amendment (2026-12-23, after an independent code review)
+1. **A recovery decision is not a requirement.** An option picked on a checkpoint the runtime asked (such as `retry`) no longer reaches `run-decisions.json`: the question quotes findings, and that item goes to blind reviewers too. A person's free text on such a checkpoint is kept, without the question.
+2. **What intact evidence is.** The stored validation can be read and still has the digest its append-only `validation_recorded` event names (validations of 0.6.1 and older have none; the rest applies to them too). Every planned check, and every one of its configured replicates, passed with exit code 0 for the candidate's SHA; every log and output has its recorded name, digest and size and still holds those bytes; the metrics and the reproduction table are the ones worked out again from the `metrics.json` files. A missing field, damaged JSON or an unreadable file is such a problem, never a crash. Runtimes from 0.5.0 (the first with this state schema) record all these fields, so nothing is excused for age.
+3. **A recovery is for one candidate.** The park and the approved recovery name `candidate_id` and `candidate_sha`. If a worktree (mode C: any task's or the integration's) holds another commit or uncommitted changes, before or after the approval or while the candidate is frozen, the run parks again and says which commit to restore. This holds until the review round starts, the plan changes, a check runs and fails, or the runtime commits a lead's work.
+4. **From L1 on a packet has `candidate/commit.json`,** the SHA the runtime froze, apart from `evidence/`, so a reviewer can compare the two. A blind packet is unchanged.
+5. **Files of any size are hashed, in a stream, before the deciding transaction** (`reviews.evaluating`). Inside it only metadata (size, mtime, ctime, inode) is compared; a file that changed since counts as changed. The write lock is never held while a file is read, except a `metrics.json` (at most 64 KiB).
+
+Limits: a changed worktree must be restored (or the run cancelled or replanned); there is no option to recover with the new commit. The digests are kept per process, so every `flow respond` or `flow decide` reads the outputs once.

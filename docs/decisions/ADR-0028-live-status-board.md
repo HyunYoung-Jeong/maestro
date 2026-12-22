@@ -15,3 +15,6 @@
 ## Limits
 - A window opened by an older version keeps its old pane; close it and run `start --run` again, or type the command there.
 - The board does not know whether a drive is running, so it names the `drive` command conditionally ("실행이 멈춰 있으면").
+
+## Amendment (2026-12-23, after an independent code review)
+`status --watch`, `tail` and `watch` open the state DB read-only (`store.connect_readonly`, SQLite `mode=ro`): they never create, upgrade or change it, and a project without state gets the error `no_state`. SQLite may still create its empty `-shm`/`-wal` side files next to an existing DB, as for any reader.
