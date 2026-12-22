@@ -1,0 +1,23 @@
+# ADR-0023: Review focus from the policy, extra context directories, and the research profile
+
+- Status: accepted (2026-12-22, approved by the human as part of the research extension, steps R2 and T1)
+- Scope: `orchestration/review-policy.yaml` (new optional key), reviewer prompts, two fixed specialist phrases, the context bundle (`[context] extra_dirs`), and a profile in the `maestro-template` repository. A project without the new keys gets the same prompts and bundles as v0.5.0, except the two phrases.
+
+## Problem
+The reviewer's instructions are fixed in code (`prompts.reviewer`), so a project cannot ask for methodological points such as leakage, multiple comparisons, units or convergence. Two fixed phrases assumed software ("a software run", "coding agents"). The context bundle reads only `docs/decisions` and `docs/handoffs`, so an experiment ledger never reaches a lead. And research projects need conventions (checks, review policy, brief style, guides) that do not belong in the runtime.
+
+## Decision
+1. **`focus`** (optional) on a review-policy class: a list of at most 12 non-empty single lines of at most 300 characters. It is part of the validated policy, so it is frozen in `review-policy-vN.json` and covered by its hash.
+2. **The reviewer prompt adds the focus** of the task's risk classes (class order, without repeats) as one paragraph before the output contract: "The project's review policy also asks you to check these points ...". A problem with one is an ordinary finding; the schema, levels and permissions do not change. Reveal and reconciliation prompts carry the same paragraph. A mode C `integration` scope, which has no class of its own, gets the focus of every task's classes. Without focus the prompt is byte-identical to v0.5.0.
+3. **Domain-neutral phrases**: `classify` says "one question of a run"; Neon's two prompts say "a team of agents".
+4. **`[context] extra_dirs`** (optional, at most 8 plain relative directories that do not overlap each other or the fixed two): their `.md` files at `base_sha` are added to `context-vN.json` as `documents`, with commit times. Packets treat them like decisions: optional, ranked by reference, relevance, topic and recency (ADR-0021), never mandatory. Without the key the bundle has no `documents` key, so its bytes are as before. The directories are read once, when `flow new` builds the bundle.
+5. **The research profile lives in `maestro-template`** as an overlay `profiles/research/` (the human chose the overlay over a separate repository): `apply.py` copies `files/` into a new project (it replaces only `orchestration/review-policy.yaml` and refuses to overwrite anything else, checking everything before writing), appends `config.append.toml` to `orchestration/config.toml` and `AGENTS.append.md` to `AGENTS.md`, and refuses a second run. It adds: an `analysis` check (`experiments/run.py` with `outputs = true`, which runs every `experiments/e_<id>.py` and writes `metrics.json` with names `e_<id>__<metric>` plus the environment), an `analysis` review class for `experiments/` and `src/analysis/` (an extra blind slot and seven focus lines), the experiment ledger `docs/experiments/` (in `extra_dirs`), and `orchestration/guides/research.md` (exploratory vs confirmatory, criteria as procedure not outcome, negative results are `done`, scripts only, data outside git).
+
+## Checked before building (plan item "unverified" 4)
+`dev/bootstrap` installs only the runtime under `.maestro/`; it never writes project files, and the upgrade path is a pin change plus bootstrap. So an overlay applied once at project creation is never touched by an install, upgrade or rollback, and needs no support there. What it needs is a runtime that knows the new keys: with the 0.5.0 pin, `submit` refuses the profile's policy (`focus` is an unknown key), so the profile's README says to use `./dev/bootstrap --dev` until a release with ADR-0022/0023 is pinned. A merge-by-append of `config.toml` was chosen over shipping a whole `config.toml`, so the `[runtime]` pin has one home and `scripts/p9/set_pin.py` keeps working unchanged.
+
+## Consequences
+- The focus lines are prompt text: they direct attention but enforce nothing. What must hold belongs in the brief's constraints or criteria, as before.
+- An `analysis` task needs two counterpart slots (independent L1 and blind L0) and a budget of two review calls per round; the guide says so, and `submit` refuses a plan with fewer.
+- A ledger document is optional context: with a full packet budget it can be left out (and is then named to the lead).
+- Template change and runtime change land in two steps (ADR-0001): the profile works only with a runtime that has these keys.
